@@ -23,6 +23,7 @@
 # I = info
 # O = output (actual error output)
 
+import collections
 import threading
 import datetime
 import atexit
@@ -35,6 +36,12 @@ _START_TIME = f"{datetime.datetime.now():%Y-%m-%d_-_%H-%M-%S}"
 class Logger:
     # Add a threading lock for safe file I/O
     _log_queue = queue.Queue()
+
+    # Passed a copy of every entry once set, used to post them to Discord
+    _listener = None
+
+    # Entries from before the listener was set, so start-up isn't missed
+    _backlog = collections.deque(maxlen=50)
 
     # ANSI Escape Codes for formatting
     _RED = "\033[31m"
@@ -86,9 +93,17 @@ class Logger:
         # Push to the background worker queue
         cls._log_queue.put(formatted_entry)
 
+    # Sets what receives a copy of every entry, or None to stop
+    @classmethod
+    def set_listener(cls, listener):
+        cls._listener = listener
+
+        while listener and cls._backlog:
+            listener(*cls._backlog.popleft())
+
     # Shared print and write to log function
     @classmethod
-    def _print(cls, label: str, colour: str, message: str, output: str = None, task: bool = False):
+    def _print(cls, label: str, colour: str, message: str, output: str = None, task: bool = False, post: bool = True):
         # Fetch current timestamp
         timestamp = f"[{cls._BOLD}{cls._BLUE} {datetime.datetime.now():%Y-%m-%d %H:%M:%S} {cls._RESET}] "
 
@@ -103,6 +118,13 @@ class Logger:
 
         # Write to log file
         cls._write_to_log(label, message, task, output=output)
+
+        # Pass it on to Discord, unless it's about posting to Discord failing as that would never end
+        if post:
+            if cls._listener:
+                cls._listener(label, message, output)
+            else:
+                cls._backlog.append((label, message, output))
 
     # Fallback printer for failures within logging system itself where queue / log file can't be trusted
     @classmethod
@@ -122,20 +144,20 @@ class Logger:
     # ==============
 
     @classmethod
-    def error(cls, message: str, output: str = None, task: bool = False):
-        cls._print("E", cls._RED, message, output=output, task=task)
+    def error(cls, message: str, output: str = None, task: bool = False, post: bool = True):
+        cls._print("E", cls._RED, message, output=output, task=task, post=post)
 
     @classmethod
-    def warning(cls, message: str, output: str = None, task: bool = False):
-        cls._print("W", cls._YELLOW, message, output=output, task=task)
+    def warning(cls, message: str, output: str = None, task: bool = False, post: bool = True):
+        cls._print("W", cls._YELLOW, message, output=output, task=task, post=post)
 
     @classmethod
-    def success(cls, message: str, output: str = None, task: bool = False):
-        cls._print("S", cls._GREEN, message, output=output, task=task)
+    def success(cls, message: str, output: str = None, task: bool = False, post: bool = True):
+        cls._print("S", cls._GREEN, message, output=output, task=task, post=post)
 
     @classmethod
-    def info(cls, message: str, output: str = None, task: bool = False):
-        cls._print("I", cls._BLUE, message, output=output, task=task)
+    def info(cls, message: str, output: str = None, task: bool = False, post: bool = True):
+        cls._print("I", cls._BLUE, message, output=output, task=task, post=post)
 
 try:
     # Create log folder if it doesn't exist

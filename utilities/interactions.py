@@ -120,6 +120,40 @@ class VerificationView(discord.ui.View):
             embed = Embeds.error("Failed to ban the user.")
             await interaction.followup.send(embed=embed, ephemeral=True)
 
+# Button on log posts for viewing saved media. The ID is part of the button itself, so it carries on working after a restart
+class MediaButton(discord.ui.DynamicItem[discord.ui.Button], template=r"media:(?P<kind>message|user):(?P<id>\d+)"):
+    def __init__(self, kind: str, reference_id: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="View media" if kind == "message" else "View profile pictures",
+            custom_id=f"media:{kind}:{reference_id}"
+        ))
+        self.kind = kind
+        self.reference_id = reference_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["kind"], int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        # Being able to see the log channel isn't enough to see the media itself
+        if not is_admin(interaction.user.id):
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to view saved media (ID: {self.reference_id}) but was blocked as they do not have permission.")
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        await send_media(interaction, self.kind, self.reference_id)
+
+# Creates a view with just the media button
+def create_media_view(kind: str, reference_id: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(MediaButton(kind, reference_id))
+    return view
+
 # Privately shows saved media from a message, or someone's saved profile pictures. The interaction must already be deferred
 async def send_media(interaction: discord.Interaction, kind: str, reference_id: int):
     try:

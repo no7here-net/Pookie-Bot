@@ -54,7 +54,13 @@
             "mc_chat": 333333333333333332,
             "mc_logs": 333333333333333333,
             "joins": 333333333333333334,
-            "logs": 333333333333333335
+            "logs": {
+                "bot": null,
+                "messages": null,
+                "members": null,
+                "moderation": null,
+                "voice": null
+            }
         }
     }],
     "admins": []

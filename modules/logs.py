@@ -21,11 +21,14 @@
 # - Voice activity & sessions
 # - Reactions & poll votes
 # - Commands, buttons & modals
-# - Media & profile pictures
+# - Members & profiles
+# - Moderation (through Discord's audit log, as that's the only place that says who did something)
+# - Media
 # - Admin commands for viewing & removing what has been saved
 # - Catching up on messages missed whilst offline
 
 import asyncio
+import io
 import json
 import re
 import time
@@ -39,7 +42,7 @@ from utilities.output import Logger
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import is_admin
-from utilities.interactions import send_media
+from utilities.interactions import MediaButton, create_media_view, send_media
 
 # Catching up starts this far before the last known message, as messages aren't always saved in the exact order they were sent
 _CATCH_UP_OVERLAP = 300
@@ -56,6 +59,42 @@ _VOICE_STATES = {
     "self_stream": ("stream_start", "stream_stop"),
     "self_video": ("camera_on", "camera_off"),
     "suppress": ("suppress", "unsuppress")
+}
+
+# Voice events worth posting & how to describe them. Muting & deafening yourself is only saved, as it happens constantly
+_VOICE_POSTS = {
+    "join": "joined <#{new}>",
+    "leave": "left <#{old}>",
+    "move": "moved from <#{old}> to <#{new}>",
+    "stream_start": "started streaming in <#{new}>",
+    "stream_stop": "stopped streaming in <#{new}>",
+    "camera_on": "turned on their camera in <#{new}>",
+    "camera_off": "turned off their camera in <#{new}>",
+    "server_mute": "was server muted in <#{new}>",
+    "server_unmute": "was server unmuted in <#{new}>",
+    "server_deafen": "was server deafened in <#{new}>",
+    "server_undeafen": "was server undeafened in <#{new}>"
+}
+
+# Audit log entries that count as moderation & how to describe them
+_MODERATION_POSTS = {
+    "kick": "{actor} kicked {target}.",
+    "ban": "{actor} banned {target}.",
+    "unban": "{actor} unbanned {target}.",
+    "member_prune": "{actor} pruned {count} inactive members.",
+    "member_update": "{actor} updated {target}.",
+    "member_role_update": "{actor} changed the roles of {target}.",
+    "member_move": "{actor} moved {count} member(s) to {channel}.",
+    "member_disconnect": "{actor} disconnected {count} member(s) from voice.",
+    "bot_add": "{actor} added the bot {target}.",
+    "message_delete": "{actor} deleted {count} message(s) from {target} in {channel}.",
+    "message_bulk_delete": "{actor} bulk deleted {count} messages in {target_channel}.",
+    "message_pin": "{actor} pinned a message from {target} in {channel}.",
+    "message_unpin": "{actor} unpinned a message from {target} in {channel}.",
+    "automod_block_message": "AutoMod blocked a message from {target} in {channel}.",
+    "automod_flag_message": "AutoMod flagged a message from {target} in {channel}.",
+    "automod_timeout_member": "AutoMod timed out {target}.",
+    "automod_quarantine_user": "AutoMod quarantined {target}."
 }
 
 class Logs(commands.Cog):
@@ -81,6 +120,8 @@ class Logs(commands.Cog):
         self.session_refresher.start()
 
     async def cog_load(self):
+        logs.start_posting(self.bot)
+        self.bot.add_dynamic_items(MediaButton)
         self.catch_up_point = await logs.fetch_catch_up_point()
         await media.start(self.bot)
 
@@ -205,6 +246,7 @@ class Logs(commands.Cog):
             guild = self.bot.get_guild(server_config.get("guild_id"))
 
             if guild:
+                await self._check_channels(guild)
                 await self._sync_sessions(guild)
 
         await self._catch_up(point)
@@ -254,6 +296,10 @@ class Logs(commands.Cog):
         # Discord also sends an edit when it adds a link preview, or when a message is pinned
         if message.edited_at and self._is_edited(message, saved, extras):
             await logs.save_edit(message)
+
+            # Bots edit their own messages constantly, so those are only saved
+            if not message.author.bot:
+                self._post_edit(message, saved)
         elif saved and extras != saved.get("extras"):
             await logs.save_extras(message)
 
@@ -262,7 +308,8 @@ class Logs(commands.Cog):
         if not logs.is_logged(payload.guild_id, payload.channel_id):
             return
 
-        await self._handle_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
+        saved = await self._handle_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
+        self._post_deletion(payload, saved)
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
@@ -271,8 +318,21 @@ class Logs(commands.Cog):
 
         cached = {message.id: message for message in payload.cached_messages}
 
+        lines = []
+
         for message_id in sorted(payload.message_ids):
-            await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+            saved = await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+            sent_at = f"{discord.utils.snowflake_time(message_id):%Y-%m-%d %H:%M:%S} UTC"
+
+            if saved:
+                lines.append(f"[ {sent_at} ] [ User ID: {saved.get("user_id")} ] [ Message ID: {message_id} ]\n{self._describe_message(saved)}\n")
+            else:
+                lines.append(f"[ {sent_at} ] [ Message ID: {message_id} ]\nThis message was never logged.\n")
+
+        # Too many to show in an embed, so attach them all as a file
+        embed = Embeds.warning(f"{len(lines)} messages were bulk deleted in <#{payload.channel_id}>.")
+        file = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted_messages.txt")
+        logs.post("messages", embed, payload.guild_id, file=file)
 
     # ========
     # PROFILES
@@ -280,18 +340,102 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        if logs.is_logged(member.guild.id):
-            await media.queue_avatars(member)
+        if not logs.is_logged(member.guild.id):
+            return
 
+        await logs.save_event("members", "join", member.guild.id, member.id, details={"username": member.name, "created_at": member.created_at, "is_bot": member.bot})
+        await media.queue_avatars(member)
+
+        embed = Embeds.success(f"<@{member.id}> joined the server. Their account was created <t:{int(member.created_at.timestamp())}:R>.")
+        self._post_member(member, embed)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        if not logs.is_logged(member.guild.id):
+            return
+
+        roles = [role for role in member.roles if not role.is_default()]
+        await logs.save_event("members", "leave", member.guild.id, member.id, details={"username": member.name, "joined_at": member.joined_at, "roles": [role.id for role in roles]})
+
+        embed = Embeds.warning(f"<@{member.id}> left the server{f", after joining <t:{int(member.joined_at.timestamp())}:R>" if member.joined_at else ""}.")
+
+        if roles:
+            embed.add_field(name="Roles", value=logs.shorten(" ".join(role.mention for role in roles), 1024), inline=False)
+        self._post_member(member, embed)
+
+    # Changes that only apply to one server
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
-        if logs.is_logged(after.guild.id) and before.guild_avatar != after.guild_avatar:
-            await media.queue_avatars(after)
+        if not logs.is_logged(after.guild.id):
+            return
 
+        if before.nick != after.nick:
+            await self._handle_profile_change(after, "nickname", before.nick, after.nick, after.guild.id)
+
+        if before.guild_avatar != after.guild_avatar:
+            await media.queue_avatars(after)
+            await self._handle_profile_change(after, "server_avatar", before.guild_avatar, after.guild_avatar, after.guild.id)
+
+        if before.premium_since != after.premium_since:
+            action = "boost_start" if after.premium_since else "boost_stop"
+            await logs.save_event("members", action, after.guild.id, after.id)
+
+            embed = Embeds.info(f"<@{after.id}> {"started" if after.premium_since else "stopped"} boosting the server.")
+            self._post_member(after, embed)
+
+        # Only saved, as the audit log posts this along with who did it
+        if before.roles != after.roles:
+            added = [role for role in after.roles if role not in before.roles]
+            removed = [role for role in before.roles if role not in after.roles]
+            await logs.save_event("members", "roles", after.guild.id, after.id, details={"added": [role.id for role in added], "removed": [role.id for role in removed]})
+
+    # Changes that apply everywhere on Discord
     @commands.Cog.listener()
     async def on_user_update(self, before: discord.User, after: discord.User):
+        if before.name != after.name:
+            await self._handle_profile_change(after, "username", before.name, after.name)
+
+        if before.global_name != after.global_name:
+            await self._handle_profile_change(after, "display_name", before.global_name, after.global_name)
+
         if before.avatar != after.avatar:
             await media.queue_avatars(after)
+            await self._handle_profile_change(after, "avatar", before.avatar, after.avatar)
+
+    # ==========
+    # MODERATION
+    # ==========
+
+    # Requires the View Audit Log permission
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
+        # Unknown types of entry are just a number until discord.py adds support for them
+        action = getattr(entry.action, "name", None)
+
+        if not logs.is_logged(entry.guild.id) or action not in _MODERATION_POSTS:
+            return
+
+        target_id = getattr(entry.target, "id", None)
+
+        # People changing their own nickname aren't moderating, and it's already logged as a profile change
+        if action == "member_update" and entry.user_id == target_id:
+            return
+
+        changes = {key: [self._describe_change(getattr(entry.before, key, None)), self._describe_change(value)] for key, value in entry.after}
+        channel = getattr(entry.extra, "channel", None)
+        count = getattr(entry.extra, "count", None) or getattr(entry.extra, "members_removed", None)
+
+        is_new = await logs.save_event("moderation", action, entry.guild.id, target_id, entry.user_id, {
+            "reason": entry.reason,
+            "changes": changes,
+            "channel_id": channel.id if channel else None,
+            "count": count,
+            "message_id": getattr(entry.extra, "message_id", None),
+            "rule": getattr(entry.extra, "automod_rule_name", None)
+        }, entry.id)
+
+        if is_new:
+            self._post_moderation(entry, action, target_id, changes, channel, count)
 
     # =====
     # VOICE
@@ -312,6 +456,12 @@ class Logs(commands.Cog):
                 # Someone leaving has no current channel, so use the one they left
                 channel = new_channel or old_channel
                 await logs.save("voice", (member.id, member.guild.id, channel.id, action, now))
+
+                if action in _VOICE_POSTS:
+                    details = _VOICE_POSTS[action].format(old=old_channel.id if old_channel else None, new=channel.id)
+                    embed = Embeds.info(f"<@{member.id}> {details}.")
+                    embed.set_footer(text=f"User ID: {member.id}")
+                    logs.post("voice", embed, member.guild.id)
 
             if old_channel != new_channel:
                 await logs.close_session(member.guild.id, member.id, now)
@@ -413,6 +563,23 @@ class Logs(commands.Cog):
     # INTERNAL HELPERS
     # ================
 
+    # Warns about log channels that can't be found, or that people other than bot admins can see
+    async def _check_channels(self, guild: discord.Guild):
+        for channel_id in {channel_id for channel_id in logs.get_log_channels(guild.id).values() if channel_id}:
+            try:
+                # Archived threads have to be fetched, as Discord only lists the active ones
+                channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+            except Exception as e:
+                Logger.warning(f"Log channel (ID: {channel_id}) could not be found in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+                continue
+
+            # Includes anyone with the Administrator permission, as they can see every channel no matter what
+            viewers = [member.name for member in guild.members if member != guild.me and not is_admin(member.id) and channel.permissions_for(member).view_channel]
+
+            if viewers:
+                names = ", ".join(f"\"{name}\"" for name in viewers[:5]) + (f" & {len(viewers) - 5} more" if len(viewers) > 5 else "")
+                Logger.warning(f"Log channel \"{channel.name}\" (ID: {channel_id}) can be seen by people who aren't bot admins: {names}.")
+
     # Accepts a link to a message or just its ID. The message ID is always the last part of a link
     def _parse_message_id(self, value: str) -> int | None:
         match = re.fullmatch(r"(?:https://\S+/)?(\d{15,20})", value.strip())
@@ -428,6 +595,9 @@ class Logs(commands.Cog):
 
         if is_new:
             await media.queue_message(message)
+
+            if logs.get_guild_id(message) is None:
+                await self._post_dm(message)
 
         return is_new
 
@@ -448,6 +618,71 @@ class Logs(commands.Cog):
         await logs.save_deletion(message_id, guild_id, channel_id, saved["user_id"] if saved else 0, saved["is_bot"] if saved else False)
 
         return saved
+
+    # Text of a saved message, along with the names of anything attached to it
+    def _describe_message(self, saved: dict) -> str:
+        extras = saved.get("extras") or {}
+        lines = [saved.get("content")] if saved.get("content") else []
+
+        lines += [f"Attachment: {a["filename"]}" for a in extras.get("attachments", [])]
+        lines += [f"Sticker: {sticker["name"]}" for sticker in extras.get("stickers", [])]
+
+        if extras.get("poll"):
+            lines.append(f"Poll: {extras["poll"]["question"]}")
+
+        # Mostly messages from bots, which are often nothing but an embed
+        if not lines:
+            lines += [embed.get("description") or embed.get("title") or "Embed" for embed in extras.get("embeds", [])]
+
+        return "\n".join(lines) or "No text."
+
+    # Adds the button for viewing media, if a message has any
+    def _get_media_view(self, message_id: int, extras: dict | None) -> discord.ui.View | None:
+        if not media.is_enabled() or not any((extras or {}).get(key) for key in ("attachments", "stickers", "embeds")):
+            return None
+
+        return create_media_view("message", message_id)
+
+    def _post_edit(self, message: discord.Message, saved: dict | None):
+        guild_id = logs.get_guild_id(message)
+        old = self._describe_message(saved) if saved else "Unknown, as it was sent before logging started."
+        new = self._describe_message({"content": logs.get_content(message), "extras": json.loads(logs.get_extras(message) or "{}")})
+
+        embed = Embeds.info(f"<@{message.author.id}> edited [a message]({message.jump_url}) in {"a DM" if guild_id is None else f"<#{message.channel.id}>"}.")
+        embed.add_field(name="Before", value=logs.shorten(old, 1024), inline=False)
+        embed.add_field(name="After", value=logs.shorten(new, 1024), inline=False)
+        embed.set_footer(text=f"User ID: {message.author.id} | Message ID: {message.id}")
+
+        logs.post("bot" if guild_id is None else "messages", embed, guild_id)
+
+    def _post_deletion(self, payload: discord.RawMessageDeleteEvent, saved: dict | None):
+        place = "a DM" if payload.guild_id is None else f"<#{payload.channel_id}>"
+
+        if saved:
+            embed = Embeds.warning(f"A message from <@{saved.get("user_id")}> was deleted in {place}.\n\n{logs.shorten(self._describe_message(saved), 3500)}")
+            embed.set_footer(text=f"User ID: {saved.get("user_id")} | Message ID: {payload.message_id}")
+        else:
+            embed = Embeds.warning(f"A message was deleted in {place}, but it was sent before logging started.")
+            embed.set_footer(text=f"Message ID: {payload.message_id}")
+
+        view = self._get_media_view(payload.message_id, saved.get("extras") if saved else None)
+        logs.post("bot" if payload.guild_id is None else "messages", embed, payload.guild_id, view=view)
+
+    async def _post_dm(self, message: discord.Message):
+        extras = json.loads(logs.get_extras(message) or "{}")
+        content = logs.shorten(self._describe_message({"content": logs.get_content(message), "extras": extras}), 3500)
+
+        # Discord doesn't always say who the other person is, so the bot's own messages might only have the channel
+        if message.author.id == self.bot.user.id:
+            recipient = getattr(message.channel, "recipient", None)
+            title = f"Sent a DM to {f"<@{recipient.id}>" if recipient else "someone"}."
+        else:
+            title = f"Received a DM from <@{message.author.id}>."
+
+        embed = Embeds.info(f"{title}\n\n{content}")
+        embed.set_footer(text=f"User ID: {message.author.id} | Channel ID: {message.channel.id} | Message ID: {message.id}")
+
+        logs.post("bot", embed, view=self._get_media_view(message.id, extras))
 
     # Whether someone actually changed a message, rather than Discord updating it
     def _is_edited(self, message: discord.Message, saved: dict | None, extras: dict) -> bool:
@@ -509,6 +744,83 @@ class Logs(commands.Cog):
             for user_id, channel_id in members.items():
                 await logs.open_session(guild.id, user_id, channel_id, now)
 
+    # Saves & posts a change to someone's profile. Without a server it's posted to every one they are in
+    async def _handle_profile_change(self, user: discord.User | discord.Member, field: str, before, after, guild_id: int = None):
+        guilds = [guild for guild in user.mutual_guilds if logs.is_logged(guild.id) and guild_id in (None, guild.id)]
+
+        if not guilds:
+            return
+
+        is_avatar = field in ("avatar", "server_avatar")
+
+        # The link to a profile picture might stop working, but the key matches the filename of the saved copy
+        old, new = (before.key if before else None, after.key if after else None) if is_avatar else (before, after)
+        await logs.save_event("profiles", field, guild_id, user.id, details={"before": old, "after": new})
+
+        name = {"avatar": "profile picture", "server_avatar": "server profile picture"}.get(field, field.replace("_", " "))
+        embed = Embeds.info(f"<@{user.id}> changed their {name}.")
+        embed.set_footer(text=f"User ID: {user.id}")
+
+        if is_avatar:
+            embed.set_thumbnail(url=user.display_avatar.url)
+        else:
+            embed.add_field(name="Before", value=discord.utils.escape_markdown(before or "None"))
+            embed.add_field(name="After", value=discord.utils.escape_markdown(after or "None"))
+
+        for guild in guilds:
+            view = create_media_view("user", user.id) if is_avatar and media.is_enabled() else None
+            logs.post("members", embed.copy(), guild.id, view=view)
+
+    def _post_member(self, member: discord.Member, embed: discord.Embed):
+        embed.set_footer(text=f"Username: {member.name} | User ID: {member.id}")
+        embed.set_thumbnail(url=member.display_avatar.url)
+        logs.post("members", embed, member.guild.id)
+
+    def _add_role_fields(self, embed: discord.Embed, added: list, removed: list):
+        for name, roles in (("Added", added), ("Removed", removed)):
+            if roles:
+                embed.add_field(name=name, value=logs.shorten(" ".join(f"<@&{role.id}>" for role in roles), 1024), inline=False)
+
+    # Turns the value of an audit log change into something that can be saved & read
+    def _describe_change(self, value):
+        if isinstance(value, list):
+            return [self._describe_change(item) for item in value]
+
+        return getattr(value, "id", value)
+
+    def _post_moderation(self, entry: discord.AuditLogEntry, action: str, target_id: int | None, changes: dict, channel, count: int | None):
+        description = _MODERATION_POSTS[action].format(
+            actor=f"<@{entry.user_id}>",
+            target=f"<@{target_id}>",
+            target_channel=f"<#{target_id}>",
+            channel=f"<#{channel.id}>" if channel else "an unknown channel",
+            count=count
+        )
+
+        embed = Embeds.warning(description) if action in ("kick", "ban", "member_prune", "bot_add") or action.startswith("automod") else Embeds.info(description)
+
+        # Discord lists added roles under after & removed ones under before
+        if action == "member_role_update":
+            self._add_role_fields(embed, getattr(entry.after, "roles", []), getattr(entry.before, "roles", []))
+
+        elif action == "member_update":
+            names = {"nick": "Nickname", "mute": "Server muted", "deaf": "Server deafened", "timed_out_until": "Timed out until"}
+
+            for key, (old, new) in changes.items():
+                if key == "timed_out_until":
+                    old, new = (f"<t:{int(value.timestamp())}:f>" if value else "None" for value in (old, new))
+                embed.add_field(name=names.get(key, key), value=logs.shorten(f"{old} → {new}", 1024), inline=False)
+
+        if getattr(entry.extra, "automod_rule_name", None):
+            embed.add_field(name="Rule", value=entry.extra.automod_rule_name, inline=False)
+
+        # Bans through the bot list the bot itself as the moderator, but the reason says who pressed the button
+        if entry.reason:
+            embed.add_field(name="Reason", value=logs.shorten(entry.reason, 1024), inline=False)
+
+        embed.set_footer(text=f"Moderator ID: {entry.user_id}{f" | Target ID: {target_id}" if target_id else ""}")
+        logs.post("moderation", embed, entry.guild.id)
+
     # Shared by every type of reaction event. An ID of 0 means Discord didn't say who did it
     async def _handle_reaction(self, payload, action: str, emoji: discord.PartialEmoji = None, user_id: int = 0, is_super: bool = False):
         if not logs.is_logged(payload.guild_id, payload.channel_id):
@@ -537,6 +849,13 @@ class Logs(commands.Cog):
         duration = int((time.monotonic() - started) * 1000) if started else None
 
         await self._save_command("command_finish", interaction, status, error, duration)
+
+        options = "\n".join(f"**{name}:** {discord.utils.escape_markdown(str(value))}" for name, value in logs.get_command_options(interaction).items())
+        create = {"completed": Embeds.success, "failed": Embeds.error}.get(status, Embeds.warning)
+
+        embed = create(f"<@{interaction.user.id}> used `/{logs.get_command_name(interaction)}` in <#{interaction.channel_id}>.{f"\n\n{logs.shorten(options, 2000)}" if options else ""}")
+        embed.set_footer(text=f"User ID: {interaction.user.id} | Result: {status}{f" | Took: {duration}ms" if duration is not None else ""}")
+        logs.post("bot", embed, interaction.guild_id)
 
     async def _save_command(self, query: str, interaction: discord.Interaction, status: str, error: str = None, duration: int = None):
         await logs.save(query, (

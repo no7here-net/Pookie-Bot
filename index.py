@@ -30,7 +30,7 @@ from utilities.output import Logger
 from utilities.helpers import is_verified, format_duration
 from utilities.interactions import VerificationView
 from utilities.minecraft import close_http_session
-from utilities.logs import finish_saving
+from utilities.logs import finish_saving, stop_posting
 
 import utilities.database as db
 
@@ -87,6 +87,14 @@ class PookieBot(commands.Bot):
             await close_http_session()
         except Exception as e:
             Logger.warning("Failed to close the shared HTTP session cleanly.", str(e))
+
+        # Send any logs still waiting to be posted, as this needs the connection to Discord
+        Logger.info("Bot is disconnecting from Discord.")
+
+        try:
+            await stop_posting()
+        except Exception as e:
+            Logger.warning("Failed to post the remaining logs cleanly.", str(e))
 
         # Let any events that are still being saved finish first
         try:
