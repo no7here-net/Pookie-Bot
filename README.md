@@ -22,6 +22,14 @@
 - [x] Invites
     - [x] Automatic kicks
     - [x] Manual invites
+- [ ] Logs
+    - [x] Messages & DMs
+    - [x] Media
+    - [x] Members & profiles
+    - [x] Moderation
+    - [x] Voice
+    - [x] Commands & bot events
+    - [ ] Server changes
 - [ ] Minecraft
     - [x] Whitelist
     - [x] Unlink

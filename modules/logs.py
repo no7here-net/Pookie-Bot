@@ -246,6 +246,7 @@ class Logs(commands.Cog):
             guild = self.bot.get_guild(server_config.get("guild_id"))
 
             if guild:
+                await self._check_channels(guild)
                 await self._sync_sessions(guild)
 
         await self._catch_up(point)
@@ -562,6 +563,23 @@ class Logs(commands.Cog):
     # INTERNAL HELPERS
     # ================
 
+    # Warns about log channels that can't be found, or that people other than bot admins can see
+    async def _check_channels(self, guild: discord.Guild):
+        for channel_id in {channel_id for channel_id in logs.get_log_channels(guild.id).values() if channel_id}:
+            try:
+                # Archived threads have to be fetched, as Discord only lists the active ones
+                channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+            except Exception as e:
+                Logger.warning(f"Log channel (ID: {channel_id}) could not be found in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+                continue
+
+            # Includes anyone with the Administrator permission, as they can see every channel no matter what
+            viewers = [member.name for member in guild.members if member != guild.me and not is_admin(member.id) and channel.permissions_for(member).view_channel]
+
+            if viewers:
+                names = ", ".join(f"\"{name}\"" for name in viewers[:5]) + (f" & {len(viewers) - 5} more" if len(viewers) > 5 else "")
+                Logger.warning(f"Log channel \"{channel.name}\" (ID: {channel_id}) can be seen by people who aren't bot admins: {names}.")
+
     # Accepts a link to a message or just its ID. The message ID is always the last part of a link
     def _parse_message_id(self, value: str) -> int | None:
         match = re.fullmatch(r"(?:https://\S+/)?(\d{15,20})", value.strip())
@@ -831,6 +849,13 @@ class Logs(commands.Cog):
         duration = int((time.monotonic() - started) * 1000) if started else None
 
         await self._save_command("command_finish", interaction, status, error, duration)
+
+        options = "\n".join(f"**{name}:** {discord.utils.escape_markdown(str(value))}" for name, value in logs.get_command_options(interaction).items())
+        create = {"completed": Embeds.success, "failed": Embeds.error}.get(status, Embeds.warning)
+
+        embed = create(f"<@{interaction.user.id}> used `/{logs.get_command_name(interaction)}` in <#{interaction.channel_id}>.{f"\n\n{logs.shorten(options, 2000)}" if options else ""}")
+        embed.set_footer(text=f"User ID: {interaction.user.id} | Result: {status}{f" | Took: {duration}ms" if duration is not None else ""}")
+        logs.post("bot", embed, interaction.guild_id)
 
     async def _save_command(self, query: str, interaction: discord.Interaction, status: str, error: str = None, duration: int = None):
         await logs.save(query, (
