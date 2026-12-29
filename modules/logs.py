@@ -17,6 +17,8 @@
 # ========================================================================
 # Listens for Discord & bot events and passes them to utilities/logs.py
 # - Messages & DMs (sent, edited, deleted)
+# - Voice activity & sessions
+# - Reactions & poll votes
 # - Catching up on messages missed whilst offline
 
 import asyncio
@@ -33,6 +35,20 @@ from utilities.config import config
 # Catching up starts this far before the last known message, as messages aren't always saved in the exact order they were sent
 _CATCH_UP_OVERLAP = 300
 
+# A voice session carries on if the bot was gone for less than this many seconds and the person is still in the same channel
+_SESSION_GAP = 300
+
+# Voice states worth logging, along with what to call them when they switch on & off
+_VOICE_STATES = {
+    "self_mute": ("self_mute", "self_unmute"),
+    "self_deaf": ("self_deafen", "self_undeafen"),
+    "mute": ("server_mute", "server_unmute"),
+    "deaf": ("server_deafen", "server_undeafen"),
+    "self_stream": ("stream_start", "stream_stop"),
+    "self_video": ("camera_on", "camera_off"),
+    "suppress": ("suppress", "unsuppress")
+}
+
 class Logs(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -44,14 +60,21 @@ class Logs(commands.Cog):
         # When the connection to Discord dropped, or None whilst connected
         self.disconnected_at = None
 
+        # Voice events are handled one at a time, so quickly leaving after joining can't be saved the wrong way round
+        self.voice_lock = asyncio.Lock()
+
         # Starts retrying events the database missed when cog starts
         self.unsaved_retry.start()
+
+        # Starts keeping voice sessions up to date when cog starts
+        self.session_refresher.start()
 
     async def cog_load(self):
         self.catch_up_point = await logs.fetch_catch_up_point()
 
     def cog_unload(self):
         self.unsaved_retry.cancel()
+        self.session_refresher.cancel()
 
     # ==========
     # CONNECTION
@@ -68,6 +91,15 @@ class Logs(commands.Cog):
 
         self.disconnected_at = None
         self.catch_up_point = None
+
+        # Anything still waiting has to be saved first, or the open voice sessions would be out of date
+        await logs.retry_unsaved()
+
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await self._sync_sessions(guild)
 
         await self._catch_up(point)
 
@@ -127,6 +159,62 @@ class Logs(commands.Cog):
             await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
 
     # =====
+    # VOICE
+    # =====
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        if not logs.is_logged(member.guild.id):
+            return
+
+        # Taken before waiting for the lock, as discord.py updates the voice state in place if something else happens in the meantime
+        now = logs.utc_now()
+        actions = self._get_voice_actions(before, after)
+        old_channel, new_channel = before.channel, after.channel
+
+        async with self.voice_lock:
+            for action in actions:
+                # Someone leaving has no current channel, so use the one they left
+                channel = new_channel or old_channel
+                await logs.save("voice", (member.id, member.guild.id, channel.id, action, now))
+
+            if old_channel != new_channel:
+                await logs.close_session(member.guild.id, member.id, now)
+
+                if new_channel:
+                    await logs.open_session(member.guild.id, member.id, new_channel.id, now)
+
+    # =================
+    # REACTIONS & POLLS
+    # =================
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        await self._handle_reaction(payload, "add", payload.emoji, payload.user_id, payload.burst)
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
+        await self._handle_reaction(payload, "remove", payload.emoji, payload.user_id, payload.burst)
+
+    # Someone removed every reaction from a message. Discord doesn't say who
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent):
+        await self._handle_reaction(payload, "clear")
+
+    # Someone removed every reaction of one emoji from a message
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear_emoji(self, payload: discord.RawReactionClearEmojiEvent):
+        await self._handle_reaction(payload, "clear_emoji", payload.emoji)
+
+    @commands.Cog.listener()
+    async def on_raw_poll_vote_add(self, payload: discord.RawPollVoteActionEvent):
+        await self._handle_vote(payload, "add")
+
+    @commands.Cog.listener()
+    async def on_raw_poll_vote_remove(self, payload: discord.RawPollVoteActionEvent):
+        await self._handle_vote(payload, "remove")
+
+    # =====
     # TASKS
     # =====
 
@@ -137,6 +225,27 @@ class Logs(commands.Cog):
             await logs.retry_unsaved()
         except Exception as e:
             Logger.warning("A critical error occurred whilst saving waiting events, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Marks everyone in voice as still being there, so if the bot crashes their session can be closed at the right time
+    @tasks.loop(seconds=60)
+    async def session_refresher(self):
+        try:
+            # What the bot remembers can't be trusted whilst it's disconnected
+            if self.disconnected_at:
+                return
+
+            for server_config in config.get("servers") or []:
+                guild = self.bot.get_guild(server_config.get("guild_id"))
+
+                if guild:
+                    await logs.refresh_sessions(guild.id, list(self._get_voice_members(guild).items()))
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst refreshing voice sessions, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @session_refresher.before_loop
+    async def before_session_refresher(self):
+        await self.bot.wait_until_ready()
 
     # ================
     # INTERNAL HELPERS
@@ -179,6 +288,70 @@ class Logs(commands.Cog):
 
         # Only bots can edit embeds themselves, for anyone else it's just a link preview
         return message.author.bot and extras.get("embeds") != old_extras.get("embeds")
+
+    # Works out what changed in someone's voice state
+    def _get_voice_actions(self, before: discord.VoiceState, after: discord.VoiceState) -> list:
+        actions = []
+
+        if before.channel != after.channel:
+            if not before.channel:
+                actions.append("join")
+            elif not after.channel:
+                # Everything else switches off when leaving, which isn't worth logging
+                return ["leave"]
+            else:
+                actions.append("move")
+
+        for name, (on, off) in _VOICE_STATES.items():
+            old, new = getattr(before, name), getattr(after, name)
+
+            if old != new:
+                actions.append(on if new else off)
+
+        return actions
+
+    # Everyone currently in voice, as user ID to channel ID
+    def _get_voice_members(self, guild: discord.Guild) -> dict:
+        return {user_id: channel.id for channel in [*guild.voice_channels, *guild.stage_channels] for user_id in channel.voice_states}
+
+    # Matches the saved voice sessions with who is actually in voice, as people may have joined or left whilst the bot was offline
+    async def _sync_sessions(self, guild: discord.Guild):
+        async with self.voice_lock:
+            sessions = await logs.fetch_open_sessions(guild.id)
+
+            # Can't be checked right now, so leave them alone
+            if sessions is None:
+                return
+
+            now = logs.utc_now()
+            members = self._get_voice_members(guild)
+
+            for user_id, channel_id, last_seen_at in sessions:
+                if members.get(user_id) == channel_id and (now - last_seen_at).total_seconds() < _SESSION_GAP:
+                    del members[user_id]
+                else:
+                    # Close it when they were last seen, rather than counting time nobody can vouch for
+                    await logs.close_session(guild.id, user_id, last_seen_at)
+
+            for user_id, channel_id in members.items():
+                await logs.open_session(guild.id, user_id, channel_id, now)
+
+    # Shared by every type of reaction event. An ID of 0 means Discord didn't say who did it
+    async def _handle_reaction(self, payload, action: str, emoji: discord.PartialEmoji = None, user_id: int = 0, is_super: bool = False):
+        if not logs.is_logged(payload.guild_id, payload.channel_id):
+            return
+
+        # The name is missing if it's a custom emoji that has since been deleted
+        name = (emoji.name or "unknown") if emoji else ""
+        emoji_id = emoji.id if emoji else None
+
+        await logs.save("reaction", (payload.message_id, user_id, payload.guild_id, payload.channel_id, name, emoji_id, is_super, action, logs.utc_now()))
+
+    async def _handle_vote(self, payload: discord.RawPollVoteActionEvent, action: str):
+        if not logs.is_logged(payload.guild_id, payload.channel_id):
+            return
+
+        await logs.save("poll", (payload.message_id, payload.user_id, payload.guild_id, payload.channel_id, payload.answer_id, action, logs.utc_now()))
 
     # Saves every message sent since the given message ID
     async def _catch_up(self, point: int | None):
