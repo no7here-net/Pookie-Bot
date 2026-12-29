@@ -84,6 +84,9 @@ _wake_events = []
 # Sources & files being worked on right now, so two workers never pick the same one
 _active = set()
 
+# Downloads are finished one at a time, as several adding files at once can leave the database waiting on itself
+_finish_lock = asyncio.Lock()
+
 # Space taken up by each file in the cache, including space reserved for downloads still running
 _space = {}
 
@@ -579,7 +582,7 @@ async def _fetch_file(item: dict, url: str, path: str) -> tuple:
 
 # Links a use to its file, adding the file if it's new. Returns whether that was possible, as a file that's already known might have since been removed
 async def _finish_download(item: dict, file_hash: str, path: str = None, size: int = None, content_type: str = None) -> bool:
-    async with db.conn_pool.acquire() as conn:
+    async with _finish_lock, db.conn_pool.acquire() as conn:
         await conn.begin()
 
         try:
