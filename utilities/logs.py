@@ -371,11 +371,11 @@ async def fetch_open_sessions(guild_id: int) -> tuple | None:
 # OTHER EVENTS
 # ============
 
-# Saves an event that doesn't have its own table
-async def save_event(category: str, action: str, guild_id: int = None, user_id: int = None, actor_id: int = None, details: dict = None) -> bool:
+# Saves an event that doesn't have its own table. If Discord gives the event an ID then use it, so it can't be saved twice
+async def save_event(category: str, action: str, guild_id: int = None, user_id: int = None, actor_id: int = None, details: dict = None, event_id: int = None) -> bool:
     details = json.dumps(details, ensure_ascii=False, default=str) if details else None
 
-    return await save("event", (str(uuid.uuid4()), guild_id, user_id, actor_id, category, action, details, utc_now()))
+    return await save("event", (str(event_id or uuid.uuid4()), guild_id, user_id, actor_id, category, action, details, utc_now()))
 
 # =======
 # REMOVAL
