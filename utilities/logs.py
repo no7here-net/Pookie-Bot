@@ -20,7 +20,7 @@
 # - Event saving (immediate, with a local file as backup if the database is down)
 # - Message lookups
 # - Voice session tracking
-# - Log channel helpers
+# - Posting to log channels (queued, as Discord limits how fast messages can be sent)
 
 import aiomysql
 import discord
@@ -30,9 +30,12 @@ import json
 import os
 import uuid
 
+from collections import deque
+
 import utilities.database as db
 
-from utilities.config import get_guild_config
+from utilities.config import config, get_guild_config
+from utilities.embeds import Embeds
 from utilities.output import Logger
 
 # Events waiting for the database to come back, one per line
@@ -103,6 +106,18 @@ _has_unsaved = os.path.exists(_UNSAVED_PATH)
 # Saves currently running, so shutdown can wait for them
 _in_flight = set()
 
+# Types of log that can be posted. DMs to the bot are posted under bot, along with its own logs & commands
+_LOG_CATEGORIES = ("bot", "messages", "members", "moderation", "voice")
+
+# Posts waiting to be sent for each log channel. If Discord is down for long enough to fill this the oldest are dropped, as they're all in the database anyway
+_MAX_WAITING_POSTS = 5000
+_post_queues = {}
+_post_workers = {}
+_bot = None
+
+# Log channels that can't be posted to right now, so it's only reported once
+_broken_channels = set()
+
 # =======
 # HELPERS
 # =======
@@ -115,18 +130,22 @@ def utc_now() -> datetime.datetime:
 def to_utc(value: datetime.datetime) -> datetime.datetime:
     return value.astimezone(datetime.UTC).replace(tzinfo=None)
 
-# Every channel logs are posted to in a server
-def get_log_channels(guild_id: int) -> set:
-    channels = get_guild_config(guild_id).get("channels") or {}
+# Cuts text down to fit in an embed
+def shorten(text: str, length: int) -> str:
+    return text if len(text) <= length else f"{text[:length - 3]}..."
 
-    return {channel_id for name, channel_id in channels.items() if channel_id and (name == "logs" or name.startswith("log_"))}
+# Where each type of log is posted in a server, as either a channel or thread ID. A single ID in the config is used for all of them
+def get_log_channels(guild_id: int) -> dict:
+    channels = (get_guild_config(guild_id).get("channels") or {}).get("logs")
+
+    return channels if isinstance(channels, dict) else dict.fromkeys(_LOG_CATEGORIES, channels)
 
 # Whether an event from this place should be logged. DMs always are, servers only if they are in the config, and log channels never are or the bot would log itself forever
 def is_logged(guild_id: int | None, channel_id: int | None = None) -> bool:
     if guild_id is None:
         return True
 
-    return bool(get_guild_config(guild_id)) and channel_id not in get_log_channels(guild_id)
+    return bool(get_guild_config(guild_id)) and channel_id not in get_log_channels(guild_id).values()
 
 # Server a message was sent in, or None for DMs. Until a server has loaded, its messages have no server attached but the channel still knows the ID
 def get_guild_id(message: discord.Message) -> int | None:
@@ -390,6 +409,137 @@ async def delete_user(user_id: int) -> int:
             raise
 
     return deleted
+
+# =======
+# POSTING
+# =======
+
+# Starts posting to log channels, including everything that goes through Logger
+def start_posting(bot: discord.Client):
+    global _bot
+
+    _bot = bot
+    loop = asyncio.get_running_loop()
+
+    # Logger is also used from other threads, so everything is handed over to the bot's own one
+    def listener(label: str, message: str, output: str | None):
+        try:
+            loop.call_soon_threadsafe(_post_log_entry, label, message, output)
+        except RuntimeError:
+            # The bot has already stopped, so there is nowhere to post it
+            pass
+
+    Logger.set_listener(listener)
+
+# Gives waiting posts a few seconds to be sent, then stops
+async def stop_posting():
+    global _bot
+
+    # Lets anything Logger has just handed over reach the queue
+    await asyncio.sleep(0)
+    Logger.set_listener(None)
+
+    if _bot and _bot.is_ready():
+        for _ in range(50):
+            if not any(_post_queues.values()):
+                break
+            await asyncio.sleep(0.1)
+
+    # Nothing can be queued from here on
+    _bot = None
+    workers = [worker for worker, _ in _post_workers.values()]
+
+    for worker in workers:
+        worker.cancel()
+
+    await asyncio.gather(*workers, return_exceptions=True)
+    _post_workers.clear()
+    _post_queues.clear()
+
+# Queues a log to be posted. Without a server it goes to all of them, which is only for DMs & the bot itself
+def post(category: str, embed: discord.Embed, guild_id: int = None, view: discord.ui.View = None, file: discord.File = None):
+    if not _bot:
+        return
+
+    embed.timestamp = embed.timestamp or discord.utils.utcnow()
+    guild_ids = [guild_id] if guild_id else [server.get("guild_id") for server in config.get("servers") or []]
+
+    for channel_id in {get_log_channels(guild_id).get(category) for guild_id in guild_ids}:
+        # Left as null in the config, so it's only saved to the database
+        if not channel_id:
+            continue
+
+        if channel_id not in _post_workers:
+            event = asyncio.Event()
+            _post_queues[channel_id] = deque(maxlen=_MAX_WAITING_POSTS)
+            _post_workers[channel_id] = (asyncio.create_task(_send_posts(_bot, channel_id, event)), event)
+
+        _post_queues[channel_id].append((embed, view, file))
+        _post_workers[channel_id][1].set()
+
+# Sends the posts for one channel. If several are waiting they share a message, which keeps up during busy periods
+async def _send_posts(bot: discord.Client, channel_id: int, event: asyncio.Event):
+    await bot.wait_until_ready()
+    waiting = _post_queues[channel_id]
+
+    while True:
+        if not waiting:
+            event.clear()
+            await event.wait()
+
+        # Left in the queue until they're sent, so shutdown knows to wait for them
+        posts = _get_next_posts(waiting)
+        _, view, file = posts[0]
+
+        try:
+            channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+            await channel.send(
+                embeds=[embed for embed, _, _ in posts],
+                allowed_mentions=discord.AllowedMentions.none(),
+                silent=True,
+                **({"view": view} if view else {}),
+                **({"file": file} if file else {})
+            )
+            _broken_channels.discard(channel_id)
+        except Exception as e:
+            if channel_id not in _broken_channels:
+                _broken_channels.add(channel_id)
+                Logger.warning(f"Failed to post to log channel (ID: {channel_id}). Events are still being saved to the database. Check log.", str(e), post=False)
+
+        # A full queue may have already dropped some of these
+        for entry in posts:
+            if waiting and waiting[0] is entry:
+                waiting.popleft()
+
+# Picks what fits in the next message, which is up to 10 embeds & 6000 characters. Anything with a button or file goes on its own, so it's clear what it belongs to
+def _get_next_posts(waiting: deque) -> list:
+    posts = []
+    length = 0
+
+    for entry in waiting:
+        embed, view, file = entry
+        length += len(embed)
+
+        if posts and (view or file or length > 6000 or len(posts) == 10):
+            break
+
+        posts.append(entry)
+
+        if view or file:
+            break
+
+    return posts
+
+# Posts something that went through Logger
+def _post_log_entry(label: str, message: str, output: str | None):
+    create = {"E": Embeds.error, "W": Embeds.warning, "S": Embeds.success}.get(label, Embeds.info)
+    description = shorten(discord.utils.escape_markdown(message), 2000)
+
+    # The end of an error is the part that says what went wrong
+    if output:
+        description += f"\n```\n{output[-1500:].replace("`", "'")}\n```"
+
+    post("bot", create(description))
 
 # ================
 # INTERNAL HELPERS

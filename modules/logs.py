@@ -81,6 +81,7 @@ class Logs(commands.Cog):
         self.session_refresher.start()
 
     async def cog_load(self):
+        logs.start_posting(self.bot)
         self.catch_up_point = await logs.fetch_catch_up_point()
         await media.start(self.bot)
 
