@@ -107,7 +107,7 @@ _has_unsaved = os.path.exists(_UNSAVED_PATH)
 _in_flight = set()
 
 # Types of log that can be posted. DMs to the bot are posted under bot, along with its own logs & commands
-_LOG_CATEGORIES = ("bot", "messages", "members", "moderation", "voice")
+_LOG_CATEGORIES = ("bot", "messages", "members", "moderation", "server", "voice")
 
 # Posts waiting to be sent for each log channel. If Discord is down for long enough to fill this the oldest are dropped, as they're all in the database anyway
 _MAX_WAITING_POSTS = 5000
@@ -145,7 +145,11 @@ def is_logged(guild_id: int | None, channel_id: int | None = None) -> bool:
     if guild_id is None:
         return True
 
-    return bool(get_guild_config(guild_id)) and channel_id not in get_log_channels(guild_id).values()
+    if not get_guild_config(guild_id):
+        return False
+
+    # Not every event has a channel, which must not be confused with a type of log that's been left as null
+    return channel_id is None or channel_id not in get_log_channels(guild_id).values()
 
 # Server a message was sent in, or None for DMs. Until a server has loaded, its messages have no server attached but the channel still knows the ID
 def get_guild_id(message: discord.Message) -> int | None:

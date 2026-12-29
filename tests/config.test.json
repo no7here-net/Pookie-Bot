@@ -59,6 +59,7 @@
                 "messages": null,
                 "members": null,
                 "moderation": null,
+                "server": null,
                 "voice": null
             }
         }

@@ -22,12 +22,13 @@
 # - Reactions & poll votes
 # - Commands, buttons & modals
 # - Members & profiles
-# - Moderation (through Discord's audit log, as that's the only place that says who did something)
+# - Moderation & server changes (through Discord's audit log, as that's the only place that says who did something)
 # - Media
 # - Admin commands for viewing & removing what has been saved
 # - Catching up on messages missed whilst offline
 
 import asyncio
+import datetime
 import io
 import json
 import re
@@ -96,6 +97,31 @@ _MODERATION_POSTS = {
     "automod_timeout_member": "AutoMod timed out {target}.",
     "automod_quarantine_user": "AutoMod quarantined {target}."
 }
+
+# What each type of server change is called. Anything not listed here or under moderation is still logged, just by its name in the audit log
+_SERVER_POSTS = {
+    "guild": "the server settings",
+    "channel": "the channel {target}",
+    "overwrite": "the permissions of {extra} in {target}",
+    "role": "the role {target}",
+    "invite": "the invite {target}",
+    "webhook": "the webhook {target}",
+    "emoji": "the emoji {target}",
+    "sticker": "the sticker {target}",
+    "soundboard_sound": "the soundboard sound {target}",
+    "integration": "the integration {target}",
+    "stage_instance": "the stage in {channel}",
+    "scheduled_event": "the event {target}",
+    "thread": "the thread {target}",
+    "app_command_permission": "the command permissions of {target}",
+    "automod_rule": "the AutoMod rule {target}",
+    "onboarding_prompt": "the onboarding question {target}",
+    "onboarding": "the onboarding settings",
+    "home_settings": "the server guide"
+}
+
+# Changes that aren't worth posting, as they're either duplicates of another one or only mean something to Discord
+_IGNORED_CHANGES = ("id", "color", "secondary_color", "tertiary_color", "expire_behavior", "guild", "application_id")
 
 class Logs(commands.Cog):
     logs_group = app_commands.Group(name="logs", description="View & manage everything Pookie Bot has logged.")
@@ -409,33 +435,50 @@ class Logs(commands.Cog):
     # Requires the View Audit Log permission
     @commands.Cog.listener()
     async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
-        # Unknown types of entry are just a number until discord.py adds support for them
-        action = getattr(entry.action, "name", None)
-
-        if not logs.is_logged(entry.guild.id) or action not in _MODERATION_POSTS:
+        if not logs.is_logged(entry.guild.id):
             return
 
-        target_id = getattr(entry.target, "id", None)
+        action = entry.action.name
+        target_id = getattr(entry, "_target_id", None)
+        category = "moderation" if action in _MODERATION_POSTS else "server"
 
         # People changing their own nickname aren't moderating, and it's already logged as a profile change
         if action == "member_update" and entry.user_id == target_id:
             return
 
-        changes = {key: [self._describe_change(getattr(entry.before, key, None)), self._describe_change(value)] for key, value in entry.after}
+        # Discord adds new kinds of changes that discord.py can't always read, which shouldn't stop the rest from being logged
+        try:
+            changes = {key: [self._describe_change(getattr(entry.before, key, None)), self._describe_change(value)] for key, value in entry.after}
+        except Exception as e:
+            changes = {}
+            Logger.warning(f"Failed to read what changed in an audit log entry (ID: {entry.id}). Check log.", str(e) or type(e).__name__)
+
         channel = getattr(entry.extra, "channel", None)
         count = getattr(entry.extra, "count", None) or getattr(entry.extra, "members_removed", None)
 
-        is_new = await logs.save_event("moderation", action, entry.guild.id, target_id, entry.user_id, {
+        details = {
             "reason": entry.reason,
             "changes": changes,
             "channel_id": channel.id if channel else None,
             "count": count,
             "message_id": getattr(entry.extra, "message_id", None),
             "rule": getattr(entry.extra, "automod_rule_name", None)
-        }, entry.id)
+        }
 
-        if is_new:
+        # Only moderation is about a person, so for anything else the target goes with the details instead
+        if category == "server":
+            details["target_id"] = target_id
+
+        user_id = target_id if category == "moderation" else None
+        is_new = await logs.save_event(category, action, entry.guild.id, user_id, entry.user_id, details, entry.id)
+
+        if not is_new:
+            return
+
+        if category == "moderation":
             self._post_moderation(entry, action, target_id, changes, channel, count)
+        else:
+            self._post_server_change(entry, action, target_id, changes)
 
     # =====
     # VOICE
@@ -783,8 +826,25 @@ class Logs(commands.Cog):
 
     # Turns the value of an audit log change into something that can be saved & read
     def _describe_change(self, value):
-        if isinstance(value, list):
+        # discord.py's enums are secretly tuples, so these have to be checked before actual lists
+        if isinstance(value, tuple) and hasattr(value, "name"):
+            return value.name
+
+        if isinstance(value, (list, tuple)):
             return [self._describe_change(item) for item in value]
+
+        # Permissions can only be compared by name later on if they're kept as they are
+        if isinstance(value, discord.Permissions):
+            return [name for name, allowed in value if allowed]
+
+        if isinstance(value, discord.PermissionOverwrite):
+            return {name: allowed for name, allowed in value if allowed is not None}
+
+        if isinstance(value, discord.AutoModTrigger):
+            return value.to_metadata_dict()
+
+        if isinstance(value, discord.Asset):
+            return value.key
 
         return getattr(value, "id", value)
 
@@ -820,6 +880,107 @@ class Logs(commands.Cog):
 
         embed.set_footer(text=f"Moderator ID: {entry.user_id}{f" | Target ID: {target_id}" if target_id else ""}")
         logs.post("moderation", embed, entry.guild.id)
+
+    def _post_server_change(self, entry: discord.AuditLogEntry, action: str, target_id: int | None, changes: dict):
+        name, _, verb = action.rpartition("_")
+        verb = {"create": "created", "update": "updated", "delete": "deleted"}.get(verb)
+        channel = getattr(entry.extra, "channel", None)
+
+        if verb and name in _SERVER_POSTS:
+            # Changing who can see a channel counts as creating, updating & deleting an overwrite, which wouldn't mean much to anyone
+            verb = "changed" if name == "overwrite" else verb
+            subject = _SERVER_POSTS[name].format(
+                target=self._describe_target(entry, target_id, changes, verb == "deleted"),
+                extra=getattr(entry.extra, "mention", None) or f"<@&{getattr(entry.extra, "id", 0)}>",
+                channel=f"<#{channel.id}>" if channel else "an unknown channel"
+            )
+        else:
+            verb, subject = "did", f"something else ({action.replace("_", " ")})"
+
+        create = {"created": Embeds.success, "deleted": Embeds.warning}.get(verb, Embeds.info)
+        embed = create(f"<@{entry.user_id}> {verb} {subject}.")
+        lines = []
+
+        for key, (old, new) in changes.items():
+            # Nothing was there before something is created or after it's deleted, so skip anything left empty
+            if key in _IGNORED_CHANGES or old == new or (not old and not new):
+                continue
+
+            lines.append(f"**{key.replace("_", " ").capitalize()}:** {self._compare_change(entry.guild, old, new)}")
+
+        if lines:
+            embed.add_field(name="Details", value=logs.shorten("\n".join(lines), 1024), inline=False)
+
+        if entry.reason:
+            embed.add_field(name="Reason", value=logs.shorten(entry.reason, 1024), inline=False)
+
+        embed.set_footer(text=f"User ID: {entry.user_id}{f" | Target ID: {target_id}" if target_id else ""}")
+        logs.post("server", embed, entry.guild.id)
+
+    # Mentions whatever was changed. Once it's deleted a mention no longer works, so use its old name
+    def _describe_target(self, entry: discord.AuditLogEntry, target_id: int | None, changes: dict, is_deleted: bool) -> str:
+        kind = entry.action.target_type
+
+        if not is_deleted and target_id and kind in ("channel", "thread"):
+            return f"<#{target_id}>"
+        if not is_deleted and target_id and kind == "role":
+            return f"<@&{target_id}>"
+
+        for key in ("name", "code", "title"):
+            name = next((value for value in reversed(changes.get(key, [])) if value), None)
+
+            if name:
+                return f"**{discord.utils.escape_markdown(str(name))}**"
+
+        try:
+            name = getattr(entry.target, "name", None)
+        except Exception:
+            name = None
+
+        return f"**{discord.utils.escape_markdown(name)}**" if name else f"**{target_id}**"
+
+    # Shows the difference between two values
+    def _compare_change(self, guild: discord.Guild, old, new) -> str:
+        # Lists such as permissions are only readable as what was added & removed
+        if isinstance(old, list) or isinstance(new, list):
+            added = [self._format_change(guild, item) for item in new or [] if item not in (old or [])]
+            removed = [self._format_change(guild, item) for item in old or [] if item not in (new or [])]
+
+            return ", ".join([f"+{item}" for item in added] + [f"-{item}" for item in removed]) or "Reordered"
+
+        if old in (None, ""):
+            return self._format_change(guild, new)
+        if new in (None, ""):
+            return f"{self._format_change(guild, old)} → None"
+
+        return f"{self._format_change(guild, old)} → {self._format_change(guild, new)}"
+
+    # Turns a single value into text, with IDs as mentions where possible
+    def _format_change(self, guild: discord.Guild, value) -> str:
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+
+        if isinstance(value, datetime.datetime):
+            return f"<t:{int(value.timestamp())}:f>"
+
+        # Pairs of who a permission applies to & what it's set to
+        if isinstance(value, list):
+            return " ".join(self._format_change(guild, item) for item in value)
+        if isinstance(value, dict):
+            return f"({", ".join(f"{"+" if item else "-"}{self._format_change(guild, name)}" if isinstance(item, bool) else f"{self._format_change(guild, name)}: {self._format_change(guild, item) or "None"}" for name, item in value.items())})"
+
+        if isinstance(value, int):
+            if guild.get_role(value):
+                return f"<@&{value}>"
+            if guild.get_channel_or_thread(value):
+                return f"<#{value}>"
+            if guild.get_member(value):
+                return f"<@{value}>"
+
+        # discord.py still uses the old name for this permission
+        value = "view_channel" if value == "read_messages" else str(value)
+
+        return logs.shorten(discord.utils.escape_markdown(value), 200)
 
     # Shared by every type of reaction event. An ID of 0 means Discord didn't say who did it
     async def _handle_reaction(self, payload, action: str, emoji: discord.PartialEmoji = None, user_id: int = 0, is_super: bool = False):
