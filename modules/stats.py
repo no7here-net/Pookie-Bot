@@ -18,25 +18,41 @@
 
 # Handles wrapped
 # - Wrapped command
+# - Posting the server's wrapped in general at the start of each year
 
+import asyncio
 import datetime
 import discord
 
 from typing import Literal
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utilities.embeds import Embeds
-from utilities.stats import get_current_year, get_first_year, get_timezone, get_year_start
-from utilities.interactions import WrappedButton, MyWrappedButton, send_wrapped
+from utilities.output import Logger
+from utilities.config import config
+from utilities.logs import save
+from utilities.stats import clear_cache, get_current_year, get_first_year, get_timezone, get_year_start
+from utilities.wrapped import build_page
+from utilities.database import fetch_rows
+from utilities.interactions import WrappedButton, MyWrappedButton, create_wrapped_view, send_wrapped
 
 class Stats(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+        # Last year posted in each server, to avoid checking the database every time
+        self.posted_years = {}
+
+        # Starts wrapped poster when cog starts
+        self.wrapped_poster.start()
+
     async def cog_load(self):
         # Keeps the buttons on old messages working after a restart
         self.bot.add_dynamic_items(WrappedButton, MyWrappedButton)
+
+    def cog_unload(self):
+        self.wrapped_poster.cancel()
 
     @app_commands.checks.cooldown(5, 60)
     @app_commands.command(name="wrapped", description="See your year in review, someone else's or the whole server's.")
@@ -78,6 +94,56 @@ class Stats(commands.Cog):
             await send_wrapped(interaction, year, 0, "overview")
         else:
             await send_wrapped(interaction, year, (user or interaction.user).id, "overview")
+
+    # Runs at midnight to post the server's wrapped, and every 15 minutes after that in case the bot was offline or it failed
+    @tasks.loop(time=[datetime.time(hour, minute, tzinfo=get_timezone()) for hour in range(24) for minute in (0, 15, 30, 45)])
+    async def wrapped_poster(self):
+        try:
+            # Give anything sent right before midnight a moment to be saved
+            await asyncio.sleep(5)
+
+            now = datetime.datetime.now(get_timezone())
+            year = now.year - 1
+
+            # Only the first week of January is worth posting in
+            if year < get_first_year() or now.month != 1 or now.day > 7:
+                return
+
+            for server_config in config.get("servers") or []:
+                guild_id = server_config.get("guild_id")
+                guild = self.bot.get_guild(guild_id) if guild_id else None
+                channel_id = (server_config.get("channels") or {}).get("general")
+
+                if not guild or not channel_id:
+                    continue
+
+                # Check the database after a restart, so it's never posted twice
+                if guild_id not in self.posted_years:
+                    rows = await fetch_rows("SELECT value FROM log_state WHERE name = %s", (f"wrapped_{guild_id}",))
+                    self.posted_years[guild_id] = int(rows[0][0]) if rows else 0
+
+                if self.posted_years[guild_id] >= year:
+                    continue
+
+                # Someone might have looked at it right before midnight, so work it out again
+                clear_cache()
+                embed = await build_page(self.bot, guild, year, 0, "overview")
+
+                if embed:
+                    embed.description += f"\n\n{year} is over. Use the button below to see your own."
+                    channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+                    await channel.send(embed=embed, view=create_wrapped_view(year, 0, "overview"), allowed_mentions=discord.AllowedMentions.none())
+                    Logger.info(f"Posted {year} wrapped in \"{guild.name}\" (ID: {guild.id}).", task=True)
+
+                self.posted_years[guild_id] = year
+                await save("state", (f"wrapped_{guild_id}", str(year)))
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst posting wrapped, but was caught by the global task exception capture to prevent the task stopping.", str(e) or type(e).__name__, task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @wrapped_poster.before_loop
+    async def before_wrapped_poster(self):
+        await self.bot.wait_until_ready()
 
 async def setup(bot):
     await bot.add_cog(Stats(bot))
