@@ -15,10 +15,12 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 # ========================================================================
+
 # Listens for Discord & bot events and passes them to utilities/logs.py
 # - Messages & DMs (sent, edited, deleted)
 # - Voice activity & sessions
 # - Reactions & poll votes
+# - Commands, buttons & modals
 # - Catching up on messages missed whilst offline
 
 import asyncio
@@ -26,6 +28,7 @@ import json
 import time
 import discord
 
+from discord import app_commands
 from discord.ext import commands, tasks
 
 from utilities import logs
@@ -214,6 +217,33 @@ class Logs(commands.Cog):
     async def on_raw_poll_vote_remove(self, payload: discord.RawPollVoteActionEvent):
         await self._handle_vote(payload, "remove")
 
+    # ========
+    # COMMANDS
+    # ========
+
+    # Saved as soon as it arrives, so a command that crashes the bot still leaves a trace
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        if not logs.is_logged(interaction.guild_id):
+            return
+
+        if interaction.type is discord.InteractionType.application_command:
+            interaction.extras["started"] = time.monotonic()
+            await self._save_command("command_start", interaction, "started")
+
+        # Buttons, menus & modals don't report back when they finish, so only being used is saved
+        elif interaction.type in (discord.InteractionType.component, discord.InteractionType.modal_submit):
+            await self._save_command("command_start", interaction, "used")
+
+    @commands.Cog.listener()
+    async def on_app_command_completion(self, interaction: discord.Interaction, command: app_commands.Command | app_commands.ContextMenu):
+        await self._handle_command_result(interaction, "completed")
+
+    # Sent by the command error handler in index.py
+    @commands.Cog.listener()
+    async def on_app_command_failure(self, interaction: discord.Interaction, status: str, error: str):
+        await self._handle_command_result(interaction, status, error)
+
     # =====
     # TASKS
     # =====
@@ -352,6 +382,30 @@ class Logs(commands.Cog):
             return
 
         await logs.save("poll", (payload.message_id, payload.user_id, payload.guild_id, payload.channel_id, payload.answer_id, action, logs.utc_now()))
+
+    async def _handle_command_result(self, interaction: discord.Interaction, status: str, error: str = None):
+        if not logs.is_logged(interaction.guild_id):
+            return
+
+        started = interaction.extras.get("started")
+        duration = int((time.monotonic() - started) * 1000) if started else None
+
+        await self._save_command("command_finish", interaction, status, error, duration)
+
+    async def _save_command(self, query: str, interaction: discord.Interaction, status: str, error: str = None, duration: int = None):
+        await logs.save(query, (
+            interaction.id,
+            interaction.user.id,
+            interaction.guild_id,
+            interaction.channel_id,
+            interaction.type.name,
+            logs.get_command_name(interaction),
+            json.dumps(logs.get_command_options(interaction), ensure_ascii=False),
+            status,
+            error,
+            duration,
+            logs.to_utc(interaction.created_at)
+        ))
 
     # Saves every message sent since the given message ID
     async def _catch_up(self, point: int | None):

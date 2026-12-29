@@ -128,6 +128,18 @@ class PookieBot(commands.Bot):
     async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         cmd_name = interaction.command.name if interaction.command else "unknown"
 
+        # Pass the result on to the logs module. Order matters, as the specific errors are types of CheckFailure too
+        if isinstance(error, app_commands.CommandOnCooldown):
+            status = "cooldown"
+        elif isinstance(error, app_commands.BotMissingPermissions):
+            status = "failed"
+        elif isinstance(error, app_commands.CheckFailure):
+            status = "denied"
+        else:
+            status = "failed"
+
+        self.dispatch("app_command_failure", interaction, status, str(error) or type(error).__name__)
+
         # If user is missing permissions
         if isinstance(error, app_commands.MissingPermissions):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) was blocked from executing \"{cmd_name}\" as they were missing command-specific permissions.")

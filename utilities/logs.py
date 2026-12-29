@@ -156,6 +156,39 @@ def get_extras(message: discord.Message) -> str | None:
 
     return json.dumps(extras, ensure_ascii=False, default=str) if extras else None
 
+# Name of a command including its group, or the ID of a button or modal
+def get_command_name(interaction: discord.Interaction) -> str:
+    data = interaction.data or {}
+    names = [data.get("name") or data.get("custom_id") or "unknown"]
+    options = data.get("options") or []
+
+    # Groups & subcommands (types 1 & 2) are nested inside each other as options
+    while options and options[0].get("type") in (1, 2):
+        names.append(options[0]["name"])
+        options = options[0].get("options") or []
+
+    return " ".join(names)[:100]
+
+# What was typed into a command's options, or picked from a menu
+def get_command_options(interaction: discord.Interaction) -> dict:
+    data = interaction.data or {}
+
+    if data.get("custom_id"):
+        values = {"message_id": str(interaction.message.id)} if interaction.message else {}
+
+        if data.get("values"):
+            values["values"] = data["values"]
+        if data.get("components"):
+            values["fields"] = data["components"]
+        return values
+
+    options = data.get("options") or []
+
+    while options and options[0].get("type") in (1, 2):
+        options = options[0].get("options") or []
+
+    return {option["name"]: option.get("value") for option in options}
+
 # ======
 # SAVING
 # ======
