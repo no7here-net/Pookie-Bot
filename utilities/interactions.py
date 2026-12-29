@@ -19,6 +19,7 @@
 # Handles interactions like buttons
 # Manages Accept / Ban buttons for invite system
 # Shows saved media to bot admins
+# Changes page in wrapped
 
 import discord
 import time
@@ -29,6 +30,7 @@ from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
 from utilities.helpers import is_admin
 from utilities.invites import process_verification, process_ban
+from utilities.wrapped import build_page, get_pages
 
 class VerificationView(discord.ui.View):
     def __init__(self):
@@ -212,3 +214,76 @@ async def send_media(interaction: discord.Interaction, kind: str, reference_id: 
 
     embed = Embeds.info(f"Links stop working <t:{int(time.time() + media.LINK_DURATION)}:R>.\n\n" + "\n".join(lines))
     await interaction.followup.send(embed=embed, files=files, ephemeral=True)
+
+# Button for a page of wrapped, a user ID of 0 is the whole server
+class WrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrapped:(?P<year>\d+):(?P<user_id>\d+):(?P<page>\w+)"):
+    def __init__(self, year: int, user_id: int, page: str, disabled: bool = False):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label=page.capitalize(),
+            custom_id=f"wrapped:{year}:{user_id}:{page}",
+            disabled=disabled
+        ))
+        self.year = year
+        self.user_id = user_id
+        self.page = page
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["year"]), int(match["user_id"]), match["page"])
+
+    async def callback(self, interaction: discord.Interaction):
+        # Prevent Discord timing out
+        await interaction.response.defer()
+
+        await send_wrapped(interaction, self.year, self.user_id, self.page)
+
+# Button for opening your own wrapped from the server's
+class MyWrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrapped:(?P<year>\d+):mine"):
+    def __init__(self, year: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="See yours",
+            custom_id=f"wrapped:{year}:mine",
+            row=1
+        ))
+        self.year = year
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["year"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        await send_wrapped(interaction, self.year, interaction.user.id, "overview")
+
+# Creates the buttons for wrapped, with the current page disabled
+def create_wrapped_view(year: int, user_id: int, current_page: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+
+    for page in get_pages(user_id):
+        view.add_item(WrappedButton(year, user_id, page, page == current_page))
+
+    if not user_id:
+        view.add_item(MyWrappedButton(year))
+
+    return view
+
+# Shows a page of wrapped. The interaction must already be deferred
+async def send_wrapped(interaction: discord.Interaction, year: int, user_id: int, page: str):
+    try:
+        embed = await build_page(interaction.client, interaction.guild, year, user_id, page)
+    except Exception as e:
+        Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to view {year} wrapped but an exception occurred whilst working it out. Check log.", str(e) or type(e).__name__)
+        embed = Embeds.error("Couldn't work out the stats right now. Try again shortly.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
+
+    if not embed:
+        embed = Embeds.info(f"There is nothing to show for {year} yet.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
+
+    await interaction.edit_original_response(embed=embed, view=create_wrapped_view(year, user_id, page), allowed_mentions=discord.AllowedMentions.none())

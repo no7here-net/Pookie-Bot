@@ -27,7 +27,7 @@
         "logs": true,
         "minecraft": false,
         "moderation": true,
-        "stats": false
+        "stats": true
     },
     "minecraft": {
         "offline_threshold": 3,
