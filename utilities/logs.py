@@ -145,7 +145,11 @@ def is_logged(guild_id: int | None, channel_id: int | None = None) -> bool:
     if guild_id is None:
         return True
 
-    return bool(get_guild_config(guild_id)) and channel_id not in get_log_channels(guild_id).values()
+    if not get_guild_config(guild_id):
+        return False
+
+    # Not every event has a channel, which must not be confused with a type of log that's been left as null
+    return channel_id is None or channel_id not in get_log_channels(guild_id).values()
 
 # Server a message was sent in, or None for DMs. Until a server has loaded, its messages have no server attached but the channel still knows the ID
 def get_guild_id(message: discord.Message) -> int | None:
