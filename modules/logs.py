@@ -21,6 +21,7 @@
 # - Voice activity & sessions
 # - Reactions & poll votes
 # - Commands, buttons & modals
+# - Media & profile pictures
 # - Catching up on messages missed whilst offline
 
 import asyncio
@@ -31,7 +32,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utilities import logs
+from utilities import logs, media
 from utilities.output import Logger
 from utilities.config import config
 
@@ -74,10 +75,12 @@ class Logs(commands.Cog):
 
     async def cog_load(self):
         self.catch_up_point = await logs.fetch_catch_up_point()
+        await media.start(self.bot)
 
-    def cog_unload(self):
+    async def cog_unload(self):
         self.unsaved_retry.cancel()
         self.session_refresher.cancel()
+        await media.stop()
 
     # ==========
     # CONNECTION
@@ -105,6 +108,13 @@ class Logs(commands.Cog):
                 await self._sync_sessions(guild)
 
         await self._catch_up(point)
+
+        # Last, as saving everyone's profile picture isn't urgent
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await media.snapshot_avatars(guild)
 
     @commands.Cog.listener()
     async def on_disconnect(self):
@@ -138,6 +148,9 @@ class Logs(commands.Cog):
         saved = await logs.fetch_message(message.id)
         extras = json.loads(logs.get_extras(message) or "{}")
 
+        # Link previews usually arrive here rather than with the message. Anything already queued is ignored
+        await media.queue_message(message)
+
         # Discord also sends an edit when it adds a link preview, or when a message is pinned
         if message.edited_at and self._is_edited(message, saved, extras):
             await logs.save_edit(message)
@@ -160,6 +173,25 @@ class Logs(commands.Cog):
 
         for message_id in sorted(payload.message_ids):
             await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+
+    # ========
+    # PROFILES
+    # ========
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        if logs.is_logged(member.guild.id):
+            await media.queue_avatars(member)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if logs.is_logged(after.guild.id) and before.guild_avatar != after.guild_avatar:
+            await media.queue_avatars(after)
+
+    @commands.Cog.listener()
+    async def on_user_update(self, before: discord.User, after: discord.User):
+        if before.avatar != after.avatar:
+            await media.queue_avatars(after)
 
     # =====
     # VOICE
@@ -286,7 +318,12 @@ class Logs(commands.Cog):
         if not logs.is_logged(logs.get_guild_id(message), message.channel.id):
             return False
 
-        return await logs.save_message(message)
+        is_new = await logs.save_message(message)
+
+        if is_new:
+            await media.queue_message(message)
+
+        return is_new
 
     # Saves a deletion, returning the last known version of the message if there is one
     async def _handle_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached: discord.Message | None) -> dict | None:
@@ -376,6 +413,9 @@ class Logs(commands.Cog):
         emoji_id = emoji.id if emoji else None
 
         await logs.save("reaction", (payload.message_id, user_id, payload.guild_id, payload.channel_id, name, emoji_id, is_super, action, logs.utc_now()))
+
+        if emoji_id:
+            await media.queue_emoji(emoji_id, name, emoji.animated)
 
     async def _handle_vote(self, payload: discord.RawPollVoteActionEvent, action: str):
         if not logs.is_logged(payload.guild_id, payload.channel_id):
