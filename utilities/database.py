@@ -25,7 +25,7 @@
 # - Moderation logging
 # - Verification state cleanup
 # - Sweeper lookups
-# - General lookups for anything without a function of its own
+# - General queries for anything without a function of its own
 # Event log tables store every timestamp as UTC in DATETIME columns, so nothing is lost or repeated when the clocks change
 
 import aiomysql
@@ -325,8 +325,7 @@ async def init_db():
 
     Logger.info("Database tables verified.")
 
-# Brings tables created by older versions up to date. CREATE TABLE IF NOT EXISTS ignores existing tables, so columns added later have to be applied here
-# Every statement does nothing if it has already been applied, so this is safe to run on each startup
+# Brings tables created by older versions up to date, as creating them again does nothing if they already exist. Everything here is skipped if it has already been done
 async def _upgrade_tables(cur):
     # Old TIMESTAMP values are converted using the session time zone, so switch it to UTC first
     await cur.execute("SET time_zone = '+00:00'")
@@ -358,8 +357,7 @@ async def _upgrade_tables(cur):
                 ADD KEY IF NOT EXISTS user_events (guild_id, user_id, timestamp)
         """)
 
-        # Media - each row is one use of a file, whilst the file itself lives in media_files
-        # source_key is a hash identifying where it came from, so the same GIF or sticker is only ever downloaded once
+        # Media - each row is one use of a file, with source_key identifying where it came from so the same GIF is only ever downloaded once
         await cur.execute("""
             ALTER TABLE media_history
                 MODIFY original_filename VARCHAR(255) NOT NULL,
@@ -386,12 +384,19 @@ async def _upgrade_tables(cur):
         # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
         await cur.execute("SET time_zone = @@GLOBAL.time_zone")
 
-# Runs any query & returns every row, leaving the caller to handle failures
+# Fetch every row for a query, leaving the caller to handle failures
 async def fetch_rows(query: str, params: tuple = ()) -> tuple:
     async with conn_pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(query, params)
             return await cur.fetchall()
+
+# Run a query that changes something, returning the number of rows it affected & leaving the caller to handle failures
+async def run_query(query: str, params: tuple = ()) -> int:
+    async with conn_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(query, params)
+            return cur.rowcount
 
 # Check if a user is currently quarantined
 async def is_quarantined(guild_id: int, user_id: int) -> bool | None:

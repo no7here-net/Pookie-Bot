@@ -47,7 +47,7 @@ def _validate_numeric(new_config: dict) -> str | None:
 
     media = new_config.get("media") or {}
 
-    for key in ("cache_limit_mb", "min_free_disk_mb"):
+    for key in ("cache_limit_mb", "min_free_disk_mb", "large_file_mb"):
         checks.append((f"media.{key}", media.get(key)))
 
     wrapped = new_config.get("wrapped") or {}
