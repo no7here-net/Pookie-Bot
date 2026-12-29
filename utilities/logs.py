@@ -107,7 +107,7 @@ _has_unsaved = os.path.exists(_UNSAVED_PATH)
 _in_flight = set()
 
 # Types of log that can be posted. DMs to the bot are posted under bot, along with its own logs & commands
-_LOG_CATEGORIES = ("bot", "messages", "members", "moderation", "voice")
+_LOG_CATEGORIES = ("bot", "messages", "members", "moderation", "server", "voice")
 
 # Posts waiting to be sent for each log channel. If Discord is down for long enough to fill this the oldest are dropped, as they're all in the database anyway
 _MAX_WAITING_POSTS = 5000
