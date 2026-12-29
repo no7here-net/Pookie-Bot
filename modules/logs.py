@@ -26,6 +26,7 @@
 # - Catching up on messages missed whilst offline
 
 import asyncio
+import io
 import json
 import re
 import time
@@ -39,7 +40,7 @@ from utilities.output import Logger
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import is_admin
-from utilities.interactions import send_media
+from utilities.interactions import MediaButton, create_media_view, send_media
 
 # Catching up starts this far before the last known message, as messages aren't always saved in the exact order they were sent
 _CATCH_UP_OVERLAP = 300
@@ -82,6 +83,7 @@ class Logs(commands.Cog):
 
     async def cog_load(self):
         logs.start_posting(self.bot)
+        self.bot.add_dynamic_items(MediaButton)
         self.catch_up_point = await logs.fetch_catch_up_point()
         await media.start(self.bot)
 
@@ -255,6 +257,10 @@ class Logs(commands.Cog):
         # Discord also sends an edit when it adds a link preview, or when a message is pinned
         if message.edited_at and self._is_edited(message, saved, extras):
             await logs.save_edit(message)
+
+            # Bots edit their own messages constantly, so those are only saved
+            if not message.author.bot:
+                self._post_edit(message, saved)
         elif saved and extras != saved.get("extras"):
             await logs.save_extras(message)
 
@@ -263,7 +269,8 @@ class Logs(commands.Cog):
         if not logs.is_logged(payload.guild_id, payload.channel_id):
             return
 
-        await self._handle_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
+        saved = await self._handle_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
+        self._post_deletion(payload, saved)
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
@@ -272,8 +279,21 @@ class Logs(commands.Cog):
 
         cached = {message.id: message for message in payload.cached_messages}
 
+        lines = []
+
         for message_id in sorted(payload.message_ids):
-            await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+            saved = await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+            sent_at = f"{discord.utils.snowflake_time(message_id):%Y-%m-%d %H:%M:%S} UTC"
+
+            if saved:
+                lines.append(f"[ {sent_at} ] [ User ID: {saved.get("user_id")} ] [ Message ID: {message_id} ]\n{self._describe_message(saved)}\n")
+            else:
+                lines.append(f"[ {sent_at} ] [ Message ID: {message_id} ]\nThis message was never logged.\n")
+
+        # Too many to show in an embed, so attach them all as a file
+        embed = Embeds.warning(f"{len(lines)} messages were bulk deleted in <#{payload.channel_id}>.")
+        file = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted_messages.txt")
+        logs.post("messages", embed, payload.guild_id, file=file)
 
     # ========
     # PROFILES
@@ -430,6 +450,9 @@ class Logs(commands.Cog):
         if is_new:
             await media.queue_message(message)
 
+            if logs.get_guild_id(message) is None:
+                await self._post_dm(message)
+
         return is_new
 
     # Saves a deletion, returning the last known version of the message if there is one
@@ -449,6 +472,71 @@ class Logs(commands.Cog):
         await logs.save_deletion(message_id, guild_id, channel_id, saved["user_id"] if saved else 0, saved["is_bot"] if saved else False)
 
         return saved
+
+    # Text of a saved message, along with the names of anything attached to it
+    def _describe_message(self, saved: dict) -> str:
+        extras = saved.get("extras") or {}
+        lines = [saved.get("content")] if saved.get("content") else []
+
+        lines += [f"Attachment: {a["filename"]}" for a in extras.get("attachments", [])]
+        lines += [f"Sticker: {sticker["name"]}" for sticker in extras.get("stickers", [])]
+
+        if extras.get("poll"):
+            lines.append(f"Poll: {extras["poll"]["question"]}")
+
+        # Mostly messages from bots, which are often nothing but an embed
+        if not lines:
+            lines += [embed.get("description") or embed.get("title") or "Embed" for embed in extras.get("embeds", [])]
+
+        return "\n".join(lines) or "No text."
+
+    # Adds the button for viewing media, if a message has any
+    def _get_media_view(self, message_id: int, extras: dict | None) -> discord.ui.View | None:
+        if not media.is_enabled() or not any((extras or {}).get(key) for key in ("attachments", "stickers", "embeds")):
+            return None
+
+        return create_media_view("message", message_id)
+
+    def _post_edit(self, message: discord.Message, saved: dict | None):
+        guild_id = logs.get_guild_id(message)
+        old = self._describe_message(saved) if saved else "Unknown, as it was sent before logging started."
+        new = self._describe_message({"content": logs.get_content(message), "extras": json.loads(logs.get_extras(message) or "{}")})
+
+        embed = Embeds.info(f"<@{message.author.id}> edited [a message]({message.jump_url}) in {"a DM" if guild_id is None else f"<#{message.channel.id}>"}.")
+        embed.add_field(name="Before", value=logs.shorten(old, 1024), inline=False)
+        embed.add_field(name="After", value=logs.shorten(new, 1024), inline=False)
+        embed.set_footer(text=f"User ID: {message.author.id} | Message ID: {message.id}")
+
+        logs.post("bot" if guild_id is None else "messages", embed, guild_id)
+
+    def _post_deletion(self, payload: discord.RawMessageDeleteEvent, saved: dict | None):
+        place = "a DM" if payload.guild_id is None else f"<#{payload.channel_id}>"
+
+        if saved:
+            embed = Embeds.warning(f"A message from <@{saved.get("user_id")}> was deleted in {place}.\n\n{logs.shorten(self._describe_message(saved), 3500)}")
+            embed.set_footer(text=f"User ID: {saved.get("user_id")} | Message ID: {payload.message_id}")
+        else:
+            embed = Embeds.warning(f"A message was deleted in {place}, but it was sent before logging started.")
+            embed.set_footer(text=f"Message ID: {payload.message_id}")
+
+        view = self._get_media_view(payload.message_id, saved.get("extras") if saved else None)
+        logs.post("bot" if payload.guild_id is None else "messages", embed, payload.guild_id, view=view)
+
+    async def _post_dm(self, message: discord.Message):
+        extras = json.loads(logs.get_extras(message) or "{}")
+        content = logs.shorten(self._describe_message({"content": logs.get_content(message), "extras": extras}), 3500)
+
+        # Discord doesn't always say who the other person is, so the bot's own messages might only have the channel
+        if message.author.id == self.bot.user.id:
+            recipient = getattr(message.channel, "recipient", None)
+            title = f"Sent a DM to {f"<@{recipient.id}>" if recipient else "someone"}."
+        else:
+            title = f"Received a DM from <@{message.author.id}>."
+
+        embed = Embeds.info(f"{title}\n\n{content}")
+        embed.set_footer(text=f"User ID: {message.author.id} | Channel ID: {message.channel.id} | Message ID: {message.id}")
+
+        logs.post("bot", embed, view=self._get_media_view(message.id, extras))
 
     # Whether someone actually changed a message, rather than Discord updating it
     def _is_edited(self, message: discord.Message, saved: dict | None, extras: dict) -> bool:
