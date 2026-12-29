@@ -46,10 +46,11 @@
     - [ ] Announce
     - [ ] Quarantine
     - [ ] Auto-mod
-- [ ] Stats
+- [x] Stats
     - [x] Message logging
     - [x] Voice logging
     - [x] Reaction logging
     - [x] Command logging
+    - [x] Wrapped
 
 Licensed under the [GNU AGPL v3.0 or later](LICENSE).
