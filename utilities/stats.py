@@ -177,7 +177,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     if channel_id not in hidden:
                         users[user_id]["edited"] += count
 
-                # Fetch how many of their own messages people deleted. Discord only logs it when someone else did it, and groups together any within 5 minutes, so leave out anything near one of those
+                # Fetch how many of their own messages people deleted. Discord only logs it when someone else did it, so leave out anything within 10 seconds of that
                 await cur.execute("""
                     SELECT d.user_id, d.channel_id, COUNT(*)
                     FROM message_logs d
@@ -186,17 +186,17 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         SELECT 1 FROM event_logs e
                         WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_delete' AND e.user_id = d.user_id
                         AND CAST(JSON_VALUE(e.details, '$.channel_id') AS UNSIGNED) = d.channel_id
-                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 5 MINUTE AND d.timestamp + INTERVAL 10 SECOND
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
                     )
                     AND NOT EXISTS (
                         SELECT 1 FROM event_logs e
                         WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_bulk_delete' AND e.user_id = d.channel_id
-                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 1 MINUTE AND d.timestamp + INTERVAL 1 MINUTE
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
                     )
                     AND NOT EXISTS (
                         SELECT 1 FROM event_logs e
                         WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'ban' AND e.user_id = d.user_id
-                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 1 MINUTE AND d.timestamp + INTERVAL 1 MINUTE
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
                     )
                     GROUP BY d.user_id, d.channel_id
                 """, (guild.id, start, end,))
@@ -304,6 +304,7 @@ def _create_stats() -> dict:
         "channels": Counter(),
         "words": Counter(),
         "emojis": Counter(),
+        "emoji_names": {},
         "gifs": Counter(),
         "links": 0,
         "questions": 0,
@@ -368,8 +369,10 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
         links = re.findall(r"https?://\S+", content)
         gifs = [link for link in links if re.match(r"https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/", link)]
 
-        # Custom emojis are kept as an ID & name, as the bot might not be able to use them
-        emojis = [(int(emoji_id), name) for name, emoji_id in re.findall(r"<a?:(\w+):(\d+)>", content)]
+        # Custom emojis are counted by ID as they can be renamed, but keep the latest name as the bot might not be able to use them
+        custom_emojis = {int(emoji_id): name for name, emoji_id in re.findall(r"<a?:(\w+):(\d+)>", content)}
+        server["emoji_names"].update(custom_emojis)
+        emojis = [int(emoji_id) for emoji_id in re.findall(r"<a?:\w+:(\d+)>", content)]
 
         # Remove code, links, mentions & custom emojis
         text = re.sub(r"```.*?```|`[^`]*`|https?://\S+|<[^>\s]+>", " ", content, flags=re.DOTALL)
@@ -415,8 +418,12 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, bots:
         if user_id in bots or channel_id not in visible:
             continue
 
-        # Some emojis have an invisible character on the end that isn't always sent
-        emoji = (emoji_id, emoji) if emoji_id else emoji.replace("\uFE0F", "")
+        # Some normal emojis have an invisible character on the end that isn't always sent
+        if emoji_id:
+            server["emoji_names"].setdefault(emoji_id, emoji)
+            emoji = emoji_id
+        else:
+            emoji = emoji.replace("\uFE0F", "")
 
         for stats in (server, users[user_id]):
             stats["reactions"] += 1

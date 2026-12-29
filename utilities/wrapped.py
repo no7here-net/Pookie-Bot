@@ -55,7 +55,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
             embed.set_thumbnail(url=user.display_avatar.url)
 
         if page == "overview":
-            _add_overview(embed, client, guild, users, person, year)
+            _add_overview(embed, client, guild, server, users, person, year)
         elif page == "words":
             _add_words(embed, guild, server, person)
         elif page == "people":
@@ -91,7 +91,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 # PERSONAL PAGES
 # ==============
 
-def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.Guild, users: dict, person: dict, year: int):
+def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.Guild, server: dict, users: dict, person: dict, year: int):
     if person.get("messages"):
         rank = sum(other.get("messages") > person.get("messages") for other in users.values()) + 1
         lines = [f"{_count(person.get("messages"), "message")} (#{rank} in the server)", _count(person.get("words").total(), "word")]
@@ -121,7 +121,7 @@ def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.G
         _add_field(embed, "Reactions", lines)
 
     _add_field(embed, "Top channels", _rank([(f"<#{channel_id}>", count) for channel_id, count in person.get("channels").most_common(3)]))
-    _add_field(embed, "Top emojis", _rank([(_format_emoji(client, emoji), count) for emoji, count in person.get("emojis").most_common(5)]))
+    _add_field(embed, "Top emojis", _rank([(_format_emoji(client, emoji, server.get("emoji_names")), count) for emoji, count in person.get("emojis").most_common(5)]))
     _add_field(embed, "Top commands", _rank([(f"`/{command}`", count) for command, count in person.get("commands").most_common(3)]))
 
 def _add_words(embed: discord.Embed, guild: discord.Guild, server: dict, person: dict):
@@ -229,7 +229,7 @@ def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict
 
 def _add_server_words(embed: discord.Embed, client: discord.Client, guild: discord.Guild, server: dict):
     _add_top_words(embed, server)
-    _add_field(embed, "Top emojis", _rank([(_format_emoji(client, emoji), count) for emoji, count in server.get("emojis").most_common(5)]))
+    _add_field(embed, "Top emojis", _rank([(_format_emoji(client, emoji, server.get("emoji_names")), count) for emoji, count in server.get("emojis").most_common(5)]))
     _add_text_counts(embed, server)
     _add_highlights(embed, guild, server, True)
 
@@ -338,9 +338,9 @@ def _get_link(guild: discord.Guild, message: dict) -> str:
     return f"https://discord.com/channels/{guild.id}/{message.get("channel_id")}/{message.get("message_id")}"
 
 # Formats an emoji, showing the name of any custom ones the bot can't use
-def _format_emoji(client: discord.Client, emoji: str | tuple) -> str:
-    if isinstance(emoji, tuple):
-        return str(client.get_emoji(emoji[0]) or f"`:{emoji[1]}:`")
+def _format_emoji(client: discord.Client, emoji: str | int, names: dict) -> str:
+    if isinstance(emoji, int):
+        return str(client.get_emoji(emoji) or f"`:{names.get(emoji)}:`")
 
     # Older emojis such as hearts show up as text without this invisible character
     return f"{emoji[0]}\uFE0F{emoji[1:]}" if emoji < "\U0001F000" and emoji[1:2] in ("", "\u20E3", "\u200D") else emoji
