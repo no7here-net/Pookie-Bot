@@ -17,7 +17,7 @@
 # ========================================================================
 
 # Handles keeping copies of media posted on Discord
-# - Finding media in messages (attachments, stickers, GIFs, link previews, custom emojis & forwards)
+# - Finding media in messages (attachments, stickers, GIFs, custom emojis, forwards & anything in an embed that Discord has its own copy of)
 # - Downloading to local disk
 # - Uploading to Backblaze
 # - Viewing links, purging & deletion
@@ -106,6 +106,10 @@ class _Unavailable(Exception):
 
 # Raised when Discord doesn't have a file, although there might be a newer link to it
 class _NotFound(_Unavailable):
+    pass
+
+# Raised when a file turns out to be large enough to need the other worker
+class _LargeFile(Exception):
     pass
 
 # ======
@@ -348,24 +352,48 @@ def _find_media(message: discord.Message) -> list:
         if _bot and _bot.user and message.author.id == _bot.user.id and not forwarded:
             continue
 
-        for embed in part.embeds:
-            for proxy in _get_embed_media(embed):
-                # Signed links change over time, so leave the signature out when checking if it's already been saved
-                parts = urlsplit(proxy.url)
-                source = f"{parts.netloc}{parts.path}" if _is_discord_url(proxy.url) else proxy.url
-                filename = unquote(PurePosixPath(parts.path).name) or "embed"
+        attachment_ids = {attachment.id for attachment in part.attachments}
+        embedded = [item for embed in part.embeds for item in _get_embed_media(embed)]
 
-                media.append(("embed", f"embed:{source}", proxy.proxy_url, filename, None, None, None))
+        # Not every message Discord sends says whether it has components
+        embedded += [item for component in getattr(part, "components", []) for item in _get_component_media(component, attachment_ids)]
+
+        for kind, url, proxy_url in embedded:
+            # Signed links change over time, so leave the signature out when checking if it's already been saved
+            parts = urlsplit(url)
+            source = f"{parts.netloc}{parts.path}" if _is_discord_url(url) else url
+            filename = unquote(PurePosixPath(parts.path).name) or "embed"
+
+            media.append(("embed", f"{kind}:{source}", proxy_url, filename, None, None, None))
 
     return media
 
-# Picks what to save from an embed. Only GIFs have their video saved, so a YouTube link is just its thumbnail
+# Returns embed media as (kind, original URL, Discord URL); only fetch Discord's copy to protect the bot's IP (YouTube etc. videos: thumbnail only)
 def _get_embed_media(embed: discord.Embed) -> list:
-    if embed.type == "gifv" and embed.video and embed.video.proxy_url:
-        return [embed.video]
+    has_video = bool(embed.video and embed.video.proxy_url)
 
-    # Only ever use Discord's own copy. Going to the original site would let anyone make the bot connect to an address they control
-    return [proxy for proxy in (embed.image, embed.thumbnail) if proxy and proxy.url and proxy.proxy_url]
+    media = [
+        ("video", embed.video.url, embed.video.proxy_url),
+        ("embed", embed.image.url, embed.image.proxy_url),
+        # Just a still frame if the video itself is being saved
+        ("embed", embed.thumbnail.url, None if has_video else embed.thumbnail.proxy_url),
+        ("embed", embed.author.icon_url, embed.author.proxy_icon_url),
+        ("embed", embed.footer.icon_url, embed.footer.proxy_icon_url)
+    ]
+
+    return [(kind, url or proxy_url, proxy_url) for kind, url, proxy_url in media if proxy_url]
+
+# Finds the same in a component, which bots can use instead of embeds. Attachments shown in one are skipped, as they're already saved
+def _get_component_media(component: discord.Component, attachment_ids: set) -> list:
+    items = [getattr(component, "media", None), *(item.media for item in getattr(component, "items", []))]
+    media = [("embed", item.url, item.proxy_url) for item in items if item and item.proxy_url and item.attachment_id not in attachment_ids]
+
+    # Components can be nested inside each other
+    for child in [*getattr(component, "children", []), getattr(component, "accessory", None)]:
+        if child:
+            media += _get_component_media(child, attachment_ids)
+
+    return media
 
 def _is_discord_url(url: str) -> bool:
     parts = urlsplit(url)
@@ -478,6 +506,10 @@ async def _download(item: dict):
             file_hash, size, content_type = await _fetch_file(item, url, path)
 
         await _finish_download(item, file_hash, path, size, content_type)
+    except _LargeFile as e:
+        # Now that the size is known, the worker for large files will pick it up
+        await _query("UPDATE media_history SET size = %s WHERE event_uuid = %s", (int(str(e)), item["event_uuid"]))
+        _wake()
     except _CacheFull:
         # Doesn't count as an attempt, there is nothing wrong with the file
         await _query("UPDATE media_history SET next_attempt_at = %s WHERE event_uuid = %s", (_in(15), item["event_uuid"]))
@@ -516,6 +548,10 @@ async def _fetch_file(item: dict, url: str, path: str) -> tuple:
         if response.status != 200:
             raise aiohttp.ClientError(f"Unexpected status {response.status}.")
 
+        # The size of embedded media isn't known until now
+        if not item["size"] and (response.content_length or 0) > _LARGE_FILE:
+            raise _LargeFile(response.content_length)
+
         if response.content_length:
             _reserve(name, response.content_length)
 
@@ -536,7 +572,7 @@ async def _fetch_file(item: dict, url: str, path: str) -> tuple:
         finally:
             await asyncio.to_thread(file.close)
 
-        if item["size"] and size != item["size"]:
+        if item["source_id"] and item["size"] and size != item["size"]:
             raise aiohttp.ClientError(f"Expected {item["size"]} bytes but got {size}.")
 
         return digest.hexdigest(), size, item["content_type"] or response.content_type or "application/octet-stream"
