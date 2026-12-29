@@ -7,6 +7,11 @@
             "username": "root",
             "password": "ENV_DB_PASSWORD"
         },
+        "backblaze": {
+            "bucket": "test-bucket",
+            "key_id": "ENV_B2_KEY_ID",
+            "application_key": "ENV_B2_APPLICATION_KEY"
+        },
         "ssh": []
     },
     "modules": {
@@ -20,6 +25,10 @@
     },
     "minecraft": {
         "servers": {}
+    },
+    "media": {
+        "cache_limit_mb": 4096,
+        "min_free_disk_mb": 2048
     },
     "customisation": {
         "colours": {
