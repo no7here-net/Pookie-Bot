@@ -21,19 +21,25 @@
 # - Voice activity & sessions
 # - Reactions & poll votes
 # - Commands, buttons & modals
+# - Media & profile pictures
+# - Admin commands for viewing & removing what has been saved
 # - Catching up on messages missed whilst offline
 
 import asyncio
 import json
+import re
 import time
 import discord
 
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utilities import logs
+from utilities import logs, media
 from utilities.output import Logger
 from utilities.config import config
+from utilities.embeds import Embeds
+from utilities.helpers import is_admin
+from utilities.interactions import send_media
 
 # Catching up starts this far before the last known message, as messages aren't always saved in the exact order they were sent
 _CATCH_UP_OVERLAP = 300
@@ -53,6 +59,8 @@ _VOICE_STATES = {
 }
 
 class Logs(commands.Cog):
+    logs_group = app_commands.Group(name="logs", description="View & manage everything Pookie Bot has logged.")
+
     def __init__(self, bot):
         self.bot = bot
 
@@ -74,10 +82,105 @@ class Logs(commands.Cog):
 
     async def cog_load(self):
         self.catch_up_point = await logs.fetch_catch_up_point()
+        await media.start(self.bot)
 
-    def cog_unload(self):
+    async def cog_unload(self):
         self.unsaved_retry.cancel()
         self.session_refresher.cancel()
+        await media.stop()
+
+    # Everything in this module is for bot admins only
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_admin(interaction.user.id):
+            raise app_commands.CheckFailure("Not a bot admin.")
+
+        return True
+
+    # ==============
+    # ADMIN COMMANDS
+    # ==============
+
+    @logs_group.command(name="status", description="Check how logging is doing.")
+    async def status(self, interaction: discord.Interaction):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        lines = [f"**Events waiting for the database:** {logs.count_unsaved()}"]
+
+        if media.is_enabled():
+            result = await media.fetch_status()
+            history, files = result.get("history"), result.get("files")
+            uploaded, uploaded_size = files.get("uploaded", (0, 0))
+
+            lines += [
+                f"**Media waiting to download:** {history.get("pending", 0)}",
+                f"**Media waiting to upload:** {files.get("cached", (0, 0))[0]}",
+                f"**Media that couldn't be saved:** {history.get("failed", 0)}",
+                f"**Files in Backblaze:** {uploaded} ({uploaded_size / 1024 ** 3:.2f} GB)",
+                f"**Cache used:** {result.get("cache_used") / 1024 ** 2:.0f} MB of {result.get("cache_limit") / 1024 ** 2:.0f} MB"
+            ]
+        else:
+            lines.append("**Media:** Not being saved, as Backblaze isn't set up.")
+
+        embed = Embeds.info("\n".join(lines))
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @logs_group.command(name="media", description="View the saved media from a message, even if it has been deleted.")
+    @app_commands.describe(message="Link to or ID of the message.")
+    async def view_media(self, interaction: discord.Interaction, message: str):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        message_id = self._parse_message_id(message)
+
+        if not message_id:
+            embed = Embeds.error("That isn't a valid message link or ID.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        await send_media(interaction, "message", message_id)
+
+    @logs_group.command(name="purge", description="Permanently remove all saved media from a message & refuse it if it's posted again.")
+    @app_commands.describe(message="Link to or ID of the message.", confirm="This can't be undone, and applies to every message the same files were posted in.")
+    async def purge(self, interaction: discord.Interaction, message: str, confirm: bool):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        message_id = self._parse_message_id(message)
+
+        if not message_id or not confirm:
+            embed = Embeds.error("Nothing was purged, as you didn't confirm." if message_id else "That isn't a valid message link or ID.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        count = await media.purge_message(message_id, interaction.user.id)
+
+        if not count:
+            embed = Embeds.error("There is no saved media for that message.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) purged {count} file(s) from a message (Message ID: {message_id}).")
+        embed = Embeds.success(f"{count} file(s) are being removed from Backblaze, and will be refused if they're posted again. The message itself hasn't been deleted from Discord.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @logs_group.command(name="delete_user", description="Permanently delete everything logged about someone, besides moderation logs.")
+    @app_commands.describe(user="Whose data to delete.", confirm="This can't be undone.")
+    async def delete_user(self, interaction: discord.Interaction, user: discord.User, confirm: bool):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        if not confirm:
+            embed = Embeds.error("Nothing was deleted, as you didn't confirm.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        deleted = await logs.delete_user(user.id)
+        deleted += await media.delete_user(user.id)
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) deleted all data logged about \"{user.name}\" (ID: {user.id}).")
+        embed = Embeds.success(f"Deleted {deleted} entries about <@{user.id}>. Anything already posted to a log channel has to be deleted by hand.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     # ==========
     # CONNECTION
@@ -105,6 +208,13 @@ class Logs(commands.Cog):
                 await self._sync_sessions(guild)
 
         await self._catch_up(point)
+
+        # Last, as saving everyone's profile picture isn't urgent
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await media.snapshot_avatars(guild)
 
     @commands.Cog.listener()
     async def on_disconnect(self):
@@ -138,6 +248,9 @@ class Logs(commands.Cog):
         saved = await logs.fetch_message(message.id)
         extras = json.loads(logs.get_extras(message) or "{}")
 
+        # Link previews usually arrive here rather than with the message. Anything already queued is ignored
+        await media.queue_message(message)
+
         # Discord also sends an edit when it adds a link preview, or when a message is pinned
         if message.edited_at and self._is_edited(message, saved, extras):
             await logs.save_edit(message)
@@ -160,6 +273,25 @@ class Logs(commands.Cog):
 
         for message_id in sorted(payload.message_ids):
             await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+
+    # ========
+    # PROFILES
+    # ========
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        if logs.is_logged(member.guild.id):
+            await media.queue_avatars(member)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if logs.is_logged(after.guild.id) and before.guild_avatar != after.guild_avatar:
+            await media.queue_avatars(after)
+
+    @commands.Cog.listener()
+    async def on_user_update(self, before: discord.User, after: discord.User):
+        if before.avatar != after.avatar:
+            await media.queue_avatars(after)
 
     # =====
     # VOICE
@@ -281,12 +413,23 @@ class Logs(commands.Cog):
     # INTERNAL HELPERS
     # ================
 
+    # Accepts a link to a message or just its ID. The message ID is always the last part of a link
+    def _parse_message_id(self, value: str) -> int | None:
+        match = re.fullmatch(r"(?:https://\S+/)?(\d{15,20})", value.strip())
+
+        return int(match[1]) if match else None
+
     # Shared by new messages and ones found whilst catching up. Returns whether the message is new
     async def _handle_message(self, message: discord.Message) -> bool:
         if not logs.is_logged(logs.get_guild_id(message), message.channel.id):
             return False
 
-        return await logs.save_message(message)
+        is_new = await logs.save_message(message)
+
+        if is_new:
+            await media.queue_message(message)
+
+        return is_new
 
     # Saves a deletion, returning the last known version of the message if there is one
     async def _handle_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached: discord.Message | None) -> dict | None:
@@ -376,6 +519,9 @@ class Logs(commands.Cog):
         emoji_id = emoji.id if emoji else None
 
         await logs.save("reaction", (payload.message_id, user_id, payload.guild_id, payload.channel_id, name, emoji_id, is_super, action, logs.utc_now()))
+
+        if emoji_id:
+            await media.queue_emoji(emoji_id, name, emoji.animated)
 
     async def _handle_vote(self, payload: discord.RawPollVoteActionEvent, action: str):
         if not logs.is_logged(payload.guild_id, payload.channel_id):

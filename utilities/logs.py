@@ -88,6 +88,11 @@ _QUERIES = {
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE event_uuid = event_uuid
     """,
+    "media": """
+        INSERT INTO media_history (event_uuid, user_id, guild_id, channel_id, context, reference_id, source_key, source_id, source_url, original_filename, size, content_type, status, timestamp)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE event_uuid = event_uuid
+    """,
     "state": "INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)",
     "state_clear": "DELETE FROM log_state WHERE name = %s"
 }
@@ -352,6 +357,39 @@ async def save_event(category: str, action: str, guild_id: int = None, user_id: 
     details = json.dumps(details, ensure_ascii=False, default=str) if details else None
 
     return await save("event", (str(uuid.uuid4()), guild_id, user_id, actor_id, category, action, details, utc_now()))
+
+# =======
+# REMOVAL
+# =======
+
+# Permanently deletes everything saved about someone. Moderation logs are kept, as they're a record of what the moderators did
+async def delete_user(user_id: int) -> int:
+    deleted = 0
+
+    async with db.conn_pool.acquire() as conn:
+        await conn.begin()
+
+        try:
+            async with conn.cursor() as cur:
+                # The bot's replies in their DMs are about them too
+                await cur.execute("SELECT DISTINCT channel_id FROM message_logs WHERE user_id = %s AND guild_id IS NULL AND is_bot = FALSE", (user_id,))
+
+                for row in await cur.fetchall():
+                    await cur.execute("DELETE FROM message_logs WHERE channel_id = %s AND guild_id IS NULL", (row[0],))
+                    deleted += cur.rowcount
+
+                for table in ("message_logs", "vc_logs", "vc_sessions", "reaction_logs", "poll_logs", "command_logs"):
+                    await cur.execute(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
+                    deleted += cur.rowcount
+
+                await cur.execute("DELETE FROM event_logs WHERE user_id = %s AND category != 'moderation'", (user_id,))
+                deleted += cur.rowcount
+            await conn.commit()
+        except BaseException:
+            await conn.rollback()
+            raise
+
+    return deleted
 
 # ================
 # INTERNAL HELPERS

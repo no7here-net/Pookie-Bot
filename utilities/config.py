@@ -45,6 +45,11 @@ def _validate_numeric(new_config: dict) -> str | None:
     # Every value is optional, as each consumer carries its own default
     checks = [("offline_threshold", minecraft.get("offline_threshold"))]
 
+    media = new_config.get("media") or {}
+
+    for key in ("cache_limit_mb", "min_free_disk_mb"):
+        checks.append((f"media.{key}", media.get(key)))
+
     for name, server in (minecraft.get("servers") or {}).items():
         checks.append((f"{name}.health_timeout", (server or {}).get("health_timeout")))
 

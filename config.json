@@ -7,6 +7,11 @@
             "username": "pookie_bot",
             "password": "ENV_DB_PASSWORD"
         },
+        "backblaze": {
+            "bucket": "pookie-cache-no7here-net",
+            "key_id": "ENV_B2_KEY_ID",
+            "application_key": "ENV_B2_APPLICATION_KEY"
+        },
         "ssh": [
             {
                 "host": "roubaix.no7here.net",
@@ -56,6 +61,10 @@
                 "health_command": "list"
             }
         }
+    },
+    "media": {
+        "cache_limit_mb": 4096,
+        "min_free_disk_mb": 2048
     },
     "customisation": {
         "colours": {
