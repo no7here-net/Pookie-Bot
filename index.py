@@ -18,6 +18,7 @@
 
 import discord
 import traceback
+import signal
 import time
 import os
 
@@ -96,6 +97,9 @@ class PookieBot(commands.Bot):
         except Exception as e:
             Logger.warning("Failed to post the remaining logs cleanly.", str(e))
 
+        # Disconnect from Discord before the database closes, as the modules still need it whilst they're stopping
+        await super().close()
+
         # Let any events that are still being saved finish first
         try:
             await finish_saving()
@@ -109,7 +113,6 @@ class PookieBot(commands.Bot):
                 await db.conn_pool.wait_closed()
         except Exception as e:
             Logger.warning("Failed to close the database connection pool cleanly.", str(e))
-        await super().close()
 
     # Event listener error handler - discord.py reports these through the logging module, which is disabled, so they would otherwise vanish
     async def on_error(self, event_method: str, *args, **kwargs):
@@ -187,6 +190,9 @@ if __name__ == "__main__":
     if not env_key or not os.environ.get(env_key):
         Logger.error("Bot failed to login. Missing token key in config or environment.")
         raise SystemExit(1)
+    # Shut down gracefully when stopped by the system too, as only CTRL + C does by default
+    signal.signal(signal.SIGTERM, lambda *_: signal.raise_signal(signal.SIGINT))
+
     try:
         # Pass the token inline
         bot.run(os.environ.get(env_key), log_handler=None)

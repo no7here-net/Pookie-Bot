@@ -44,6 +44,7 @@ from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import is_admin
 from utilities.interactions import MediaButton, create_media_view, send_media
+from utilities.stats import clear_cache
 
 # Catching up starts this far before the last known message, as messages aren't always saved in the exact order they were sent
 _CATCH_UP_OVERLAP = 300
@@ -244,6 +245,7 @@ class Logs(commands.Cog):
 
         deleted = await logs.delete_user(user.id)
         deleted += await media.delete_user(user.id)
+        clear_cache()
 
         Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) deleted all data logged about \"{user.name}\" (ID: {user.id}).")
         embed = Embeds.success(f"Deleted {deleted} entries about <@{user.id}>. Anything already posted to a log channel has to be deleted by hand.")
@@ -313,11 +315,15 @@ class Logs(commands.Cog):
         if not logs.is_logged(logs.get_guild_id(message), payload.channel_id):
             return
 
-        saved = await logs.fetch_message(message.id)
+        saved = await self._fetch_saved(message.id, payload.cached_message)
         extras = json.loads(logs.get_extras(message) or "{}")
 
         # Link previews usually arrive here rather than with the message. Anything already queued is ignored
         await media.queue_message(message)
+
+        # Without an older version to compare to, the only sign of a real edit is that it only just happened
+        if not saved and message.edited_at and (discord.utils.utcnow() - message.edited_at).total_seconds() > 60:
+            return
 
         # Discord also sends an edit when it adds a link preview, or when a message is pinned
         if message.edited_at and self._is_edited(message, saved, extras):
@@ -644,18 +650,23 @@ class Logs(commands.Cog):
 
         return is_new
 
-    # Saves a deletion, returning the last known version of the message if there is one
-    async def _handle_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached: discord.Message | None) -> dict | None:
+    # Fetches the last known version of a message, using the bot's memory if it isn't in the database or that can't be reached
+    async def _fetch_saved(self, message_id: int, cached: discord.Message | None) -> dict | None:
         saved = await logs.fetch_message(message_id)
 
-        # The database might be down, or the message might be older than the logs
-        if not saved and cached:
-            saved = {
-                "user_id": cached.author.id,
-                "content": logs.get_content(cached),
-                "extras": json.loads(logs.get_extras(cached) or "{}"),
-                "is_bot": cached.author.bot
-            }
+        if saved or not cached:
+            return saved
+
+        return {
+            "user_id": cached.author.id,
+            "content": logs.get_content(cached),
+            "extras": json.loads(logs.get_extras(cached) or "{}"),
+            "is_bot": cached.author.bot
+        }
+
+    # Saves a deletion, returning the last known version of the message if there is one
+    async def _handle_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached: discord.Message | None) -> dict | None:
+        saved = await self._fetch_saved(message_id, cached)
 
         # An ID of 0 means nobody knows who sent it
         await logs.save_deletion(message_id, guild_id, channel_id, saved["user_id"] if saved else 0, saved["is_bot"] if saved else False)
@@ -748,10 +759,13 @@ class Logs(commands.Cog):
             if not before.channel:
                 actions.append("join")
             elif not after.channel:
-                # Everything else switches off when leaving, which isn't worth logging
-                return ["leave"]
+                actions.append("leave")
             else:
                 actions.append("move")
+
+        # Joining already muted or leaving isn't the same as switching something on or off
+        if not before.channel or not after.channel:
+            return actions
 
         for name, (on, off) in _VOICE_STATES.items():
             old, new = getattr(before, name), getattr(after, name)
@@ -1056,7 +1070,10 @@ class Logs(commands.Cog):
                     failed = True
                     Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again on the next restart. Check log.", str(e))
 
-            if not failed:
+            if failed:
+                # Go back to the same point next time, or reconnecting would start from a later one & leave a gap
+                self.catch_up_point = point
+            else:
                 await logs.save("state_clear", ("catch_up",))
 
             if recovered:
