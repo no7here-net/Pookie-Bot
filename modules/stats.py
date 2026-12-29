@@ -31,10 +31,9 @@ from discord.ext import commands, tasks
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config
-from utilities.logs import save
+from utilities.logs import fetch_state, save_state
 from utilities.stats import clear_cache, get_current_year, get_first_year, get_timezone, get_year_start
 from utilities.wrapped import build_page
-from utilities.database import fetch_rows
 from utilities.interactions import WrappedButton, MyWrappedButton, create_wrapped_view, send_wrapped
 
 class Stats(commands.Cog):
@@ -119,8 +118,7 @@ class Stats(commands.Cog):
 
                 # Check the database after a restart, so it's never posted twice
                 if guild_id not in self.posted_years:
-                    rows = await fetch_rows("SELECT value FROM log_state WHERE name = %s", (f"wrapped_{guild_id}",))
-                    self.posted_years[guild_id] = int(rows[0][0]) if rows else 0
+                    self.posted_years[guild_id] = int(await fetch_state(f"wrapped_{guild_id}") or 0)
 
                 if self.posted_years[guild_id] >= year:
                     continue
@@ -136,7 +134,7 @@ class Stats(commands.Cog):
                     Logger.info(f"Posted {year} wrapped in \"{guild.name}\" (ID: {guild.id}).", task=True)
 
                 self.posted_years[guild_id] = year
-                await save("state", (f"wrapped_{guild_id}", str(year)))
+                await save_state(f"wrapped_{guild_id}", str(year))
         except Exception as e:
             Logger.warning("A critical error occurred whilst posting wrapped, but was caught by the global task exception capture to prevent the task stopping.", str(e) or type(e).__name__, task=True)
 

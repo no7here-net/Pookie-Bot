@@ -28,7 +28,8 @@
     },
     "media": {
         "cache_limit_mb": 4096,
-        "min_free_disk_mb": 2048
+        "min_free_disk_mb": 2048,
+        "large_file_mb": 50
     },
     "wrapped": {
         "timezone": "Europe/London",
@@ -59,14 +60,14 @@
             "mc_chat": 333333333333333332,
             "mc_logs": 333333333333333333,
             "joins": 333333333333333334,
-            "general": null,
+            "general": 333333333333333335,
             "logs": {
-                "bot": null,
-                "messages": null,
-                "members": null,
-                "moderation": null,
-                "server": null,
-                "voice": null
+                "bot": 444444444444444441,
+                "messages": 444444444444444442,
+                "members": 444444444444444443,
+                "moderation": 444444444444444444,
+                "server": 444444444444444445,
+                "voice": 444444444444444446
             }
         }
     }],

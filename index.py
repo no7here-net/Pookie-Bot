@@ -31,7 +31,8 @@ from utilities.output import Logger
 from utilities.helpers import is_verified, format_duration
 from utilities.interactions import VerificationView
 from utilities.minecraft import close_http_session
-from utilities.logs import finish_saving, stop_posting
+from utilities.logs import finish_saving
+from utilities.posts import stop_posting
 
 import utilities.database as db
 

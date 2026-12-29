@@ -16,16 +16,10 @@
 
 # ========================================================================
 
-# Handles keeping copies of media posted on Discord
-# - Finding media in messages (attachments, stickers, GIFs, custom emojis, forwards & anything in an embed that Discord has its own copy of)
-# - Downloading to local disk
-# - Uploading to Backblaze
-# - Viewing links, purging & deletion
-#
-# Files are named by their SHA-256 hash, so the same file is only ever stored once no matter how many times it's posted
-# The queue lives in the database rather than memory, so nothing is forgotten if the bot restarts:
-#   media_history (one row per use):   pending -> done, failed, blocked or purged
-#   media_files   (one row per file):  cached -> uploaded, or purging -> purged, or deleting -> (row removed)
+# Handles saving copies of media posted on Discord
+# - Finding media in messages, profile pictures & emojis
+# - Downloading to local disk, then uploading to Backblaze
+# - Viewing & removing what has been saved
 
 import aiohttp
 import aiomysql
@@ -47,289 +41,241 @@ from b2sdk.v3.exception import FileNotPresent
 
 import utilities.database as db
 
-from utilities import logs
 from utilities.config import config
+from utilities.database import fetch_rows, run_query
+from utilities.logs import get_guild_id, save, save_event, utc_now
 from utilities.output import Logger
 
-_CACHE_PATH = "media_cache"
-
-# Files above this size get their own worker, so one long video doesn't hold up everything else
-_LARGE_FILE = 50 * 1024 * 1024
-
-# How many small files can be downloaded & uploaded at once
-_SMALL_DOWNLOADS = 4
-_SMALL_UPLOADS = 2
-
-_CHUNK_SIZE = 1024 * 1024
-
-# Attempts at a download before giving up, by which point around an hour and a half has passed
-_MAX_ATTEMPTS = 8
-
-# How long links to view media last, in seconds
-LINK_DURATION = 300
-
-_EMOJI_PATTERN = re.compile(r"<(a?):(\w+):(\d+)>")
-
-# Types of media that belong to a message, rather than a person or the server
-_MESSAGE_CONTEXTS = ("attachment", "sticker", "embed", "forward")
-
 _bot = None
-_session = None
-_bucket = None
-_tasks = []
+_http_session = None
+_b2_bucket = None
 
-# One per worker, set whenever there may be something new to do
+# Workers for downloading & uploading, along with an event for each that wakes it up when there is something to do
+_workers = []
 _wake_events = []
 
-# Sources & files being worked on right now, so two workers never pick the same one
-_active = set()
+# Downloads & uploads currently being worked on, so two workers can't pick the same one
+_in_progress = set()
 
-# Downloads are finished one at a time, as several adding files at once can leave the database waiting on itself
+# Size of every file in the local cache, including ones still being downloaded
+_cache_sizes = {}
+
+# Custom emojis that have already been queued, to avoid checking the database every time one is used
+_queued_emojis = set()
+
+# When to next try each file that Backblaze failed to upload or remove, along with how many times it has failed
+_failures = {}
+
+# Whether these have already been logged, so they aren't repeated
+_space_logged = False
+_error_logged = False
+
+# Downloads finish one at a time, as the database could otherwise end up waiting on itself
 _finish_lock = asyncio.Lock()
 
-# Space taken up by each file in the cache, including space reserved for downloads still running
-_space = {}
-
-# Custom emojis already queued since start-up, to avoid asking the database about every single use
-_known_emojis = set()
-
-# When a failed upload or deletion can be tried again, and how many times it has failed so far
-_retries = {}
-
-# Whether each warning is currently active, so they are logged once rather than constantly
-_warned = {"space": False, "database": False}
-
-# Raised when a file doesn't fit in the cache at the moment
-class _CacheFull(Exception):
+# Raised when a download has to wait until there is space for it
+class CacheFull(Exception):
     pass
 
-# Raised when there is no point in trying a download again
-class _Unavailable(Exception):
+# Raised when Discord no longer has a file
+class MediaUnavailable(Exception):
     pass
 
-# Raised when Discord doesn't have a file, although there might be a newer link to it
-class _NotFound(_Unavailable):
-    pass
-
-# Raised when a file turns out to be large enough to need the other worker
-class _LargeFile(Exception):
-    pass
-
-# ======
-# SET-UP
-# ======
-
-# Whether Backblaze is set up. Without it files would pile up on the disk with nowhere to go
+# Check if Backblaze is set up, as media would otherwise have nowhere to go
 def is_enabled() -> bool:
-    return all(_get_credentials())
+    backblaze = (config.get("auth") or {}).get("backblaze") or {}
 
-# Starts the download & upload workers
+    return bool(backblaze.get("bucket") and os.environ.get(backblaze.get("key_id") or "") and os.environ.get(backblaze.get("application_key") or ""))
+
+# Starts downloading & uploading anything that's waiting
 async def start(bot: discord.Client):
-    global _bot, _session
+    global _bot, _http_session
 
     if not is_enabled():
-        Logger.warning("Backblaze is missing from config.json or the environment. Media won't be copied, but everything else will still be logged.")
+        Logger.warning("Backblaze is missing from config.json or the environment. Media won't be saved.")
         return
 
     _bot = bot
-    _session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=30, sock_read=60))
+    _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=30, sock_read=60))
 
-    await _tidy_cache()
+    try:
+        await _clean_cache()
+    except Exception as e:
+        Logger.warning("Failed to clean up the media cache. Check log.", str(e))
 
-    for _ in range(_SMALL_DOWNLOADS):
-        _start_worker(_download_next, False)
+    # Large files get their own workers, so one long video doesn't hold up everything else
+    for work, large in [(_download_next, False)] * 4 + [(_download_next, True)] + [(_upload_next, False)] * 2 + [(_upload_next, True)]:
+        event = asyncio.Event()
+        _wake_events.append(event)
+        _workers.append(asyncio.create_task(_run_worker(work, large, event)))
 
-    for _ in range(_SMALL_UPLOADS):
-        _start_worker(_process_next_file, False)
-
-    _start_worker(_download_next, True)
-    _start_worker(_process_next_file, True)
-
-# Stops the workers. Anything unfinished is picked up again on the next start
+# Stops everything, anything unfinished carries on next time the bot starts
 async def stop():
-    global _session
+    for worker in _workers:
+        worker.cancel()
 
-    for task in _tasks:
-        task.cancel()
-
-    await asyncio.gather(*_tasks, return_exceptions=True)
-    _tasks.clear()
+    await asyncio.gather(*_workers, return_exceptions=True)
+    _workers.clear()
     _wake_events.clear()
-    _active.clear()
+    _in_progress.clear()
 
-    if _session:
-        await _session.close()
-        _session = None
+    if _http_session:
+        await _http_session.close()
 
 # ========
 # QUEUEING
 # ========
 
-# Queues everything in a message
+# Queues everything in a message, including anything inside a forwarded one
 async def queue_message(message: discord.Message):
     if not is_enabled():
         return
 
-    for context, source, url, filename, size, content_type, source_id in _find_media(message):
-        await _queue(context, message.id, message.author.id, source, url, filename, logs.get_guild_id(message), message.channel.id, size, content_type, source_id)
+    guild_id = get_guild_id(message)
 
-    for animated, name, emoji_id in _EMOJI_PATTERN.findall(logs.get_content(message)):
-        await queue_emoji(int(emoji_id), name, bool(animated))
+    for part in [message, *message.message_snapshots]:
+        # Attachments keep their ID when forwarded, so the same one is never downloaded twice
+        for attachment in part.attachments:
+            context = "attachment" if part is message else "forward"
+            await _queue(context, message.id, message.author.id, f"attachment:{attachment.id}", attachment.url, attachment.filename, guild_id, message.channel.id, attachment.id, attachment.size, attachment.content_type)
 
-# Queues a custom emoji. It belongs to nobody, so it's stored once rather than for every use
+        for sticker in part.stickers:
+            await _queue("sticker", message.id, message.author.id, f"sticker:{sticker.id}", sticker.url, f"{sticker.name}.{sticker.format.file_extension}", guild_id, message.channel.id, sticker.id)
+
+        for animated, name, emoji_id in re.findall(r"<(a?):(\w+):(\d+)>", part.content):
+            await queue_emoji(int(emoji_id), name, bool(animated))
+
+        # Skip the bot's own embeds, they only have what it put there
+        if message.author.id == _bot.user.id and part is message:
+            continue
+
+        for url, proxy_url in _find_embedded_media(part):
+            # Discord's own links have a signature that changes, so leave it out when checking if it's already saved
+            source = url.split("?")[0] if _is_discord_url(url) else url
+            await _queue("embed", message.id, message.author.id, f"embed:{source}", proxy_url, unquote(PurePosixPath(urlsplit(url).path).name) or "embed", guild_id, message.channel.id)
+
+# Queues a custom emoji, which only has to be saved once no matter who uses it
 async def queue_emoji(emoji_id: int, name: str, animated: bool):
-    if not is_enabled() or emoji_id in _known_emojis:
+    if not is_enabled() or emoji_id in _queued_emojis:
         return
 
-    _known_emojis.add(emoji_id)
+    _queued_emojis.add(emoji_id)
     extension = "gif" if animated else "png"
 
     await _queue("emoji", emoji_id, 0, f"emoji:{emoji_id}", f"https://cdn.discordapp.com/emojis/{emoji_id}.{extension}", f"{name}.{extension}")
 
-# Queues someone's current profile picture, or their server one if given a member
-async def queue_avatars(user: discord.User | discord.Member, known: set = ()):
+# Queues someone's profile picture, along with their server one if they have it
+async def queue_avatars(user: discord.User | discord.Member):
     if not is_enabled():
         return
 
-    avatars = [("avatar", user.avatar, None)]
+    if user.avatar:
+        await _queue_avatar("avatar", user.id, user.avatar)
 
-    if isinstance(user, discord.Member):
-        avatars.append(("server_avatar", user.guild_avatar, user.guild.id))
+    if isinstance(user, discord.Member) and user.guild_avatar:
+        await _queue_avatar("server_avatar", user.id, user.guild_avatar, user.guild.id)
 
-    for context, asset, guild_id in avatars:
-        # Default profile pictures aren't worth keeping
-        if not asset:
-            continue
-
-        source = f"{context}:{user.id}:{asset.key}"
-
-        if _hash_source(source) in known:
-            continue
-
-        extension = "gif" if asset.is_animated() else "png"
-        await _queue(context, user.id, user.id, source, asset.replace(size=4096, format=extension).url, f"{asset.key}.{extension}", guild_id)
-
-# Queues the profile picture of everyone in a server that doesn't have theirs saved yet, as the old one can disappear once it's changed
-async def snapshot_avatars(guild: discord.Guild):
+# Queues the profile picture of everyone who doesn't have theirs saved
+async def queue_missing_avatars(guild: discord.Guild):
     if not is_enabled():
         return
 
     try:
-        rows = await _query("SELECT source_key FROM media_history WHERE context IN ('avatar', 'server_avatar')")
+        saved = {row[0] for row in await fetch_rows("SELECT original_filename FROM media_history WHERE context IN ('avatar', 'server_avatar')")}
     except Exception as e:
-        Logger.warning(f"Failed to check which profile pictures are already saved for \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+        Logger.warning(f"Failed to check which profile pictures are saved for \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
         return
 
-    known = {row[0] for row in rows}
-
     for member in guild.members:
-        await queue_avatars(member, known)
+        for avatar in (member.avatar, member.guild_avatar):
+            if avatar and f"{avatar.key}.{"gif" if avatar.is_animated() else "png"}" not in saved:
+                await queue_avatars(member)
 
 # =======
 # VIEWING
 # =======
 
-# Fetches all media from a message, or every saved profile picture for a user. Newest first
+# Fetch all media from a message, or every saved profile picture for a user
 async def fetch_media(kind: str, reference_id: int) -> list:
-    contexts = _MESSAGE_CONTEXTS if kind == "message" else ("avatar", "server_avatar")
+    contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar'"
 
-    rows = await _query(f"""
-        SELECT h.original_filename, h.status, h.error, h.file_hash, f.status, f.size, f.content_type
+    rows = await fetch_rows(f"""
+        SELECT h.original_filename, h.status, h.error, h.file_hash, f.status, f.size
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
-        WHERE h.reference_id = %s AND h.context IN ({", ".join(["%s"] * len(contexts))})
+        WHERE h.reference_id = %s AND h.context IN ({contexts})
         ORDER BY h.timestamp DESC
-    """, (reference_id, *contexts))
+    """, (reference_id,))
 
     return [{
-        "filename": row[0],
-        "status": row[1],
-        "error": row[2],
-        "file_hash": row[3],
-        "file_status": row[4],
-        "size": row[5],
-        "content_type": row[6]
-    } for row in rows]
+        "filename": filename,
+        "status": status,
+        "error": error,
+        "file_hash": file_hash,
+        "file_status": file_status,
+        "size": size
+    } for filename, status, error, file_hash, file_status, size in rows]
 
-# Path of a file that hasn't been uploaded yet, or None if it isn't on the disk
-def get_local_path(file_hash: str) -> str | None:
-    path = _get_path(file_hash)
+# Fetch the path to a file that hasn't been uploaded yet, or None if it isn't there
+def get_cached_file(file_hash: str) -> str | None:
+    path = f"media_cache/{file_hash}"
+
     return path if os.path.exists(path) else None
 
-# Creates a link to a file in Backblaze which stops working after a few minutes
-async def create_link(file_hash: str) -> str:
-    return await asyncio.to_thread(_create_link, file_hash)
+# Creates a link to a file in Backblaze that stops working after a certain number of seconds
+async def create_link(file_hash: str, duration: int) -> str:
+    bucket = await _get_bucket()
+    token = await asyncio.to_thread(bucket.get_download_authorization, file_hash, duration)
 
-# Counts for the status command
+    return f"{bucket.get_download_url(file_hash)}?Authorization={token}"
+
+# Fetch how much media is waiting & saved
 async def fetch_status() -> dict:
-    history = dict(await _query("SELECT status, COUNT(*) FROM media_history GROUP BY status"))
-    files = {status: (count, int(size)) for status, count, size in await _query("SELECT status, COUNT(*), SUM(size) FROM media_files GROUP BY status")}
+    history = dict(await fetch_rows("SELECT status, COUNT(*) FROM media_history GROUP BY status"))
+    files = {status: (count, int(size)) for status, count, size in await fetch_rows("SELECT status, COUNT(*), SUM(size) FROM media_files GROUP BY status")}
 
     return {
-        "history": history,
-        "files": files,
-        "cache_used": sum(_space.values()),
-        "cache_limit": _get_limits()[0]
+        "pending": history.get("pending", 0),
+        "failed": history.get("failed", 0),
+        "cached": files.get("cached", (0, 0))[0],
+        "uploaded": files.get("uploaded", (0, 0))[0],
+        "uploaded_size": files.get("uploaded", (0, 0))[1],
+        "cache_used": sum(_cache_sizes.values())
     }
 
-# =======
-# REMOVAL
-# =======
+# ========
+# REMOVING
+# ========
 
-# Permanently removes every file in a message, along with anywhere else the same files were used. They will also be refused if posted again
+# Permanently removes every file in a message & anywhere else they were posted, refusing them if they're posted again
 async def purge_message(message_id: int, purged_by_id: int) -> int:
-    contexts = ", ".join(["%s"] * len(_MESSAGE_CONTEXTS))
+    async with _finish_lock:
+        rows = await fetch_rows("SELECT file_hash FROM media_history WHERE reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed')", (message_id,))
+        file_hashes = {row[0] for row in rows if row[0]}
 
-    async with db.conn_pool.acquire() as conn:
-        await conn.begin()
+        # Also stops anything that hasn't been downloaded yet
+        await run_query("UPDATE media_history SET status = 'purged' WHERE reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed')", (message_id,))
 
-        try:
-            async with conn.cursor() as cur:
-                await cur.execute(f"SELECT file_hash FROM media_history WHERE reference_id = %s AND context IN ({contexts}) FOR UPDATE", (message_id, *_MESSAGE_CONTEXTS))
-                rows = await cur.fetchall()
-                hashes = {row[0] for row in rows if row[0]}
+        for file_hash in file_hashes:
+            await run_query("UPDATE media_files SET status = 'purging' WHERE file_hash = %s AND status != 'purged'", (file_hash,))
+            await run_query("UPDATE media_history SET status = 'purged' WHERE file_hash = %s", (file_hash,))
 
-                # Cancels anything that hasn't been downloaded yet
-                await cur.execute(f"UPDATE media_history SET status = 'purged' WHERE reference_id = %s AND context IN ({contexts})", (message_id, *_MESSAGE_CONTEXTS))
-
-                for file_hash in hashes:
-                    await cur.execute("UPDATE media_history SET status = 'purged' WHERE file_hash = %s", (file_hash,))
-                    await cur.execute("UPDATE media_files SET status = 'purging' WHERE file_hash = %s AND status != 'purged'", (file_hash,))
-            await conn.commit()
-        except BaseException:
-            await conn.rollback()
-            raise
-
-    _wake()
-    await logs.save_event("moderation", "media_purge", actor_id=purged_by_id, details={"message_id": message_id, "files": sorted(hashes)})
+    await save_event("moderation", "media_purge", actor_id=purged_by_id, details={"message_id": message_id, "files": sorted(file_hashes)})
+    _wake_workers()
 
     return len(rows)
 
-# Removes everything someone posted. Files someone else has also posted are kept, as they belong to them too
-async def delete_user(user_id: int) -> int:
-    async with db.conn_pool.acquire() as conn:
-        await conn.begin()
+# Permanently removes everything someone posted, besides files that someone else has posted too
+async def delete_user_media(user_id: int) -> int:
+    async with _finish_lock:
+        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE user_id = %s AND file_hash IS NOT NULL", (user_id,))
+        deleted = await run_query("DELETE FROM media_history WHERE user_id = %s", (user_id,))
 
-        try:
-            async with conn.cursor() as cur:
-                await cur.execute("SELECT DISTINCT file_hash FROM media_history WHERE user_id = %s AND file_hash IS NOT NULL FOR UPDATE", (user_id,))
-                hashes = [row[0] for row in await cur.fetchall()]
+        for row in rows:
+            if not await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s LIMIT 1", (row[0],)):
+                await run_query("UPDATE media_files SET status = 'deleting' WHERE file_hash = %s AND status IN ('cached', 'uploaded')", (row[0],))
 
-                await cur.execute("DELETE FROM media_history WHERE user_id = %s", (user_id,))
-                deleted = cur.rowcount
-
-                for file_hash in hashes:
-                    await cur.execute("""
-                        UPDATE media_files SET status = 'deleting'
-                        WHERE file_hash = %s AND status IN ('cached', 'uploaded')
-                        AND NOT EXISTS (SELECT 1 FROM media_history h WHERE h.file_hash = media_files.file_hash)
-                    """, (file_hash,))
-            await conn.commit()
-        except BaseException:
-            await conn.rollback()
-            raise
-
-    _wake()
+    _wake_workers()
 
     return deleted
 
@@ -337,260 +283,250 @@ async def delete_user(user_id: int) -> int:
 # FINDING MEDIA
 # =============
 
-# Finds every file in a message, as (context, source, url, filename, size, content type, source ID)
-def _find_media(message: discord.Message) -> list:
+# Finds everything Discord has its own copy of in embeds & components, as the original URL & Discord's one
+def _find_embedded_media(message: discord.Message | discord.MessageSnapshot) -> list:
     media = []
 
-    for part in [message, *message.message_snapshots]:
-        forwarded = part is not message
+    for embed in message.embeds:
+        # The thumbnail of a video is just a still frame, so only save it if there isn't a copy of the video itself such as for YouTube
+        if embed.video.proxy_url:
+            media.append((embed.video.url, embed.video.proxy_url))
+        elif embed.thumbnail.proxy_url:
+            media.append((embed.thumbnail.url, embed.thumbnail.proxy_url))
 
-        # An attachment keeps its ID when forwarded, so it won't be downloaded a second time
-        for attachment in part.attachments:
-            media.append(("forward" if forwarded else "attachment", f"attachment:{attachment.id}", attachment.url, attachment.filename, attachment.size, attachment.content_type, attachment.id))
+        if embed.image.proxy_url:
+            media.append((embed.image.url, embed.image.proxy_url))
+        if embed.author.proxy_icon_url:
+            media.append((embed.author.icon_url, embed.author.proxy_icon_url))
+        if embed.footer.proxy_icon_url:
+            media.append((embed.footer.icon_url, embed.footer.proxy_icon_url))
 
-        for sticker in part.stickers:
-            media.append(("sticker", f"sticker:{sticker.id}", sticker.url, f"{sticker.name}.{sticker.format.file_extension}", None, None, sticker.id))
+    # Bots can use components instead of embeds, which can also be inside each other
+    components = list(getattr(message, "components", []))
+    attachment_ids = [attachment.id for attachment in message.attachments]
 
-        # The bot's own embeds only contain what it put there
-        if _bot and _bot.user and message.author.id == _bot.user.id and not forwarded:
-            continue
+    while components:
+        component = components.pop()
+        components += getattr(component, "children", [])
 
-        attachment_ids = {attachment.id for attachment in part.attachments}
-        embedded = [item for embed in part.embeds for item in _get_embed_media(embed)]
+        if getattr(component, "accessory", None):
+            components.append(component.accessory)
 
-        # Not every message Discord sends says whether it has components
-        embedded += [item for component in getattr(part, "components", []) for item in _get_component_media(component, attachment_ids)]
+        for item in [component, *getattr(component, "items", [])]:
+            file = getattr(item, "media", None)
 
-        for kind, url, proxy_url in embedded:
-            # Signed links change over time, so leave the signature out when checking if it's already been saved
-            parts = urlsplit(url)
-            source = f"{parts.netloc}{parts.path}" if _is_discord_url(url) else url
-            filename = unquote(PurePosixPath(parts.path).name) or "embed"
+            # Attachments shown in a component have already been saved
+            if file and file.proxy_url and file.attachment_id not in attachment_ids:
+                media.append((file.url, file.proxy_url))
 
-            media.append(("embed", f"{kind}:{source}", proxy_url, filename, None, None, None))
+    return [(url or proxy_url, proxy_url) for url, proxy_url in media]
 
-    return media
-
-# Returns embed media as (kind, original URL, Discord URL); only fetch Discord's copy to protect the bot's IP (YouTube etc. videos: thumbnail only)
-def _get_embed_media(embed: discord.Embed) -> list:
-    has_video = bool(embed.video and embed.video.proxy_url)
-
-    media = [
-        ("video", embed.video.url, embed.video.proxy_url),
-        ("embed", embed.image.url, embed.image.proxy_url),
-        # Just a still frame if the video itself is being saved
-        ("embed", embed.thumbnail.url, None if has_video else embed.thumbnail.proxy_url),
-        ("embed", embed.author.icon_url, embed.author.proxy_icon_url),
-        ("embed", embed.footer.icon_url, embed.footer.proxy_icon_url)
-    ]
-
-    return [(kind, url or proxy_url, proxy_url) for kind, url, proxy_url in media if proxy_url]
-
-# Finds the same in a component, which bots can use instead of embeds. Attachments shown in one are skipped, as they're already saved
-def _get_component_media(component: discord.Component, attachment_ids: set) -> list:
-    items = [getattr(component, "media", None), *(item.media for item in getattr(component, "items", []))]
-    media = [("embed", item.url, item.proxy_url) for item in items if item and item.proxy_url and item.attachment_id not in attachment_ids]
-
-    # Components can be nested inside each other
-    for child in [*getattr(component, "children", []), getattr(component, "accessory", None)]:
-        if child:
-            media += _get_component_media(child, attachment_ids)
-
-    return media
-
+# Check if a URL belongs to Discord, going anywhere else would expose the bot's IP & let people choose what it connects to
 def _is_discord_url(url: str) -> bool:
     parts = urlsplit(url)
     host = parts.hostname or ""
 
     return parts.scheme == "https" and (host == "cdn.discordapp.com" or host.endswith(".discordapp.net"))
 
-def _hash_source(source: str) -> str:
-    return hashlib.sha256(source.encode()).hexdigest()
+async def _queue_avatar(context: str, user_id: int, avatar: discord.Asset, guild_id: int = None):
+    extension = "gif" if avatar.is_animated() else "png"
+    url = avatar.replace(size=4096, format=extension).url
 
-# Adds one use of a file to the queue
-async def _queue(context: str, reference_id: int, user_id: int, source: str, url: str, filename: str, guild_id: int = None, channel_id: int = None, size: int = None, content_type: str = None, source_id: int = None):
-    # Anything that isn't hosted by Discord is refused, no matter how it got here
+    await _queue(context, user_id, user_id, f"{context}:{user_id}:{avatar.key}", url, f"{avatar.key}.{extension}", guild_id)
+
+# Adds a file to the queue, with the source used to tell if it has already been saved from somewhere else
+async def _queue(context: str, reference_id: int, user_id: int, source: str, url: str, filename: str, guild_id: int = None, channel_id: int = None, source_id: int = None, size: int = None, content_type: str = None):
     if not _is_discord_url(url):
         return
 
-    await logs.save("media", (
-        str(uuid.uuid4()), user_id, guild_id, channel_id, context, reference_id, _hash_source(source), source_id, url,
-        filename[:255], size, content_type[:100] if content_type else None, "pending", logs.utc_now()
+    await save("""
+        INSERT INTO media_history (event_uuid, user_id, guild_id, channel_id, context, reference_id, source_key, source_id, source_url, original_filename, size, content_type, status, timestamp)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s)
+        ON DUPLICATE KEY UPDATE event_uuid = event_uuid
+    """, (
+        str(uuid.uuid4()),
+        user_id,
+        guild_id,
+        channel_id,
+        context,
+        reference_id,
+        hashlib.sha256(source.encode()).hexdigest(),
+        source_id,
+        url,
+        filename[:255],
+        size,
+        content_type[:100] if content_type else None,
+        utc_now(),
     ))
-    _wake()
+    _wake_workers()
 
 # =======
 # WORKERS
 # =======
 
-def _start_worker(process, large: bool):
-    event = asyncio.Event()
-    _wake_events.append(event)
-    _tasks.append(asyncio.create_task(_work(process, large, event)))
-
-def _wake():
+def _wake_workers():
     for event in _wake_events:
         event.set()
 
-# Keeps processing until there is nothing left, then waits for something new. Also checks every 15 seconds, for anything due to be retried
-async def _work(process, large: bool, event: asyncio.Event):
+# Keeps working until there is nothing left, then waits for something new or 15 seconds in case anything has to be tried again
+async def _run_worker(work, large: bool, event: asyncio.Event):
+    global _error_logged
+
     while True:
         event.clear()
 
         try:
-            busy = await process(large)
-            _warned["database"] = False
+            found = await work(large)
+            _error_logged = False
         except Exception as e:
-            busy = False
+            found = False
 
-            if not _warned["database"]:
-                _warned["database"] = True
+            if not _error_logged:
+                _error_logged = True
                 Logger.warning("A media worker ran into an error. It will keep trying. Check log.", str(e) or type(e).__name__, task=True)
 
-        if not busy:
+        if not found:
             try:
                 await asyncio.wait_for(event.wait(), timeout=15)
             except TimeoutError:
                 pass
 
-# ===========
-# DOWNLOADING
-# ===========
-
-# Handles the next queued download, returning whether there was one
+# Downloads the next file in the queue, returning whether there was one
 async def _download_next(large: bool) -> bool:
-    size_check = "size > %s" if large else "(size IS NULL OR size <= %s)"
-
-    rows = await _query(f"""
+    rows = await fetch_rows(f"""
         SELECT event_uuid, context, reference_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
         FROM media_history
-        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND {size_check}
+        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s
         ORDER BY timestamp
         LIMIT 20
-    """, (logs.utc_now(), _LARGE_FILE))
+    """, (utc_now(), _get_large_size(),))
 
-    # If the same GIF is queued twice, the second waits for the first so it can use the same copy
-    row = next((row for row in rows if row[4] not in _active), None)
+    for event_uuid, context, reference_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
+        # If the same GIF was sent twice, wait for the first one so it doesn't have to be downloaded again
+        if source_key in _in_progress:
+            continue
 
-    if not row:
-        return False
+        _in_progress.add(source_key)
+        item = {
+            "event_uuid": event_uuid,
+            "context": context,
+            "message_id": reference_id,
+            "channel_id": channel_id,
+            "source_key": source_key,
+            "attachment_id": source_id if context in ("attachment", "forward") else None,
+            "url": url,
+            "size": size,
+            "content_type": content_type
+        }
 
-    names = ("event_uuid", "context", "reference_id", "channel_id", "source_key", "source_id", "url", "filename", "size", "content_type", "attempts")
-    item = dict(zip(names, row, strict=True))
+        try:
+            await _download(item)
+        except CacheFull:
+            await run_query("UPDATE media_history SET next_attempt_at = %s WHERE event_uuid = %s", (utc_now() + datetime.timedelta(seconds=15), event_uuid,))
+        except aiomysql.MySQLError:
+            # Nothing is wrong with the file, so leave it in the queue until the database is back
+            raise
+        except Exception as e:
+            error = str(e) or type(e).__name__
+            attempts += 1
 
-    _active.add(item["source_key"])
+            # Give up if Discord doesn't have it, or after 8 attempts which takes about an hour & a half
+            if isinstance(e, MediaUnavailable) or attempts >= 8:
+                await run_query("UPDATE media_history SET status = 'failed', error = %s WHERE event_uuid = %s AND status = 'pending'", (error, event_uuid,))
+                Logger.warning(f"Failed to save \"{filename}\" from {context} (ID: {reference_id}). Check log.", error, task=True)
+            else:
+                next_attempt_at = utc_now() + datetime.timedelta(seconds=min(5 * 3 ** (attempts - 1), 3600))
+                await run_query("UPDATE media_history SET attempts = %s, next_attempt_at = %s, error = %s WHERE event_uuid = %s", (attempts, next_attempt_at, error, event_uuid,))
+        finally:
+            _in_progress.discard(source_key)
+            _remove_from_cache(f"{event_uuid}.part")
 
-    try:
-        await _download(item)
-    finally:
-        _active.discard(item["source_key"])
-        _space.pop(f"{item["event_uuid"]}.part", None)
+        return True
 
-    return True
+    return False
 
-# Downloads a file unless it's already saved
+# Downloads a file, unless it has already been saved from the same place
 async def _download(item: dict):
-    path = _get_path(f"{item["event_uuid"]}.part")
+    rows = await fetch_rows("SELECT file_hash FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL LIMIT 1", (item.get("source_key"),))
 
-    try:
-        rows = await _query("SELECT file_hash FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL LIMIT 1", (item["source_key"],))
+    if rows and await _finish_download(item, rows[0][0]):
+        return
 
-        if rows and await _finish_download(item, rows[0][0]):
+    name = f"{item.get("event_uuid")}.part"
+    url = item.get("url")
+
+    if item.get("size"):
+        _reserve_space(name, item.get("size"))
+
+    async with _http_session.get(url, allow_redirects=False) as response:
+        status = response.status
+
+        if status == 200:
+            size = response.content_length or 0
+
+            # The size of anything embedded isn't known until now, so pass it on to the other worker if it's large
+            if not item.get("size") and size > _get_large_size():
+                await run_query("UPDATE media_history SET size = %s WHERE event_uuid = %s", (size, item.get("event_uuid"),))
+                _wake_workers()
+                return
+
+            file_hash, size = await _write_to_cache(name, response)
+
+            if item.get("attachment_id") and size != item.get("size"):
+                raise OSError(f"Expected {item.get("size")} bytes but got {size}.")
+
+            await _finish_download(item, file_hash, size, item.get("content_type") or response.content_type)
             return
 
-        try:
-            file_hash, size, content_type = await _fetch_file(item, item["url"], path)
-        except _NotFound:
-            # Links to attachments expire after a day, so check if the message has a newer one
-            url = await _refresh_url(item)
+    if status not in (403, 404, 410, 415):
+        raise OSError(f"Discord responded with an unexpected status ({status}).")
 
-            if not url:
-                raise
-            file_hash, size, content_type = await _fetch_file(item, url, path)
+    # Links to attachments stop working after a day, so check if the message has a newer one to use next time
+    new_url = await _fetch_attachment_url(item) if item.get("attachment_id") else None
 
-        await _finish_download(item, file_hash, path, size, content_type)
-    except _LargeFile as e:
-        # Now that the size is known, the worker for large files will pick it up
-        await _query("UPDATE media_history SET size = %s WHERE event_uuid = %s", (int(str(e)), item["event_uuid"]))
-        _wake()
-    except _CacheFull:
-        # Doesn't count as an attempt, there is nothing wrong with the file
-        await _query("UPDATE media_history SET next_attempt_at = %s WHERE event_uuid = %s", (_in(15), item["event_uuid"]))
-    except _Unavailable as e:
-        await _fail(item, str(e))
-    except aiomysql.MySQLError:
-        # Nothing to do with the file, so leave it in the queue for when the database is back
-        raise
-    except Exception as e:
-        attempts = item["attempts"] + 1
+    if not new_url:
+        raise MediaUnavailable(f"Discord no longer has this file (Status: {status}).")
 
-        if attempts >= _MAX_ATTEMPTS:
-            await _fail(item, str(e) or type(e).__name__)
-        else:
-            await _query(
-                "UPDATE media_history SET attempts = %s, next_attempt_at = %s, error = %s WHERE event_uuid = %s",
-                (attempts, _in(min(5 * 3 ** (attempts - 1), 3600)), str(e) or type(e).__name__, item["event_uuid"])
-            )
+    await run_query("UPDATE media_history SET source_url = %s WHERE event_uuid = %s", (new_url, item.get("event_uuid"),))
+    raise OSError("The link to this attachment stopped working.")
+
+# Writes a download to the cache, returning its hash & size
+async def _write_to_cache(name: str, response: aiohttp.ClientResponse) -> tuple:
+    if response.content_length:
+        _reserve_space(name, response.content_length)
+
+    file_hash = hashlib.sha256()
+    size = 0
+    f = await asyncio.to_thread(open, f"media_cache/{name}", "wb")
+
+    try:
+        async for chunk in response.content.iter_chunked(1024 * 1024):
+            size += len(chunk)
+
+            # Not everything says how large it is beforehand
+            if size > _cache_sizes.get(name, 0):
+                _reserve_space(name, size)
+
+            file_hash.update(chunk)
+            await asyncio.to_thread(f.write, chunk)
     finally:
-        _remove_file(path)
+        await asyncio.to_thread(f.close)
 
-# Streams a file to the disk, returning its hash, size & type
-async def _fetch_file(item: dict, url: str, path: str) -> tuple:
-    if not _is_discord_url(url):
-        raise _Unavailable("Not hosted by Discord.")
+    return file_hash.hexdigest(), size
 
-    name = os.path.basename(path)
+# Marks a download as finished, returning False if the file still has to be downloaded as it isn't saved any more
+async def _finish_download(item: dict, file_hash: str, size: int = None, content_type: str = None) -> bool:
+    event_uuid = item.get("event_uuid")
 
-    # The size of an attachment is known upfront, so don't even start if it won't fit
-    if item["size"]:
-        _reserve(name, item["size"])
-
-    async with _session.get(url, allow_redirects=False) as response:
-        if response.status in (403, 404, 410, 415):
-            raise _NotFound(f"Discord no longer has this file (Status: {response.status}).")
-        if response.status != 200:
-            raise aiohttp.ClientError(f"Unexpected status {response.status}.")
-
-        # The size of embedded media isn't known until now
-        if not item["size"] and (response.content_length or 0) > _LARGE_FILE:
-            raise _LargeFile(response.content_length)
-
-        if response.content_length:
-            _reserve(name, response.content_length)
-
-        digest = hashlib.sha256()
-        size = 0
-        file = await asyncio.to_thread(open, path, "wb")
-
-        try:
-            async for chunk in response.content.iter_chunked(_CHUNK_SIZE):
-                size += len(chunk)
-
-                # Not every response says how big it is
-                if size > _space.get(name, 0):
-                    _reserve(name, size)
-
-                digest.update(chunk)
-                await asyncio.to_thread(file.write, chunk)
-        finally:
-            await asyncio.to_thread(file.close)
-
-        if item["source_id"] and item["size"] and size != item["size"]:
-            raise aiohttp.ClientError(f"Expected {item["size"]} bytes but got {size}.")
-
-        return digest.hexdigest(), size, item["content_type"] or response.content_type or "application/octet-stream"
-
-# Links a use to its file, adding the file if it's new. Returns whether that was possible, as a file that's already known might have since been removed
-async def _finish_download(item: dict, file_hash: str, path: str = None, size: int = None, content_type: str = None) -> bool:
     async with _finish_lock, db.conn_pool.acquire() as conn:
-        await conn.begin()
+        async with conn.cursor() as cur:
+            await conn.begin()
 
-        try:
-            async with conn.cursor() as cur:
-                await cur.execute("SELECT status FROM media_history WHERE event_uuid = %s FOR UPDATE", (item["event_uuid"],))
+            try:
+                await cur.execute("SELECT status FROM media_history WHERE event_uuid = %s FOR UPDATE", (event_uuid,))
                 row = await cur.fetchone()
 
-                # Purged or deleted whilst downloading
+                # It was purged or deleted whilst downloading
                 if not row or row[0] != "pending":
                     await conn.rollback()
                     return True
@@ -599,250 +535,191 @@ async def _finish_download(item: dict, file_hash: str, path: str = None, size: i
                 row = await cur.fetchone()
                 file_status = row[0] if row else None
 
-                # Still being removed from Backblaze, so wait until that has finished
+                # Wait until it has finished being removed, or it would be removed again straight after
                 if file_status in ("purging", "deleting"):
-                    raise _CacheFull()
+                    raise CacheFull()
 
-                if file_status is None:
-                    if not path:
+                if not file_status:
+                    if not size:
                         await conn.rollback()
                         return False
 
-                    await cur.execute(
-                        "INSERT INTO media_files (file_hash, size, content_type, status, stored_at) VALUES (%s, %s, %s, 'cached', %s)",
-                        (file_hash, size, content_type[:100], logs.utc_now())
-                    )
+                    await cur.execute("INSERT INTO media_files (file_hash, size, content_type, status, stored_at) VALUES (%s, %s, %s, 'cached', %s)", (file_hash, size, (content_type or "application/octet-stream")[:100], utc_now(),))
 
-                # Moved into place before the database is told about it, so a file in the queue is always complete
-                if path and file_status in (None, "cached"):
-                    os.replace(path, _get_path(file_hash))
-                    _space[file_hash] = size
-                    _space.pop(os.path.basename(path), None)
+                    # Move it into place first, so the upload can never start before the file is there
+                    os.replace(f"media_cache/{event_uuid}.part", f"media_cache/{file_hash}")
+                    _cache_sizes.pop(f"{event_uuid}.part", None)
+                    _cache_sizes[file_hash] = size
 
-                status = "blocked" if file_status == "purged" else "done"
-                await cur.execute("UPDATE media_history SET file_hash = %s, status = %s, error = NULL WHERE event_uuid = %s", (file_hash, status, item["event_uuid"]))
-            await conn.commit()
-        except BaseException:
-            await conn.rollback()
-            raise
+                await cur.execute("UPDATE media_history SET file_hash = %s, status = %s, error = NULL WHERE event_uuid = %s", (file_hash, "blocked" if file_status == "purged" else "done", event_uuid,))
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
 
-    if status == "blocked":
-        Logger.warning(f"\"{item["filename"]}\" (ID: {item["reference_id"]}) was not saved, as the same file has been purged before.", task=True)
+    _wake_workers()
 
-    _wake()
     return True
 
-# Finds a working link for an attachment through its message, or None if it's gone
-async def _refresh_url(item: dict) -> str | None:
-    if item["context"] not in ("attachment", "forward") or not item["channel_id"]:
-        return None
-
+# Fetch a new link to an attachment from its message, or None if it's gone
+async def _fetch_attachment_url(item: dict) -> str | None:
     try:
-        message = await _bot.get_partial_messageable(item["channel_id"]).fetch_message(item["reference_id"])
+        message = await _bot.get_partial_messageable(item.get("channel_id")).fetch_message(item.get("message_id"))
     except (discord.NotFound, discord.Forbidden):
         return None
 
-    return next((a.url for part in [message, *message.message_snapshots] for a in part.attachments if a.id == item["source_id"]), None)
+    for part in [message, *message.message_snapshots]:
+        for attachment in part.attachments:
+            if attachment.id == item.get("attachment_id"):
+                return attachment.url
 
-async def _fail(item: dict, reason: str):
-    await _query("UPDATE media_history SET status = 'failed', error = %s WHERE event_uuid = %s AND status = 'pending'", (reason, item["event_uuid"]))
-    Logger.warning(f"Failed to save a copy of \"{item["filename"]}\" ({item["context"]}, ID: {item["reference_id"]}). Check log.", reason, task=True)
+    return None
 
-# =========
-# BACKBLAZE
-# =========
-
-# Handles the next file waiting to be uploaded or removed, returning whether there was one. Removals always go first
-async def _process_next_file(large: bool) -> bool:
-    rows = await _query(f"""
+# Uploads or removes the next file, returning whether there was one
+async def _upload_next(large: bool) -> bool:
+    # Removing files is more important than uploading them
+    rows = await fetch_rows(f"""
         SELECT file_hash, size, content_type, status
         FROM media_files
         WHERE status IN ('cached', 'purging', 'deleting') AND size {">" if large else "<="} %s
         ORDER BY status = 'cached', stored_at
         LIMIT 100
-    """, (_LARGE_FILE,))
+    """, (_get_large_size(),))
 
-    now = time.monotonic()
-    row = next((row for row in rows if row[0] not in _active and _retries.get(row[0], (0, 0))[0] <= now), None)
+    for file_hash, size, content_type, status in rows:
+        next_attempt, failures = _failures.get(file_hash, (0, 0))
 
-    if not row:
-        return False
+        if file_hash in _in_progress or next_attempt > time.monotonic():
+            continue
 
-    file_hash, size, content_type, status = row
-    _active.add(file_hash)
+        _in_progress.add(file_hash)
 
-    try:
-        if status == "cached":
-            await _upload(file_hash, size, content_type)
-        else:
-            await _remove(file_hash, status)
+        try:
+            if status == "cached":
+                await _upload(file_hash, size, content_type)
+            else:
+                await _remove(file_hash, status)
+            _failures.pop(file_hash, None)
+        except Exception as e:
+            # Wait longer after each failure, up to 15 minutes
+            _failures[file_hash] = (time.monotonic() + min(15 * 2 ** failures, 900), failures + 1)
 
-        _retries.pop(file_hash, None)
-    except Exception as e:
-        failures = _retries.get(file_hash, (0, 0))[1] + 1
-        _retries[file_hash] = (time.monotonic() + min(15 * 2 ** (failures - 1), 900), failures)
+            if failures % 10 == 0:
+                Logger.warning(f"Failed to {"upload a file to" if status == "cached" else "remove a file from"} Backblaze (Hash: {file_hash}). It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+        finally:
+            _in_progress.discard(file_hash)
 
-        # Logged the first time and then every so often, as an outage would repeat this for every file
-        if failures % 10 == 1:
-            Logger.warning(f"Failed to {"upload" if status == "cached" else "remove"} a file {"to" if status == "cached" else "from"} Backblaze (Hash: {file_hash}). It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
-    finally:
-        _active.discard(file_hash)
+        return True
 
-    return True
+    return False
 
+# Uploads a file to Backblaze, then removes it from the cache
 async def _upload(file_hash: str, size: int, content_type: str):
-    # Something deleted it from the disk, so download it again
-    if not get_local_path(file_hash):
-        await _query("UPDATE media_history SET status = 'pending', file_hash = NULL, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
-        await _query("DELETE FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,))
-        Logger.warning(f"A file waiting to be uploaded is missing from the disk (Hash: {file_hash}). It will be downloaded again.", task=True)
-        _wake()
+    global _space_logged
+
+    # Something else removed it, so download it again
+    if not get_cached_file(file_hash):
+        await run_query("UPDATE media_history SET status = 'pending', file_hash = NULL, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
+        await run_query("DELETE FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,))
+        Logger.warning(f"A file is missing from the media cache (Hash: {file_hash}). It will be downloaded again.", task=True)
         return
 
-    await asyncio.to_thread(_upload_file, file_hash, size, content_type)
+    bucket = await _get_bucket()
 
-    # If it was purged in the meantime this changes nothing, and it gets removed again next
-    await _query("UPDATE media_files SET status = 'uploaded' WHERE file_hash = %s AND status = 'cached'", (file_hash,))
+    # Check if it's already there, in case the bot stopped right after uploading it
+    try:
+        existing = await asyncio.to_thread(bucket.get_file_info_by_name, file_hash)
+        is_uploaded = existing.size == size
+    except FileNotPresent:
+        is_uploaded = False
 
-    # Only safe to delete now that both Backblaze & the database have it
-    _remove_file(_get_path(file_hash))
-    _space.pop(file_hash, None)
+    if not is_uploaded:
+        await asyncio.to_thread(bucket.upload_local_file, f"media_cache/{file_hash}", file_hash, content_type)
 
-    if sum(_space.values()) < _get_limits()[0] / 2:
-        _warned["space"] = False
+    await run_query("UPDATE media_files SET status = 'uploaded' WHERE file_hash = %s AND status = 'cached'", (file_hash,))
+    _remove_from_cache(file_hash)
+    _space_logged = False
 
+# Removes a file from Backblaze, including any older versions as those are kept by default
 async def _remove(file_hash: str, status: str):
-    _remove_file(_get_path(file_hash))
-    _space.pop(file_hash, None)
+    _remove_from_cache(file_hash)
 
-    await asyncio.to_thread(_delete_file, file_hash)
+    bucket = await _get_bucket()
+    versions = await asyncio.to_thread(lambda: list(bucket.list_file_versions(file_hash)))
 
-    # A purged file keeps its row, so the same file can be refused if it's posted again
+    for version in versions:
+        await asyncio.to_thread(bucket.api.delete_file_version, version.id_, version.file_name)
+
     if status == "purging":
-        await _query("UPDATE media_files SET status = 'purged' WHERE file_hash = %s", (file_hash,))
+        # Keep a record of it, so it can be refused if it's posted again
+        await run_query("UPDATE media_files SET status = 'purged' WHERE file_hash = %s", (file_hash,))
         Logger.info(f"File purged from Backblaze (Hash: {file_hash}).", task=True)
     else:
-        await _query("DELETE FROM media_files WHERE file_hash = %s AND status = 'deleting'", (file_hash,))
-
-# Everything below runs in its own thread, as b2sdk would otherwise freeze the bot whilst it waits
-
-def _get_bucket():
-    global _bucket
-
-    if _bucket is None:
-        name, key_id, application_key = _get_credentials()
-        api = B2Api(InMemoryAccountInfo())
-        api.authorize_account(application_key_id=key_id, application_key=application_key)
-        _bucket = api.get_bucket_by_name(name)
-
-    return _bucket
-
-def _upload_file(file_hash: str, size: int, content_type: str):
-    bucket = _get_bucket()
-
-    # Already there if the bot stopped right after a previous upload
-    try:
-        if bucket.get_file_info_by_name(file_hash).size == size:
-            return
-    except FileNotPresent:
-        pass
-
-    bucket.upload_local_file(_get_path(file_hash), file_hash, content_type=content_type)
-
-# Backblaze keeps old versions of files, so every one of them has to go
-def _delete_file(file_hash: str):
-    bucket = _get_bucket()
-
-    for version in list(bucket.list_file_versions(file_hash)):
-        bucket.api.delete_file_version(version.id_, version.file_name)
-
-def _create_link(file_hash: str) -> str:
-    bucket = _get_bucket()
-    token = bucket.get_download_authorization(file_hash, LINK_DURATION)
-
-    return f"{bucket.get_download_url(file_hash)}?Authorization={token}"
+        await run_query("DELETE FROM media_files WHERE file_hash = %s AND status = 'deleting'", (file_hash,))
 
 # ================
 # INTERNAL HELPERS
 # ================
 
-# Bucket name, key ID & application key, with the keys coming from the environment
-def _get_credentials() -> tuple:
-    backblaze = (config.get("auth") or {}).get("backblaze") or {}
+# Fetch the Backblaze bucket, logging in if that hasn't been done yet
+async def _get_bucket():
+    global _b2_bucket
 
-    return (
-        backblaze.get("bucket"),
-        os.environ.get(backblaze.get("key_id") or ""),
-        os.environ.get(backblaze.get("application_key") or "")
-    )
+    if not _b2_bucket:
+        backblaze = (config.get("auth") or {}).get("backblaze") or {}
+        api = B2Api(InMemoryAccountInfo())
 
-# Cache limit & how much disk space must be left free, in bytes
-def _get_limits() -> tuple:
+        # Anything from b2sdk has to run in a thread, or the bot would freeze until it's done
+        await asyncio.to_thread(api.authorize_account, os.environ.get(backblaze.get("key_id")), os.environ.get(backblaze.get("application_key")))
+        _b2_bucket = await asyncio.to_thread(api.get_bucket_by_name, backblaze.get("bucket"))
+
+    return _b2_bucket
+
+# Fetch the size in bytes that counts as a large file
+def _get_large_size() -> int:
+    return ((config.get("media") or {}).get("large_file_mb") or 50) * 1024 * 1024
+
+# Reserves space in the cache, so several downloads at once can't go over the limit
+def _reserve_space(name: str, size: int):
+    global _space_logged
+
     media = config.get("media") or {}
-
-    return (media.get("cache_limit_mb") or 2048) * 1024 * 1024, (media.get("min_free_disk_mb") or 1024) * 1024 * 1024
-
-def _get_path(name: str) -> str:
-    return os.path.join(_CACHE_PATH, name)
-
-# Sets aside space for a file before it's written
-def _reserve(name: str, size: int):
-    limit, min_free = _get_limits()
+    limit = (media.get("cache_limit_mb") or 2048) * 1024 * 1024
+    min_free = (media.get("min_free_disk_mb") or 1024) * 1024 * 1024
 
     if size > limit:
-        raise _Unavailable("Larger than the entire media cache.")
+        raise MediaUnavailable("Larger than the entire media cache.")
 
-    others = sum(used for key, used in _space.items() if key != name)
+    used = sum(other_size for other, other_size in _cache_sizes.items() if other != name)
 
-    # Downloads still running haven't taken up their space on the disk yet, so count them in full
-    reserved = sum(used for key, used in _space.items() if key != name and key.endswith(".part"))
+    # Unfinished downloads aren't fully on the disk yet, so count them separately
+    downloading = sum(other_size for other, other_size in _cache_sizes.items() if other != name and other.endswith(".part"))
+    free = shutil.disk_usage("media_cache").free - downloading
 
-    if others + size > limit or shutil.disk_usage(_CACHE_PATH).free - reserved - size < min_free:
-        _warn_space("The media cache is full. New files have to wait for space, and will be lost if they are deleted from Discord before then.")
-        raise _CacheFull()
+    is_full = used + size > limit or free - size < min_free
 
-    _space[name] = size
+    if not _space_logged and (is_full or used + size > limit * 0.8):
+        _space_logged = True
+        Logger.warning("The media cache is nearly full. New files will have to wait, and are lost if they're deleted from Discord before then.", task=True)
 
-    if others + size > limit * 0.8:
-        _warn_space("The media cache is over 80% full. Files may be arriving faster than they can be uploaded to Backblaze.")
+    if is_full:
+        raise CacheFull()
 
-def _warn_space(message: str):
-    if not _warned["space"]:
-        _warned["space"] = True
-        Logger.warning(message, task=True)
+    _cache_sizes[name] = size
 
-def _remove_file(path: str):
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        pass
+def _remove_from_cache(name: str):
+    _cache_sizes.pop(name, None)
 
-# Clears out unfinished downloads from the last run & works out how much space the rest is using
-async def _tidy_cache():
-    os.makedirs(_CACHE_PATH, exist_ok=True)
-    _space.clear()
+    if os.path.exists(f"media_cache/{name}"):
+        os.remove(f"media_cache/{name}")
 
-    # If this fails nothing is deleted, as there is no telling which files are still needed
-    try:
-        needed = {row[0] for row in await _query("SELECT file_hash FROM media_files WHERE status = 'cached'")}
-    except Exception as e:
-        needed = None
-        Logger.warning("Failed to check the media cache for leftover files. Check log.", str(e))
+# Removes anything left over from the last run that isn't waiting to be uploaded
+async def _clean_cache():
+    os.makedirs("media_cache", exist_ok=True)
+    waiting = {row[0] for row in await fetch_rows("SELECT file_hash FROM media_files WHERE status = 'cached'")}
 
-    for name in os.listdir(_CACHE_PATH):
-        path = _get_path(name)
-
-        if name.endswith(".part") or (needed is not None and name not in needed):
-            _remove_file(path)
+    for name in os.listdir("media_cache"):
+        if name in waiting:
+            _cache_sizes[name] = os.stat(f"media_cache/{name}").st_size
         else:
-            _space[name] = os.stat(path).st_size
-
-# Current time plus some seconds, in the format the log tables use
-def _in(seconds: int) -> datetime.datetime:
-    return logs.utc_now() + datetime.timedelta(seconds=seconds)
-
-async def _query(query: str, params: tuple = ()) -> tuple:
-    async with db.conn_pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(query, params)
-            return await cur.fetchall()
+            os.remove(f"media_cache/{name}")

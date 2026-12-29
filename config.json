@@ -64,7 +64,8 @@
     },
     "media": {
         "cache_limit_mb": 4096,
-        "min_free_disk_mb": 2048
+        "min_free_disk_mb": 2048,
+        "large_file_mb": 50
     },
     "wrapped": {
         "timezone": "Europe/London",

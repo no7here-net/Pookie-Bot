@@ -1,0 +1,158 @@
+# Pookie Bot - Discord bot for GYATatouille
+# Copyright (C) 2026 no7here
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# ========================================================================
+
+# Handles posting to the log channels
+# - Queueing, as Discord limits how fast messages can be sent
+# - Everything that goes through Logger
+
+import discord
+import asyncio
+
+from collections import deque
+
+from utilities.config import config
+from utilities.embeds import Embeds
+from utilities.logs import get_log_channels
+from utilities.output import Logger
+
+_bot = None
+
+# Posts waiting to be sent & the task sending them, for each channel
+_waiting = {}
+_tasks = {}
+
+# Channels that couldn't be posted to, so it's only logged once
+_failed_channels = set()
+
+# Starts posting everything that goes through Logger
+def start_posting(bot: discord.Client):
+    global _bot
+
+    _bot = bot
+    loop = asyncio.get_running_loop()
+
+    # Logger is used from other threads too, but posts can only be queued from the bot's own one
+    def listener(label: str, message: str, output: str | None):
+        if not loop.is_closed():
+            loop.call_soon_threadsafe(_post_log_entry, label, message, output)
+
+    Logger.set_listener(listener)
+
+# Gives anything still waiting up to 5 seconds to be sent, then stops
+async def stop_posting():
+    global _bot
+
+    # Let the last few entries from Logger reach the queue first
+    await asyncio.sleep(0)
+    Logger.set_listener(None)
+
+    for _ in range(50):
+        if not any(_waiting.values()):
+            break
+        await asyncio.sleep(0.1)
+
+    for task in _tasks.values():
+        task.cancel()
+
+    _bot = None
+    _waiting.clear()
+    _tasks.clear()
+
+# Queues a log to be posted, or posts it in every server if it isn't about one
+def post_log(category: str, embed: discord.Embed, guild_id: int = None, view: discord.ui.View = None, file: discord.File = None):
+    if not _bot:
+        return
+
+    embed.timestamp = discord.utils.utcnow()
+
+    for server_config in config.get("servers") or []:
+        if guild_id and server_config.get("guild_id") != guild_id:
+            continue
+
+        channel_id = get_log_channels(server_config.get("guild_id")).get(category)
+
+        if not channel_id:
+            continue
+
+        # Everything is already in the database, so drop the oldest if there are ever this many waiting
+        waiting = _waiting.setdefault(channel_id, deque(maxlen=5000))
+        waiting.append((embed, view, file))
+
+        # The task stops once there is nothing left to send
+        if channel_id not in _tasks or _tasks[channel_id].done():
+            _tasks[channel_id] = asyncio.create_task(_send_posts(_bot, channel_id))
+
+# Cuts text down to fit in an embed
+def shorten(text: str, length: int) -> str:
+    return text if len(text) <= length else f"{text[:length - 3]}..."
+
+# ================
+# INTERNAL HELPERS
+# ================
+
+# Sends everything waiting for a channel
+async def _send_posts(bot: discord.Client, channel_id: int):
+    await bot.wait_until_ready()
+    waiting = _waiting[channel_id]
+
+    while waiting:
+        # Combine up to 10 embeds or 6000 characters into one message, as that's Discord's limit
+        posts = []
+        length = 0
+
+        for post in waiting:
+            embed, view, file = post
+            length += len(embed)
+
+            # Anything with a button or file is sent by itself, so it's clear which log it belongs to
+            if posts and (view or file or posts[0][1] or posts[0][2] or length > 6000 or len(posts) == 10):
+                break
+            posts.append(post)
+
+        try:
+            channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+            await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=posts[0][2], allowed_mentions=discord.AllowedMentions.none(), silent=True)
+            _failed_channels.discard(channel_id)
+        except Exception as e:
+            if channel_id not in _failed_channels:
+                _failed_channels.add(channel_id)
+                Logger.warning(f"Failed to post to log channel (ID: {channel_id}). Everything is still being saved to the database. Check log.", str(e), post=False)
+
+        # Only removed once they're sent, so shutting down waits for them
+        for post in posts:
+            if waiting and waiting[0] is post:
+                waiting.popleft()
+
+# Posts an entry from Logger
+def _post_log_entry(label: str, message: str, output: str | None):
+    message = shorten(discord.utils.escape_markdown(message), 2000)
+
+    # Errors say what went wrong at the end, so keep that part if it's too long
+    if output:
+        message += f"\n```\n{output[-1500:].replace("`", "'")}\n```"
+
+    if label == "E":
+        embed = Embeds.error(message)
+    elif label == "W":
+        embed = Embeds.warning(message)
+    elif label == "S":
+        embed = Embeds.success(message)
+    else:
+        embed = Embeds.info(message)
+
+    post_log("bot", embed)
