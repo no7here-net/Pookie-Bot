@@ -30,6 +30,7 @@ from utilities.output import Logger
 from utilities.helpers import is_verified, format_duration
 from utilities.interactions import VerificationView
 from utilities.minecraft import close_http_session
+from utilities.logs import finish_saving
 
 import utilities.database as db
 
@@ -86,6 +87,12 @@ class PookieBot(commands.Bot):
             await close_http_session()
         except Exception as e:
             Logger.warning("Failed to close the shared HTTP session cleanly.", str(e))
+
+        # Let any events that are still being saved finish first
+        try:
+            await finish_saving()
+        except Exception as e:
+            Logger.warning("Failed to finish saving events cleanly.", str(e))
 
         # Close the database connection pool
         try:
