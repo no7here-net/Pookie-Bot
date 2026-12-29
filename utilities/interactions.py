@@ -18,9 +18,12 @@
 
 # Handles interactions like buttons
 # Manages Accept / Ban buttons for invite system
+# Shows saved media to bot admins
 
 import discord
+import time
 
+from utilities import media
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
@@ -116,3 +119,62 @@ class VerificationView(discord.ui.View):
 
             embed = Embeds.error("Failed to ban the user.")
             await interaction.followup.send(embed=embed, ephemeral=True)
+
+# Privately shows saved media from a message, or someone's saved profile pictures. The interaction must already be deferred
+async def send_media(interaction: discord.Interaction, kind: str, reference_id: int):
+    try:
+        entries = await media.fetch_media(kind, reference_id)
+    except Exception as e:
+        Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to view saved media (ID: {reference_id}) but the database could not be checked. Check log.", str(e))
+        embed = Embeds.error("Couldn't check for saved media right now. Try again shortly.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
+
+    if not entries:
+        embed = Embeds.error("There is no saved media for this.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+        return
+
+    lines = []
+    files = []
+
+    # Messages can only have so many files & so much text
+    for entry in entries[:10]:
+        name = discord.utils.escape_markdown(entry.get("filename")[:80])
+        file_hash = entry.get("file_hash")
+
+        try:
+            if entry.get("status") == "pending":
+                lines.append(f"**{name}** - still being saved, try again shortly.")
+            elif entry.get("status") == "failed":
+                lines.append(f"**{name}** - couldn't be saved: {entry.get("error")}")
+            elif entry.get("status") != "done" or entry.get("file_status") not in ("cached", "uploaded"):
+                lines.append(f"**{name}** - purged.")
+            elif entry.get("file_status") == "uploaded":
+                lines.append(f"[{name}]({await media.create_link(file_hash)}) - {entry.get("size") / 1024 ** 2:.2f} MB")
+
+            # Not in Backblaze yet, so send the copy on the disk if it's small enough for Discord
+            elif media.get_local_path(file_hash) and entry.get("size") <= interaction.guild.filesize_limit:
+                files.append(discord.File(media.get_local_path(file_hash), filename=entry.get("filename")))
+                lines.append(f"**{name}** - attached, as it's still being uploaded.")
+            else:
+                lines.append(f"**{name}** - still being uploaded, try again shortly.")
+        except Exception as e:
+            Logger.warning(f"Failed to open saved media for \"{interaction.user.name}\" (ID: {interaction.user.id}) (Hash: {file_hash}). Check log.", str(e))
+            lines.append(f"**{name}** - couldn't be opened right now.")
+
+    # Links are long, so drop any that would overflow the embed description limit
+    shown = len(lines)
+
+    while sum(len(line) + 1 for line in lines[:shown]) > 3800:
+        shown -= 1
+
+    lines = lines[:shown]
+
+    if len(entries) > shown:
+        lines.append(f"...and {len(entries) - shown} more.")
+
+    Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) viewed saved media (ID: {reference_id}).")
+
+    embed = Embeds.info(f"Links stop working <t:{int(time.time() + media.LINK_DURATION)}:R>.\n\n" + "\n".join(lines))
+    await interaction.followup.send(embed=embed, files=files, ephemeral=True)
