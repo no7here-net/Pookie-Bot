@@ -17,6 +17,7 @@
 # ========================================================================
 
 import discord
+import traceback
 import time
 import os
 
@@ -94,6 +95,10 @@ class PookieBot(commands.Bot):
         except Exception as e:
             Logger.warning("Failed to close the database connection pool cleanly.", str(e))
         await super().close()
+
+    # Event listener error handler - discord.py reports these through the logging module, which is disabled, so they would otherwise vanish
+    async def on_error(self, event_method: str, *args, **kwargs):
+        Logger.error(f"An unexpected error occurred whilst handling the event \"{event_method}\". Check log.", traceback.format_exc())
 
     # Legacy command error handler
     async def on_command_error(self, ctx, error):
