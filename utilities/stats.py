@@ -1,0 +1,475 @@
+# Pookie Bot - Discord bot for GYATatouille
+# Copyright (C) 2026 no7here
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# ========================================================================
+
+# Handles working out stats from everything that has been logged
+# - Messages, words & emojis
+# - Reactions
+# - Voice time
+# - Commands, files & profile changes
+
+import asyncio
+import datetime
+import math
+import re
+import time
+import discord
+
+from collections import Counter, defaultdict
+from emoji import emoji_list
+from zoneinfo import ZoneInfo
+
+import utilities.database as db
+
+from utilities.config import config, get_guild_config
+
+# Stats that were worked out recently by server & year, as doing it again for every page would take too long
+_cache = {}
+_cache_lock = asyncio.Lock()
+
+# Words too common to be interesting
+_common_words = set("""
+    a about actually after again all also always am an and any anything are aren't around as at away back be because been before being but by
+    came can can't cause come could couldn't cos did didn't do does doesn't doing don't dont done down even ever every for from get gets getting
+    go goes going gonna good got gotta had has hasn't have haven't having he he'd he'll he's her here him his how i i'd i'll i'm i've if im in into
+    is isn't it it'll it's its just know let like literally look lot made make maybe me mean more most much my need never no not now of off oh ok okay
+    on one only or other our out over probably put quite rather really right said same say see she she's should so some someone something still such
+    take than that that's thats the their them then there there's these they they'd they'll they're they've thing things think this those though to
+    too tried try two up us use very want wanna was wasn't way we we'd we'll we're we've well went were weren't what what's when where which who
+    why will with won't would wouldn't yeah yep yes yet you you'd you'll you're you've your
+""".split())
+
+# Fetch the time zone used for years, days & hours
+def get_timezone() -> ZoneInfo:
+    return ZoneInfo((config.get("wrapped") or {}).get("timezone") or "Europe/London")
+
+# Fetch the first year that counts, as logging started partway through the one before
+def get_first_year() -> int:
+    return (config.get("wrapped") or {}).get("first_year") or 2027
+
+# Fetch the current year
+def get_current_year() -> int:
+    return datetime.datetime.now(get_timezone()).year
+
+# Fetch when a year starts
+def get_year_start(year: int) -> datetime.datetime:
+    return datetime.datetime(year, 1, 1, tzinfo=get_timezone())
+
+# Forget everything that was worked out recently
+def clear_cache():
+    _cache.clear()
+
+# Works out stats for the whole server & everyone in it
+async def fetch_stats(guild: discord.Guild, year: int) -> dict:
+    cache_minutes = (config.get("wrapped") or {}).get("cache_minutes") or 10
+
+    # Prevent several people asking at once from doing the same work
+    async with _cache_lock:
+        cached = _cache.get((guild.id, year))
+
+        if cached and time.monotonic() - cached.get("worked_out_at") < cache_minutes * 60:
+            return cached
+
+        # The log tables store UTC without a time zone attached
+        start = get_year_start(year).astimezone(datetime.UTC).replace(tzinfo=None)
+        end = get_year_start(year + 1).astimezone(datetime.UTC).replace(tzinfo=None)
+
+        # Anyone can look at wrapped, so only use channels that everyone verified can see
+        role = guild.get_role((get_guild_config(guild.id).get("roles") or {}).get("verified") or 0) or guild.default_role
+        channels = [*guild.channels, *guild.threads]
+        visible = {channel.id for channel in channels if channel.permissions_for(role).view_channel and channel.type != discord.ChannelType.private_thread}
+        hidden = {channel.id for channel in channels} - visible
+
+        bots = {member.id for member in guild.members if member.bot}
+        afk_channel_id = guild.afk_channel.id if guild.afk_channel else None
+
+        # The server is counted in the same way as a person, so both have the same stats
+        server = _create_stats()
+        users = defaultdict(_create_stats)
+
+        async with db.conn_pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                last_id = 0
+
+                # Read messages a few thousand at a time, as a whole year could fill the memory
+                while True:
+                    await cur.execute("""
+                        SELECT m.event_id, m.message_id, m.channel_id, m.user_id, m.content, m.timestamp, m.is_forward, reply.user_id,
+                            EXISTS (SELECT 1 FROM message_logs deleted WHERE deleted.message_id = m.message_id AND deleted.action = 'delete')
+                        FROM message_logs m
+                        LEFT JOIN message_logs reply ON reply.message_id = m.reply_to_id AND reply.action = 'create' AND reply.is_bot = FALSE
+                        WHERE m.guild_id = %s AND m.timestamp >= %s AND m.timestamp < %s AND m.event_id > %s
+                        AND m.action = 'create' AND m.is_bot = FALSE AND m.message_type IN (0, 19)
+                        ORDER BY m.event_id
+                        LIMIT 5000
+                    """, (guild.id, start, end, last_id,))
+                    rows = await cur.fetchall()
+
+                    # Run in a thread, otherwise the bot would freeze whilst it's counting
+                    await asyncio.to_thread(_count_messages, rows, server, users, visible, hidden)
+
+                    if len(rows) < 5000:
+                        break
+                    last_id = rows[-1][0]
+
+                # Fetch reactions that weren't removed again, along with who wrote the message
+                await cur.execute("""
+                    SELECT r.message_id, r.channel_id, r.user_id, r.emoji, r.emoji_id, m.user_id,
+                        EXISTS (SELECT 1 FROM message_logs deleted WHERE deleted.message_id = r.message_id AND deleted.action = 'delete')
+                    FROM reaction_logs r
+                    LEFT JOIN message_logs m ON m.message_id = r.message_id AND m.action = 'create' AND m.is_bot = FALSE
+                    WHERE r.guild_id = %s AND r.timestamp >= %s AND r.timestamp < %s AND r.action IN ('add', 'remove')
+                    GROUP BY r.message_id, r.channel_id, r.user_id, r.emoji, r.emoji_id, m.user_id
+                    HAVING SUM(IF(r.action = 'add', 1, -1)) > 0
+                """, (guild.id, start, end,))
+                await asyncio.to_thread(_count_reactions, await cur.fetchall(), server, users, visible, bots)
+
+                # Fetch voice sessions, counting up to now for anyone who is still in there
+                await cur.execute("""
+                    SELECT user_id, channel_id, started_at, COALESCE(ended_at, IF(last_seen_at > UTC_TIMESTAMP(3) - INTERVAL 2 MINUTE, GREATEST(last_seen_at, UTC_TIMESTAMP(3)), last_seen_at)) AS finished_at
+                    FROM vc_sessions
+                    WHERE guild_id = %s AND started_at < %s
+                    HAVING finished_at > %s
+                    ORDER BY started_at
+                """, (guild.id, end, start,))
+                sessions = [
+                    (user_id, channel_id, max(started_at, start), min(finished_at, end))
+                    for user_id, channel_id, started_at, finished_at in await cur.fetchall()
+                    if user_id not in bots and channel_id not in hidden and channel_id != afk_channel_id
+                ]
+                await asyncio.to_thread(_count_voice, sessions, server, users, visible)
+
+                # Fetch how many times people muted, streamed & so on
+                await cur.execute("""
+                    SELECT user_id, channel_id, action, COUNT(*)
+                    FROM vc_logs
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s
+                    GROUP BY user_id, channel_id, action
+                """, (guild.id, start, end,))
+
+                for user_id, channel_id, action, count in await cur.fetchall():
+                    if user_id not in bots and channel_id not in hidden:
+                        users[user_id]["voice_actions"][action] += count
+
+                # Fetch how many messages people edited
+                await cur.execute("""
+                    SELECT user_id, channel_id, COUNT(*)
+                    FROM message_logs
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND action = 'edit' AND is_bot = FALSE
+                    GROUP BY user_id, channel_id
+                """, (guild.id, start, end,))
+
+                for user_id, channel_id, count in await cur.fetchall():
+                    if channel_id not in hidden:
+                        users[user_id]["edited"] += count
+
+                # Fetch how many of their own messages people deleted. Discord only logs it when someone else did it, and groups together any within 5 minutes, so leave out anything near one of those
+                await cur.execute("""
+                    SELECT d.user_id, d.channel_id, COUNT(*)
+                    FROM message_logs d
+                    WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.is_bot = FALSE AND d.user_id != 0
+                    AND NOT EXISTS (
+                        SELECT 1 FROM event_logs e
+                        WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_delete' AND e.user_id = d.user_id
+                        AND CAST(JSON_VALUE(e.details, '$.channel_id') AS UNSIGNED) = d.channel_id
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 5 MINUTE AND d.timestamp + INTERVAL 10 SECOND
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM event_logs e
+                        WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_bulk_delete' AND e.user_id = d.channel_id
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 1 MINUTE AND d.timestamp + INTERVAL 1 MINUTE
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM event_logs e
+                        WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'ban' AND e.user_id = d.user_id
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 1 MINUTE AND d.timestamp + INTERVAL 1 MINUTE
+                    )
+                    GROUP BY d.user_id, d.channel_id
+                """, (guild.id, start, end,))
+
+                for user_id, channel_id, count in await cur.fetchall():
+                    if channel_id not in hidden:
+                        users[user_id]["deleted"] += count
+
+                # Fetch commands, besides the admin ones for logs
+                await cur.execute("""
+                    SELECT user_id, channel_id, command, COUNT(*)
+                    FROM command_logs
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND type = 'application_command' AND command NOT LIKE 'logs %%'
+                    GROUP BY user_id, channel_id, command
+                """, (guild.id, start, end,))
+
+                for user_id, channel_id, command, count in await cur.fetchall():
+                    if channel_id not in hidden:
+                        server["commands"][command] += count
+                        users[user_id]["commands"][command] += count
+
+                # Fetch how many files people sent
+                await cur.execute("""
+                    SELECT user_id, channel_id, COUNT(*)
+                    FROM media_history
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND context = 'attachment'
+                    GROUP BY user_id, channel_id
+                """, (guild.id, start, end,))
+
+                for user_id, channel_id, count in await cur.fetchall():
+                    if user_id not in bots and channel_id not in hidden:
+                        server["files"] += count
+                        users[user_id]["files"] += count
+
+                # Fetch profile changes, along with how many people joined & left. Usernames & normal profile pictures don't belong to a server
+                await cur.execute("""
+                    SELECT user_id, category, action, COUNT(*)
+                    FROM event_logs
+                    WHERE (guild_id = %s OR guild_id IS NULL) AND timestamp >= %s AND timestamp < %s AND category IN ('members', 'profiles')
+                    GROUP BY user_id, category, action
+                """, (guild.id, start, end,))
+
+                for user_id, category, action, count in await cur.fetchall():
+                    if category == "members":
+                        server["member_changes"][action] += count
+                    elif user_id not in bots:
+                        users[user_id]["profile_changes"][action] += count
+
+        result = {
+            "worked_out_at": time.monotonic(),
+            "server": server,
+            "users": dict(users)
+        }
+
+        _cache[(guild.id, year)] = result
+
+        return result
+
+# Finds the word someone says far more than everyone else does, or None if there isn't one
+def get_signature_word(words: Counter, server_words: Counter) -> dict | None:
+    total = words.total()
+    others_total = server_words.total() - total
+    best_score = 0
+    result = None
+
+    for word, count in words.items():
+        # Has to be said at least 5 times to mean anything
+        if count < 5 or len(word) < 3 or word in _common_words:
+            continue
+
+        others = server_words[word] - count
+
+        # How many times more often they say it than everyone else, with 1 added to prevent dividing by 0
+        ratio = (count / total) / ((others + 1) / (others_total + 1))
+
+        # Words they say a lot are more interesting than rare ones
+        score = count * math.log(ratio)
+
+        if ratio > 1.5 and score > best_score:
+            best_score = score
+            result = {
+                "word": word,
+                "count": count,
+                "others": others
+            }
+
+    return result
+
+# Fetch the most used words, without the ones everybody uses
+def get_top_words(words: Counter, amount: int) -> list:
+    return Counter({word: count for word, count in words.items() if len(word) > 2 and word not in _common_words}).most_common(amount)
+
+# ================
+# INTERNAL HELPERS
+# ================
+
+# Creates empty stats for a person or the server
+def _create_stats() -> dict:
+    return {
+        "messages": 0,
+        "days": Counter(),
+        "weekdays": Counter(),
+        "hours": Counter(),
+        "months": Counter(),
+        "channels": Counter(),
+        "words": Counter(),
+        "emojis": Counter(),
+        "gifs": Counter(),
+        "links": 0,
+        "questions": 0,
+        "laughs": 0,
+        "shouts": 0,
+        "edited": 0,
+        "deleted": 0,
+        "files": 0,
+        "longest_message": None,
+        "first_message": None,
+        "top_message": None,
+        "replied_to": Counter(),
+        "replied_by": Counter(),
+        "reactions": 0,
+        "reacted_to": Counter(),
+        "reacted_by": Counter(),
+        "voice": 0,
+        "voice_channels": Counter(),
+        "voice_with": Counter(),
+        "voice_actions": Counter(),
+        "longest_call": 0,
+        "commands": Counter(),
+        "profile_changes": Counter(),
+        "member_changes": Counter(),
+        "reply_pairs": Counter(),
+        "voice_pairs": Counter()
+    }
+
+# Adds messages to the stats
+def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden: set):
+    timezone = get_timezone()
+
+    for _, message_id, channel_id, user_id, content, timestamp, is_forward, replied_to_id, is_deleted in rows:
+        if channel_id in hidden:
+            continue
+
+        sent_at = timestamp.replace(tzinfo=datetime.UTC).astimezone(timezone)
+
+        for stats in (server, users[user_id]):
+            stats["messages"] += 1
+            stats["days"][sent_at.date()] += 1
+            stats["weekdays"][f"{sent_at:%A}"] += 1
+            stats["hours"][sent_at.hour] += 1
+            stats["months"][sent_at.month] += 1
+
+        # Archived threads & deleted channels can't be checked for who could see them, so only count them towards the totals
+        if channel_id not in visible:
+            continue
+
+        for stats in (server, users[user_id]):
+            stats["channels"][channel_id] += 1
+
+        if replied_to_id and replied_to_id != user_id:
+            users[user_id]["replied_to"][replied_to_id] += 1
+            users[replied_to_id]["replied_by"][user_id] += 1
+            server["reply_pairs"][tuple(sorted((user_id, replied_to_id)))] += 1
+
+        # Don't bring back anything that was deleted, or count someone else's words
+        if is_deleted or is_forward:
+            continue
+
+        links = re.findall(r"https?://\S+", content)
+        gifs = [link for link in links if re.match(r"https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/", link)]
+
+        # Custom emojis are kept as an ID & name, as the bot might not be able to use them
+        emojis = [(int(emoji_id), name) for name, emoji_id in re.findall(r"<a?:(\w+):(\d+)>", content)]
+
+        # Remove code, links, mentions & custom emojis
+        text = re.sub(r"```.*?```|`[^`]*`|https?://\S+|<[^>\s]+>", " ", content, flags=re.DOTALL)
+        emojis += [found["emoji"].replace("\uFE0F", "") for found in emoji_list(text)]
+
+        # Count "Pookie's" as "Pookie", but leave words such as "it's" alone
+        words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*", text.lower().replace("’", "'"))
+        words = [word if word in _common_words else word.removesuffix("'s") for word in words]
+
+        is_question = text.rstrip().endswith("?")
+        is_laugh = bool(re.search(r"\b(lo+l+|lma+o+|lmfa+o+|(a?ha){2,}h?|(he){2,}h?)\b|[😂🤣💀]", text, re.IGNORECASE))
+
+        # Short messages like "OK" aren't shouting
+        is_shout = text.isupper() and sum(character.isalpha() for character in text) > 5
+
+        message = {
+            "message_id": message_id,
+            "channel_id": channel_id,
+            "user_id": user_id,
+            "sent_at": sent_at,
+            "words": len(words)
+        }
+
+        for stats in (server, users[user_id]):
+            stats["words"].update(words)
+            stats["emojis"].update(emojis)
+            stats["gifs"].update(gifs)
+            stats["links"] += len(links)
+            stats["questions"] += is_question
+            stats["laughs"] += is_laugh
+            stats["shouts"] += is_shout
+
+            if not stats["longest_message"] or len(words) > stats["longest_message"]["words"]:
+                stats["longest_message"] = message
+            if not stats["first_message"] or sent_at < stats["first_message"]["sent_at"]:
+                stats["first_message"] = message
+
+# Adds reactions to the stats
+def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, bots: set):
+    messages = {}
+
+    for message_id, channel_id, user_id, emoji, emoji_id, author_id, is_deleted in rows:
+        if user_id in bots or channel_id not in visible:
+            continue
+
+        # Some emojis have an invisible character on the end that isn't always sent
+        emoji = (emoji_id, emoji) if emoji_id else emoji.replace("\uFE0F", "")
+
+        for stats in (server, users[user_id]):
+            stats["reactions"] += 1
+            stats["emojis"][emoji] += 1
+
+        # Skip messages from bots, and people reacting to themselves
+        if not author_id or author_id == user_id:
+            continue
+
+        users[user_id]["reacted_to"][author_id] += 1
+        users[author_id]["reacted_by"][user_id] += 1
+
+        if not is_deleted:
+            message = messages.setdefault(message_id, { "message_id": message_id, "channel_id": channel_id, "user_id": author_id, "reactions": 0 })
+            message["reactions"] += 1
+
+    # Find the message with the most reactions
+    for message in messages.values():
+        for stats in (server, users[message["user_id"]]):
+            if not stats["top_message"] or message["reactions"] > stats["top_message"]["reactions"]:
+                stats["top_message"] = message
+
+# Adds voice sessions to the stats, which have to be in the order they started
+def _count_voice(sessions: list, server: dict, users: dict, visible: set):
+    active = defaultdict(list)
+    calls = {}
+
+    for user_id, channel_id, started_at, ended_at in sessions:
+        seconds = (ended_at - started_at).total_seconds()
+
+        for stats in (server, users[user_id]):
+            stats["voice"] += seconds
+
+            if channel_id in visible:
+                stats["voice_channels"][channel_id] += seconds
+
+        # Work out who else was in the channel, and for how long they were both there
+        active[channel_id] = [session for session in active[channel_id] if session[1] > started_at]
+
+        for other_id, other_ended_at in active[channel_id]:
+            if other_id != user_id:
+                together = (min(ended_at, other_ended_at) - started_at).total_seconds()
+                users[user_id]["voice_with"][other_id] += together
+                users[other_id]["voice_with"][user_id] += together
+                server["voice_pairs"][tuple(sorted((user_id, other_id)))] += together
+
+        active[channel_id].append((user_id, ended_at))
+
+        # Moving channel starts a new session, so treat it as the same call if it follows straight on
+        call_started_at, call_ended_at = calls.get(user_id, (started_at, started_at))
+
+        if (started_at - call_ended_at).total_seconds() > 1:
+            call_started_at = started_at
+
+        calls[user_id] = (call_started_at, ended_at)
+        users[user_id]["longest_call"] = max(users[user_id]["longest_call"], (ended_at - call_started_at).total_seconds())

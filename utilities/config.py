@@ -50,6 +50,11 @@ def _validate_numeric(new_config: dict) -> str | None:
     for key in ("cache_limit_mb", "min_free_disk_mb"):
         checks.append((f"media.{key}", media.get(key)))
 
+    wrapped = new_config.get("wrapped") or {}
+
+    for key in ("first_year", "cache_minutes"):
+        checks.append((f"wrapped.{key}", wrapped.get(key)))
+
     for name, server in (minecraft.get("servers") or {}).items():
         checks.append((f"{name}.health_timeout", (server or {}).get("health_timeout")))
 

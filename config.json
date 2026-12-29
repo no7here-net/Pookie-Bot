@@ -66,6 +66,11 @@
         "cache_limit_mb": 4096,
         "min_free_disk_mb": 2048
     },
+    "wrapped": {
+        "timezone": "Europe/London",
+        "first_year": 2027,
+        "cache_minutes": 10
+    },
     "customisation": {
         "colours": {
             "error": "f97676",

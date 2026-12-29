@@ -3,3 +3,5 @@ aiomysql>=0.2.0
 aiohttp>=3.7.4
 mcrcon>=0.7.0
 b2sdk>=2.13.6
+tzdata>=2024.1
+emoji>=2.16.0

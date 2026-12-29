@@ -25,6 +25,7 @@
 # - Moderation logging
 # - Verification state cleanup
 # - Sweeper lookups
+# - General lookups for anything without a function of its own
 # Event log tables store every timestamp as UTC in DATETIME columns, so nothing is lost or repeated when the clocks change
 
 import aiomysql
@@ -384,6 +385,13 @@ async def _upgrade_tables(cur):
     finally:
         # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
         await cur.execute("SET time_zone = @@GLOBAL.time_zone")
+
+# Runs any query & returns every row, leaving the caller to handle failures
+async def fetch_rows(query: str, params: tuple = ()) -> tuple:
+    async with conn_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(query, params)
+            return await cur.fetchall()
 
 # Check if a user is currently quarantined
 async def is_quarantined(guild_id: int, user_id: int) -> bool | None:
