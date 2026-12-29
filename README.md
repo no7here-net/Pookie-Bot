@@ -39,9 +39,9 @@
     - [ ] Quarantine
     - [ ] Auto-mod
 - [ ] Stats
-    - [ ] Message logging
-    - [ ] Voice logging
-    - [ ] Reaction logging
-    - [ ] Command logging
+    - [x] Message logging
+    - [x] Voice logging
+    - [x] Reaction logging
+    - [x] Command logging
 
 Licensed under the [GNU AGPL v3.0 or later](LICENSE).

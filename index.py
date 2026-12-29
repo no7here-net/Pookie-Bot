@@ -17,6 +17,7 @@
 # ========================================================================
 
 import discord
+import traceback
 import time
 import os
 
@@ -29,6 +30,7 @@ from utilities.output import Logger
 from utilities.helpers import is_verified, format_duration
 from utilities.interactions import VerificationView
 from utilities.minecraft import close_http_session
+from utilities.logs import finish_saving
 
 import utilities.database as db
 
@@ -86,6 +88,12 @@ class PookieBot(commands.Bot):
         except Exception as e:
             Logger.warning("Failed to close the shared HTTP session cleanly.", str(e))
 
+        # Let any events that are still being saved finish first
+        try:
+            await finish_saving()
+        except Exception as e:
+            Logger.warning("Failed to finish saving events cleanly.", str(e))
+
         # Close the database connection pool
         try:
             if db.conn_pool is not None:
@@ -94,6 +102,10 @@ class PookieBot(commands.Bot):
         except Exception as e:
             Logger.warning("Failed to close the database connection pool cleanly.", str(e))
         await super().close()
+
+    # Event listener error handler - discord.py reports these through the logging module, which is disabled, so they would otherwise vanish
+    async def on_error(self, event_method: str, *args, **kwargs):
+        Logger.error(f"An unexpected error occurred whilst handling the event \"{event_method}\". Check log.", traceback.format_exc())
 
     # Legacy command error handler
     async def on_command_error(self, ctx, error):
@@ -115,6 +127,18 @@ class PookieBot(commands.Bot):
     # Slash command error handler
     async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         cmd_name = interaction.command.name if interaction.command else "unknown"
+
+        # Pass the result on to the logs module. Order matters, as the specific errors are types of CheckFailure too
+        if isinstance(error, app_commands.CommandOnCooldown):
+            status = "cooldown"
+        elif isinstance(error, app_commands.BotMissingPermissions):
+            status = "failed"
+        elif isinstance(error, app_commands.CheckFailure):
+            status = "denied"
+        else:
+            status = "failed"
+
+        self.dispatch("app_command_failure", interaction, status, str(error) or type(error).__name__)
 
         # If user is missing permissions
         if isinstance(error, app_commands.MissingPermissions):

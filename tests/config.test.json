@@ -13,6 +13,7 @@
         "admin": false,
         "general": false,
         "invites": false,
+        "logs": false,
         "minecraft": false,
         "moderation": false,
         "stats": false

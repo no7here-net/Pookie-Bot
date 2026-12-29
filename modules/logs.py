@@ -1,0 +1,465 @@
+# Pookie Bot - Discord bot for GYATatouille
+# Copyright (C) 2026 no7here
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# ========================================================================
+
+# Listens for Discord & bot events and passes them to utilities/logs.py
+# - Messages & DMs (sent, edited, deleted)
+# - Voice activity & sessions
+# - Reactions & poll votes
+# - Commands, buttons & modals
+# - Catching up on messages missed whilst offline
+
+import asyncio
+import json
+import time
+import discord
+
+from discord import app_commands
+from discord.ext import commands, tasks
+
+from utilities import logs
+from utilities.output import Logger
+from utilities.config import config
+
+# Catching up starts this far before the last known message, as messages aren't always saved in the exact order they were sent
+_CATCH_UP_OVERLAP = 300
+
+# A voice session carries on if the bot was gone for less than this many seconds and the person is still in the same channel
+_SESSION_GAP = 300
+
+# Voice states worth logging, along with what to call them when they switch on & off
+_VOICE_STATES = {
+    "self_mute": ("self_mute", "self_unmute"),
+    "self_deaf": ("self_deafen", "self_undeafen"),
+    "mute": ("server_mute", "server_unmute"),
+    "deaf": ("server_deafen", "server_undeafen"),
+    "self_stream": ("stream_start", "stream_stop"),
+    "self_video": ("camera_on", "camera_off"),
+    "suppress": ("suppress", "unsuppress")
+}
+
+class Logs(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+        # Message ID to catch up from on start-up, read before connecting as new messages would move it
+        self.catch_up_point = None
+        self.catch_up_lock = asyncio.Lock()
+
+        # When the connection to Discord dropped, or None whilst connected
+        self.disconnected_at = None
+
+        # Voice events are handled one at a time, so quickly leaving after joining can't be saved the wrong way round
+        self.voice_lock = asyncio.Lock()
+
+        # Starts retrying events the database missed when cog starts
+        self.unsaved_retry.start()
+
+        # Starts keeping voice sessions up to date when cog starts
+        self.session_refresher.start()
+
+    async def cog_load(self):
+        self.catch_up_point = await logs.fetch_catch_up_point()
+
+    def cog_unload(self):
+        self.unsaved_retry.cancel()
+        self.session_refresher.cancel()
+
+    # ==========
+    # CONNECTION
+    # ==========
+
+    # Runs on start-up, and again whenever Discord couldn't resume the last connection, meaning events were missed
+    @commands.Cog.listener()
+    async def on_ready(self):
+        point = self.catch_up_point
+
+        if self.disconnected_at:
+            dropped = discord.utils.time_snowflake(self.disconnected_at)
+            point = min(point, dropped) if point else dropped
+
+        self.disconnected_at = None
+        self.catch_up_point = None
+
+        # Anything still waiting has to be saved first, or the open voice sessions would be out of date
+        await logs.retry_unsaved()
+
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await self._sync_sessions(guild)
+
+        await self._catch_up(point)
+
+    @commands.Cog.listener()
+    async def on_disconnect(self):
+        # Fires on every failed attempt to reconnect too, so only the first one counts
+        if self.disconnected_at is None:
+            self.disconnected_at = discord.utils.utcnow()
+            Logger.warning("Lost connection to Discord. Reconnecting.")
+
+    # Discord sends everything that was missed when a connection resumes, so there is nothing to catch up on
+    @commands.Cog.listener()
+    async def on_resumed(self):
+        self.disconnected_at = None
+        Logger.info("Connection to Discord resumed.")
+
+    # ========
+    # MESSAGES
+    # ========
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        await self._handle_message(message)
+
+    # Uses the raw event, as the normal one only fires for messages the bot still has in memory
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        message = payload.message
+
+        if not logs.is_logged(logs.get_guild_id(message), payload.channel_id):
+            return
+
+        saved = await logs.fetch_message(message.id)
+        extras = json.loads(logs.get_extras(message) or "{}")
+
+        # Discord also sends an edit when it adds a link preview, or when a message is pinned
+        if message.edited_at and self._is_edited(message, saved, extras):
+            await logs.save_edit(message)
+        elif saved and extras != saved.get("extras"):
+            await logs.save_extras(message)
+
+    @commands.Cog.listener()
+    async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
+        if not logs.is_logged(payload.guild_id, payload.channel_id):
+            return
+
+        await self._handle_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
+
+    @commands.Cog.listener()
+    async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
+        if not logs.is_logged(payload.guild_id, payload.channel_id):
+            return
+
+        cached = {message.id: message for message in payload.cached_messages}
+
+        for message_id in sorted(payload.message_ids):
+            await self._handle_deletion(message_id, payload.guild_id, payload.channel_id, cached.get(message_id))
+
+    # =====
+    # VOICE
+    # =====
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        if not logs.is_logged(member.guild.id):
+            return
+
+        # Taken before waiting for the lock, as discord.py updates the voice state in place if something else happens in the meantime
+        now = logs.utc_now()
+        actions = self._get_voice_actions(before, after)
+        old_channel, new_channel = before.channel, after.channel
+
+        async with self.voice_lock:
+            for action in actions:
+                # Someone leaving has no current channel, so use the one they left
+                channel = new_channel or old_channel
+                await logs.save("voice", (member.id, member.guild.id, channel.id, action, now))
+
+            if old_channel != new_channel:
+                await logs.close_session(member.guild.id, member.id, now)
+
+                if new_channel:
+                    await logs.open_session(member.guild.id, member.id, new_channel.id, now)
+
+    # =================
+    # REACTIONS & POLLS
+    # =================
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
+        await self._handle_reaction(payload, "add", payload.emoji, payload.user_id, payload.burst)
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
+        await self._handle_reaction(payload, "remove", payload.emoji, payload.user_id, payload.burst)
+
+    # Someone removed every reaction from a message. Discord doesn't say who
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent):
+        await self._handle_reaction(payload, "clear")
+
+    # Someone removed every reaction of one emoji from a message
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear_emoji(self, payload: discord.RawReactionClearEmojiEvent):
+        await self._handle_reaction(payload, "clear_emoji", payload.emoji)
+
+    @commands.Cog.listener()
+    async def on_raw_poll_vote_add(self, payload: discord.RawPollVoteActionEvent):
+        await self._handle_vote(payload, "add")
+
+    @commands.Cog.listener()
+    async def on_raw_poll_vote_remove(self, payload: discord.RawPollVoteActionEvent):
+        await self._handle_vote(payload, "remove")
+
+    # ========
+    # COMMANDS
+    # ========
+
+    # Saved as soon as it arrives, so a command that crashes the bot still leaves a trace
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        if not logs.is_logged(interaction.guild_id):
+            return
+
+        if interaction.type is discord.InteractionType.application_command:
+            interaction.extras["started"] = time.monotonic()
+            await self._save_command("command_start", interaction, "started")
+
+        # Buttons, menus & modals don't report back when they finish, so only being used is saved
+        elif interaction.type in (discord.InteractionType.component, discord.InteractionType.modal_submit):
+            await self._save_command("command_start", interaction, "used")
+
+    @commands.Cog.listener()
+    async def on_app_command_completion(self, interaction: discord.Interaction, command: app_commands.Command | app_commands.ContextMenu):
+        await self._handle_command_result(interaction, "completed")
+
+    # Sent by the command error handler in index.py
+    @commands.Cog.listener()
+    async def on_app_command_failure(self, interaction: discord.Interaction, status: str, error: str):
+        await self._handle_command_result(interaction, status, error)
+
+    # =====
+    # TASKS
+    # =====
+
+    # Saves events that were kept in the local file whilst the database was down
+    @tasks.loop(seconds=10)
+    async def unsaved_retry(self):
+        try:
+            await logs.retry_unsaved()
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst saving waiting events, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Marks everyone in voice as still being there, so if the bot crashes their session can be closed at the right time
+    @tasks.loop(seconds=60)
+    async def session_refresher(self):
+        try:
+            # What the bot remembers can't be trusted whilst it's disconnected
+            if self.disconnected_at:
+                return
+
+            for server_config in config.get("servers") or []:
+                guild = self.bot.get_guild(server_config.get("guild_id"))
+
+                if guild:
+                    await logs.refresh_sessions(guild.id, list(self._get_voice_members(guild).items()))
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst refreshing voice sessions, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @session_refresher.before_loop
+    async def before_session_refresher(self):
+        await self.bot.wait_until_ready()
+
+    # ================
+    # INTERNAL HELPERS
+    # ================
+
+    # Shared by new messages and ones found whilst catching up. Returns whether the message is new
+    async def _handle_message(self, message: discord.Message) -> bool:
+        if not logs.is_logged(logs.get_guild_id(message), message.channel.id):
+            return False
+
+        return await logs.save_message(message)
+
+    # Saves a deletion, returning the last known version of the message if there is one
+    async def _handle_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached: discord.Message | None) -> dict | None:
+        saved = await logs.fetch_message(message_id)
+
+        # The database might be down, or the message might be older than the logs
+        if not saved and cached:
+            saved = {
+                "user_id": cached.author.id,
+                "content": logs.get_content(cached),
+                "extras": json.loads(logs.get_extras(cached) or "{}"),
+                "is_bot": cached.author.bot
+            }
+
+        # An ID of 0 means nobody knows who sent it
+        await logs.save_deletion(message_id, guild_id, channel_id, saved["user_id"] if saved else 0, saved["is_bot"] if saved else False)
+
+        return saved
+
+    # Whether someone actually changed a message, rather than Discord updating it
+    def _is_edited(self, message: discord.Message, saved: dict | None, extras: dict) -> bool:
+        if not saved or logs.get_content(message) != saved.get("content"):
+            return True
+
+        old_extras = saved.get("extras") or {}
+
+        if [a["id"] for a in extras.get("attachments", [])] != [a["id"] for a in old_extras.get("attachments", [])]:
+            return True
+
+        # Only bots can edit embeds themselves, for anyone else it's just a link preview
+        return message.author.bot and extras.get("embeds") != old_extras.get("embeds")
+
+    # Works out what changed in someone's voice state
+    def _get_voice_actions(self, before: discord.VoiceState, after: discord.VoiceState) -> list:
+        actions = []
+
+        if before.channel != after.channel:
+            if not before.channel:
+                actions.append("join")
+            elif not after.channel:
+                # Everything else switches off when leaving, which isn't worth logging
+                return ["leave"]
+            else:
+                actions.append("move")
+
+        for name, (on, off) in _VOICE_STATES.items():
+            old, new = getattr(before, name), getattr(after, name)
+
+            if old != new:
+                actions.append(on if new else off)
+
+        return actions
+
+    # Everyone currently in voice, as user ID to channel ID
+    def _get_voice_members(self, guild: discord.Guild) -> dict:
+        return {user_id: channel.id for channel in [*guild.voice_channels, *guild.stage_channels] for user_id in channel.voice_states}
+
+    # Matches the saved voice sessions with who is actually in voice, as people may have joined or left whilst the bot was offline
+    async def _sync_sessions(self, guild: discord.Guild):
+        async with self.voice_lock:
+            sessions = await logs.fetch_open_sessions(guild.id)
+
+            # Can't be checked right now, so leave them alone
+            if sessions is None:
+                return
+
+            now = logs.utc_now()
+            members = self._get_voice_members(guild)
+
+            for user_id, channel_id, last_seen_at in sessions:
+                if members.get(user_id) == channel_id and (now - last_seen_at).total_seconds() < _SESSION_GAP:
+                    del members[user_id]
+                else:
+                    # Close it when they were last seen, rather than counting time nobody can vouch for
+                    await logs.close_session(guild.id, user_id, last_seen_at)
+
+            for user_id, channel_id in members.items():
+                await logs.open_session(guild.id, user_id, channel_id, now)
+
+    # Shared by every type of reaction event. An ID of 0 means Discord didn't say who did it
+    async def _handle_reaction(self, payload, action: str, emoji: discord.PartialEmoji = None, user_id: int = 0, is_super: bool = False):
+        if not logs.is_logged(payload.guild_id, payload.channel_id):
+            return
+
+        # The name is missing if it's a custom emoji that has since been deleted
+        name = (emoji.name or "unknown") if emoji else ""
+        emoji_id = emoji.id if emoji else None
+
+        await logs.save("reaction", (payload.message_id, user_id, payload.guild_id, payload.channel_id, name, emoji_id, is_super, action, logs.utc_now()))
+
+    async def _handle_vote(self, payload: discord.RawPollVoteActionEvent, action: str):
+        if not logs.is_logged(payload.guild_id, payload.channel_id):
+            return
+
+        await logs.save("poll", (payload.message_id, payload.user_id, payload.guild_id, payload.channel_id, payload.answer_id, action, logs.utc_now()))
+
+    async def _handle_command_result(self, interaction: discord.Interaction, status: str, error: str = None):
+        if not logs.is_logged(interaction.guild_id):
+            return
+
+        started = interaction.extras.get("started")
+        duration = int((time.monotonic() - started) * 1000) if started else None
+
+        await self._save_command("command_finish", interaction, status, error, duration)
+
+    async def _save_command(self, query: str, interaction: discord.Interaction, status: str, error: str = None, duration: int = None):
+        await logs.save(query, (
+            interaction.id,
+            interaction.user.id,
+            interaction.guild_id,
+            interaction.channel_id,
+            interaction.type.name,
+            logs.get_command_name(interaction),
+            json.dumps(logs.get_command_options(interaction), ensure_ascii=False),
+            status,
+            error,
+            duration,
+            logs.to_utc(interaction.created_at)
+        ))
+
+    # Saves every message sent since the given message ID
+    async def _catch_up(self, point: int | None):
+        # Nothing has been logged before, so there is nothing to catch up on
+        if not point:
+            return
+
+        async with self.catch_up_lock:
+            # Kept in the database until this finishes. If the bot stops halfway, newer messages will already be saved and the gap would otherwise be forgotten
+            await logs.save("state", ("catch_up", str(point)))
+
+            started = time.monotonic()
+            after = discord.Object(id=max(point - (_CATCH_UP_OVERLAP * 1000 << 22), 0))
+            recovered = 0
+            failed = False
+
+            for channel in await self._get_readable_channels(after.id):
+                try:
+                    async for message in channel.history(limit=None, after=after, oldest_first=True):
+                        recovered += await self._handle_message(message)
+                except Exception as e:
+                    failed = True
+                    Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again on the next restart. Check log.", str(e))
+
+            if not failed:
+                await logs.save("state_clear", ("catch_up",))
+
+            if recovered:
+                Logger.info(f"Caught up on {recovered} messages sent whilst offline in {time.monotonic() - started:.1f}s.")
+
+    # Finds every channel with messages newer than the given ID that the bot is able to read
+    async def _get_readable_channels(self, after_id: int) -> list:
+        channels = []
+
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if not guild:
+                continue
+
+            for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads]:
+                permissions = channel.permissions_for(guild.me)
+
+                if not logs.is_logged(guild.id, channel.id) or not (permissions.view_channel and permissions.read_message_history):
+                    continue
+
+                # Discord already says what the newest message is, so quiet channels don't need a request
+                if channel.last_message_id and channel.last_message_id > after_id:
+                    channels.append(channel)
+
+        for channel_id in await logs.fetch_dm_channels():
+            channels.append(self.bot.get_partial_messageable(channel_id, type=discord.ChannelType.private))
+
+        return channels
+
+async def setup(bot):
+    await bot.add_cog(Logs(bot))

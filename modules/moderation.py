@@ -53,6 +53,7 @@ class Moderation(commands.Cog):
                 await channel.send(embed=embed)
             else:
                 await channel.send(message)
+            Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) sent an echo to \"{channel.name}\" (ID: {channel.id}).")
             embed = Embeds.success(f"Message sent to <#{channel.id}>.")
             await interaction.followup.send(embed=embed, ephemeral=True)
         except Exception:

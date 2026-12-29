@@ -19,6 +19,7 @@
         "admin": false,
         "general": false,
         "invites": true,
+        "logs": true,
         "minecraft": false,
         "moderation": true,
         "stats": false

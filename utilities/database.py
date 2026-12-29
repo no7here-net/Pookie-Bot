@@ -25,6 +25,7 @@
 # - Moderation logging
 # - Verification state cleanup
 # - Sweeper lookups
+# Event log tables store every timestamp as UTC in DATETIME columns, so nothing is lost or repeated when the clocks change
 
 import aiomysql
 import warnings
@@ -104,6 +105,8 @@ async def init_db():
         # Silence warnings from already exists, expected here
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message=".*already exists.*")
+            warnings.filterwarnings("ignore", message=".*Duplicate key name.*")
+            warnings.filterwarnings("ignore", message=".*Duplicate column name.*")
 
             async with conn_pool.acquire() as conn:
                 async with conn.cursor() as cur:
@@ -210,11 +213,177 @@ async def init_db():
                             PRIMARY KEY (user_id, guild_id)
                         )
                     """)
+
+                    # 10. Voice Sessions (one row per stay in a channel, last_seen_at lets a session be closed accurately after a crash)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS vc_sessions (
+                            session_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            user_id BIGINT NOT NULL,
+                            guild_id BIGINT NOT NULL,
+                            channel_id BIGINT NOT NULL,
+                            started_at DATETIME(3) NOT NULL,
+                            last_seen_at DATETIME(3) NOT NULL,
+                            ended_at DATETIME(3),
+                            UNIQUE KEY unique_session (guild_id, user_id, channel_id, started_at),
+                            KEY open_sessions (ended_at, guild_id)
+                        )
+                    """)
+
+                    # 11. Reaction Logs - emoji uses a binary collation, as unicode_ci treats most emojis as being the same character
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS reaction_logs (
+                            event_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            message_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            guild_id BIGINT,
+                            channel_id BIGINT NOT NULL,
+                            emoji VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+                            emoji_id BIGINT,
+                            is_super BOOLEAN NOT NULL DEFAULT FALSE,
+                            action VARCHAR(20) NOT NULL,
+                            timestamp DATETIME(3) NOT NULL,
+                            UNIQUE KEY unique_event (message_id, user_id, emoji, action, timestamp),
+                            KEY user_events (guild_id, user_id, timestamp)
+                        )
+                    """)
+
+                    # 12. Poll Votes
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS poll_logs (
+                            event_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            message_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            guild_id BIGINT,
+                            channel_id BIGINT NOT NULL,
+                            answer_id INT NOT NULL,
+                            action VARCHAR(20) NOT NULL,
+                            timestamp DATETIME(3) NOT NULL,
+                            UNIQUE KEY unique_event (message_id, user_id, answer_id, action, timestamp),
+                            KEY user_events (guild_id, user_id, timestamp)
+                        )
+                    """)
+
+                    # 13. Command Logs (slash commands, buttons & modals)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS command_logs (
+                            interaction_id BIGINT PRIMARY KEY,
+                            user_id BIGINT NOT NULL,
+                            guild_id BIGINT,
+                            channel_id BIGINT,
+                            type VARCHAR(20) NOT NULL,
+                            command VARCHAR(100) NOT NULL,
+                            options MEDIUMTEXT,
+                            status VARCHAR(20) NOT NULL,
+                            error TEXT,
+                            duration_ms INT,
+                            timestamp DATETIME(3) NOT NULL,
+                            KEY user_events (guild_id, user_id, timestamp)
+                        )
+                    """)
+
+                    # 14. Event Logs (members, profiles, moderation & anything else without a table of its own)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS event_logs (
+                            event_uuid VARCHAR(36) PRIMARY KEY,
+                            guild_id BIGINT,
+                            user_id BIGINT,
+                            actor_id BIGINT,
+                            category VARCHAR(20) NOT NULL,
+                            action VARCHAR(50) NOT NULL,
+                            details MEDIUMTEXT,
+                            timestamp DATETIME(3) NOT NULL,
+                            KEY user_events (guild_id, user_id, timestamp),
+                            KEY category_events (category, action, timestamp)
+                        )
+                    """)
+
+                    # 15. Media Files (one row per unique file, named by its SHA-256 hash both on disk & in Backblaze)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS media_files (
+                            file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+                            size BIGINT NOT NULL,
+                            content_type VARCHAR(100) NOT NULL,
+                            status VARCHAR(20) NOT NULL,
+                            stored_at DATETIME(3) NOT NULL,
+                            KEY file_status (status, stored_at)
+                        )
+                    """)
+
+                    # 16. Log State (small values that must survive a restart)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS log_state (
+                            name VARCHAR(50) PRIMARY KEY,
+                            value VARCHAR(255) NOT NULL
+                        )
+                    """)
+
+                    await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))
         raise SystemExit(1) from None
 
     Logger.info("Database tables verified.")
+
+# Brings tables created by older versions up to date. CREATE TABLE IF NOT EXISTS ignores existing tables, so columns added later have to be applied here
+# Every statement does nothing if it has already been applied, so this is safe to run on each startup
+async def _upgrade_tables(cur):
+    # Old TIMESTAMP values are converted using the session time zone, so switch it to UTC first
+    await cur.execute("SET time_zone = '+00:00'")
+
+    try:
+        # Messages - guild_id is empty for DMs, and each edit or deletion is its own row
+        await cur.execute("""
+            ALTER TABLE message_logs
+                MODIFY guild_id BIGINT NULL,
+                MODIFY content MEDIUMTEXT NOT NULL,
+                MODIFY timestamp DATETIME(3) NOT NULL,
+                ADD COLUMN IF NOT EXISTS action VARCHAR(20) NOT NULL DEFAULT 'create' AFTER channel_id,
+                ADD COLUMN IF NOT EXISTS extras MEDIUMTEXT AFTER content,
+                ADD COLUMN IF NOT EXISTS message_type SMALLINT NOT NULL DEFAULT 0 AFTER extras,
+                ADD COLUMN IF NOT EXISTS reply_to_id BIGINT AFTER message_type,
+                ADD COLUMN IF NOT EXISTS is_forward BOOLEAN NOT NULL DEFAULT FALSE AFTER reply_to_id,
+                ADD COLUMN IF NOT EXISTS is_bot BOOLEAN NOT NULL DEFAULT FALSE AFTER is_forward,
+                ADD UNIQUE KEY IF NOT EXISTS unique_event (message_id, action, timestamp),
+                ADD KEY IF NOT EXISTS user_events (guild_id, user_id, timestamp),
+                ADD KEY IF NOT EXISTS channel_events (channel_id, timestamp)
+        """)
+
+        # Voice
+        await cur.execute("""
+            ALTER TABLE vc_logs
+                MODIFY action VARCHAR(20) NOT NULL,
+                MODIFY timestamp DATETIME(3) NOT NULL,
+                ADD UNIQUE KEY IF NOT EXISTS unique_event (guild_id, user_id, action, timestamp),
+                ADD KEY IF NOT EXISTS user_events (guild_id, user_id, timestamp)
+        """)
+
+        # Media - each row is one use of a file, whilst the file itself lives in media_files
+        # source_key is a hash identifying where it came from, so the same GIF or sticker is only ever downloaded once
+        await cur.execute("""
+            ALTER TABLE media_history
+                MODIFY original_filename VARCHAR(255) NOT NULL,
+                MODIFY timestamp DATETIME(3) NOT NULL,
+                ADD COLUMN IF NOT EXISTS guild_id BIGINT AFTER user_id,
+                ADD COLUMN IF NOT EXISTS channel_id BIGINT AFTER guild_id,
+                ADD COLUMN IF NOT EXISTS source_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT '' AFTER reference_id,
+                ADD COLUMN IF NOT EXISTS source_id BIGINT AFTER source_key,
+                ADD COLUMN IF NOT EXISTS source_url TEXT AFTER source_id,
+                ADD COLUMN IF NOT EXISTS size BIGINT AFTER original_filename,
+                ADD COLUMN IF NOT EXISTS content_type VARCHAR(100) AFTER size,
+                ADD COLUMN IF NOT EXISTS file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin AFTER content_type,
+                ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'pending' AFTER file_hash,
+                ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0 AFTER status,
+                ADD COLUMN IF NOT EXISTS next_attempt_at DATETIME(3) AFTER attempts,
+                ADD COLUMN IF NOT EXISTS error TEXT AFTER next_attempt_at,
+                ADD UNIQUE KEY IF NOT EXISTS unique_use (reference_id, context, source_key),
+                ADD KEY IF NOT EXISTS queue (status, next_attempt_at),
+                ADD KEY IF NOT EXISTS source_lookup (source_key),
+                ADD KEY IF NOT EXISTS file_lookup (file_hash),
+                ADD KEY IF NOT EXISTS user_media (user_id)
+        """)
+    finally:
+        # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
+        await cur.execute("SET time_zone = @@GLOBAL.time_zone")
 
 # Check if a user is currently quarantined
 async def is_quarantined(guild_id: int, user_id: int) -> bool | None:
