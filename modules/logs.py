@@ -208,6 +208,12 @@ class Logs(commands.Cog):
         if points:
             await self._catch_up(min(points))
 
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await self._check_access(guild, min(points, default=None))
+
         # Save everyone's profile picture, as the old one might disappear when it's changed
         for server_config in config.get("servers") or []:
             guild = self.bot.get_guild(server_config.get("guild_id"))
@@ -242,7 +248,7 @@ class Logs(commands.Cog):
         message = payload.message
         guild_id = logs.get_guild_id(message)
 
-        if not logs.is_logged(guild_id, message.channel.id):
+        if not self._is_logged(guild_id, message.channel.id):
             return
 
         # Link previews usually arrive as an edit, anything already saved is ignored
@@ -283,7 +289,7 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
-        if not logs.is_logged(payload.guild_id, payload.channel_id):
+        if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
         message = await self._log_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
@@ -304,7 +310,7 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
-        if not logs.is_logged(payload.guild_id, payload.channel_id):
+        if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
         cached = {message.id: message for message in payload.cached_messages}
@@ -323,6 +329,25 @@ class Logs(commands.Cog):
         embed = Embeds.warning(f"{len(lines)} messages were bulk deleted in <#{payload.channel_id}>.")
         file = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted_messages.txt")
         post_log("messages", embed, payload.guild_id, file=file)
+
+    # ==============
+    # CHANNEL ACCESS
+    # ==============
+
+    # Changing a category does this for every channel that's synced to it too
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        if before.overwrites != after.overwrites:
+            await self._check_access(after.guild)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        await self._check_access(channel.guild)
+
+    @commands.Cog.listener()
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        if before.permissions != after.permissions and after in after.guild.me.roles:
+            await self._check_access(after.guild)
 
     # ==================
     # MEMBERS & PROFILES
@@ -386,6 +411,10 @@ class Logs(commands.Cog):
                 "added": [role.id for role in after.roles if role not in before.roles],
                 "removed": [role.id for role in before.roles if role not in after.roles]
             })
+
+            # The bot's own roles decide which channels it can read
+            if after.id == self.bot.user.id:
+                await self._check_access(after.guild)
 
     # Changes to someone's profile everywhere on Discord
     @commands.Cog.listener()
@@ -507,7 +536,7 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        if not logs.is_logged(payload.guild_id, payload.channel_id):
+        if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
         # Custom emojis that have since been deleted don't have a name
@@ -519,29 +548,29 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_reaction(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.emoji.name or "unknown", payload.emoji.id, payload.burst, "remove")
 
     # Every reaction was removed from a message at once, Discord doesn't say who did it
     @commands.Cog.listener()
     async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_reaction(payload.message_id, payload.guild_id, payload.channel_id, 0, "", None, False, "clear")
 
     # Every reaction with one emoji was removed from a message at once
     @commands.Cog.listener()
     async def on_raw_reaction_clear_emoji(self, payload: discord.RawReactionClearEmojiEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_reaction(payload.message_id, payload.guild_id, payload.channel_id, 0, payload.emoji.name or "unknown", payload.emoji.id, False, "clear_emoji")
 
     @commands.Cog.listener()
     async def on_raw_poll_vote_add(self, payload: discord.RawPollVoteActionEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_vote(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.answer_id, "add")
 
     @commands.Cog.listener()
     async def on_raw_poll_vote_remove(self, payload: discord.RawPollVoteActionEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_vote(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.answer_id, "remove")
 
     # ========
@@ -637,14 +666,21 @@ class Logs(commands.Cog):
             if viewers:
                 Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) can be seen by {len(viewers)} people who aren't bot admins: {", ".join(viewers[:5])}{"..." if len(viewers) > 5 else ""}")
 
-    # Saves a new message, returning whether it hadn't been saved before
-    async def _log_message(self, message: discord.Message) -> bool:
+    # Check if something in a channel should be logged, ignoring threads in the log channels along with the channels themselves
+    def _is_logged(self, guild_id: int | None, channel_id: int) -> bool:
+        guild = self.bot.get_guild(guild_id) if guild_id else None
+        thread = guild.get_thread(channel_id) if guild else None
+
+        return logs.is_logged(guild_id, channel_id) and (not thread or logs.is_logged(guild_id, thread.parent_id))
+
+    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from
+    async def _log_message(self, message: discord.Message, is_backlog: bool = False) -> bool:
         guild_id = logs.get_guild_id(message)
 
-        if not logs.is_logged(guild_id, message.channel.id) or not await logs.save_message(message):
+        if not self._is_logged(guild_id, message.channel.id) or not await logs.save_message(message):
             return False
 
-        await media.queue_message(message)
+        await media.queue_message(message, is_backlog)
 
         # Only DMs are posted, as anything in the server can already be seen there
         if guild_id:
@@ -819,22 +855,13 @@ class Logs(commands.Cog):
                 Logger.warning("Failed to fetch channels that were skipped before. They will be tried again next time the bot connects. Check log.", str(e))
 
             for channel in await self._get_channels(after.id, skipped):
-                # Go back to when it was first skipped, as nothing sent since then has been seen
-                start = discord.Object(id=min(after.id, skipped.get(channel.id, after.id)))
-
                 try:
-                    async for message in channel.history(limit=None, after=start, oldest_first=True):
+                    async for message in channel.history(limit=None, after=after, oldest_first=True):
                         if await self._log_message(message):
                             count += 1
-
-                    if channel.id in skipped:
-                        await logs.clear_state(f"skipped_{channel.id}")
-                        Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on everything since it was first skipped.")
                 except (discord.Forbidden, discord.NotFound) as e:
-                    # Trying everything again won't help, and would mean starting from the same message forever
-                    if channel.id not in skipped:
-                        await logs.save_skipped_channel(channel.id, after.id)
-                        Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
+                    # Trying again won't help, and would mean starting from the same message forever
+                    Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
                 except Exception as e:
                     failed = True
                     Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again next time the bot connects. Check log.", str(e))
@@ -846,6 +873,58 @@ class Logs(commands.Cog):
 
             if count:
                 Logger.info(f"Caught up on {count} messages sent whilst offline.")
+
+    # Saves every message sent in a channel & its threads whilst the bot couldn't read it, returning how many were new
+    async def _catch_up_skipped(self, channel: discord.abc.GuildChannel, message_id: int) -> int:
+        started_at = discord.utils.utcnow()
+        count = 0
+
+        # Forums only have posts, which are the same as threads to Discord
+        channels = [] if isinstance(channel, discord.ForumChannel) else [channel]
+
+        if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+            # The bot isn't always told about these as soon as it's given access, so ask for them
+            channels += [thread for thread in await channel.guild.active_threads() if thread.parent_id == channel.id]
+            channels += await self._get_archived_threads(channel, message_id)
+
+        for current in channels:
+            if not logs.is_logged(channel.guild.id, current.id):
+                continue
+
+            async for message in current.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
+                # Anything sent since this started is treated as normal
+                if await self._log_message(message, message.created_at < started_at):
+                    count += 1
+
+        await logs.clear_state(f"skipped_{channel.id}")
+        Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on {count} messages sent since it was first skipped.")
+
+        return count
+
+    # Remembers any channel the bot can't read & which message to start from, and catches up on any that it now can
+    async def _check_access(self, guild: discord.Guild, message_id: int = None):
+        if not logs.is_logged(guild.id):
+            return
+
+        async with self.catch_up_lock:
+            try:
+                skipped = await logs.fetch_skipped_channels()
+            except Exception as e:
+                Logger.warning(f"Failed to check which channels the bot can read in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+                return
+
+            for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.forums]:
+                if not logs.is_logged(guild.id, channel.id) or self._is_readable(channel) == (channel.id not in skipped):
+                    continue
+
+                try:
+                    if channel.id in skipped:
+                        await self._catch_up_skipped(channel, skipped.get(channel.id))
+                    else:
+                        await logs.save_skipped_channel(channel.id, message_id or discord.utils.time_snowflake(discord.utils.utcnow()))
+                        Logger.warning(f"The bot can't read channel (ID: {channel.id}). It will catch up on what it missed once it can.")
+                except Exception as e:
+                    Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again next time the bot connects. Check log.", str(e))
 
     # Check if the bot can read what has been sent in a channel
     def _is_readable(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:
@@ -861,7 +940,7 @@ class Logs(commands.Cog):
 
         return permissions.view_channel and permissions.read_message_history
 
-    # Fetch every channel that has messages newer than a certain one, along with any that were skipped before
+    # Fetch every channel that has messages newer than a certain one, besides any that _check_access() deals with
     async def _get_channels(self, message_id: int, skipped: dict) -> list:
         channels = []
 
@@ -872,12 +951,27 @@ class Logs(commands.Cog):
                 continue
 
             for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads]:
-                if not logs.is_logged(guild.id, channel.id):
+                if not self._is_logged(guild.id, channel.id):
                     continue
 
-                # Include any the bot can't read even if there's nothing new, so it's known where to start from if that changes
-                if (channel.last_message_id and channel.last_message_id > message_id) or channel.id in skipped or not self._is_readable(channel):
+                # Threads can be read by anyone who can read the channel they're in
+                parent_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+
+                if parent_id in skipped or not self._is_readable(channel):
+                    continue
+
+                if channel.last_message_id and channel.last_message_id > message_id:
                     channels.append(channel)
+
+            # Threads could have been archived before the bot came back, and Discord only sends the active ones
+            for channel in [*guild.text_channels, *guild.forums]:
+                if not logs.is_logged(guild.id, channel.id) or channel.id in skipped or not self._is_readable(channel):
+                    continue
+
+                try:
+                    channels += [thread for thread in await self._get_archived_threads(channel, message_id) if logs.is_logged(guild.id, thread.id)]
+                except Exception as e:
+                    Logger.warning(f"Failed to fetch archived threads to catch up on in channel (ID: {channel.id}). Check log.", str(e))
 
         try:
             for channel_id in await logs.fetch_dm_channels():
@@ -886,6 +980,24 @@ class Logs(commands.Cog):
             Logger.warning("Failed to fetch DM channels to catch up on. Check log.", str(e))
 
         return channels
+
+    # Fetch every thread in a channel that was archived after a certain message, as nothing can be sent in one that's archived
+    async def _get_archived_threads(self, channel: discord.TextChannel | discord.ForumChannel, message_id: int) -> list:
+        sources = [channel.archived_threads(limit=None)]
+        threads = []
+
+        # Private threads have their own list, which needs Manage Threads
+        if isinstance(channel, discord.TextChannel) and not channel.is_news() and channel.permissions_for(channel.guild.me).manage_threads:
+            sources.append(channel.archived_threads(private=True, limit=None))
+
+        for source in sources:
+            async for thread in source:
+                # The most recently archived come first, so the rest are even older
+                if thread.archive_timestamp < discord.utils.snowflake_time(message_id):
+                    break
+                threads.append(thread)
+
+        return threads
 
 async def setup(bot):
     await bot.add_cog(Logs(bot))
