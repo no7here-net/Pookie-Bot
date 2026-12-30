@@ -281,7 +281,9 @@ class Moderation(commands.Cog):
         result = check_message(message)
 
         if result:
-            await respond(message.guild, message.author.id, message.author.name, result.get("reason"), result.get("messages"))
+            # Webhooks & some apps aren't in the server
+            can_quarantine = not message.author.bot or bool(message.guild.get_member(message.author.id))
+            await respond(message.guild, message.author.id, message.author.name, result.get("reason"), result.get("messages"), can_quarantine)
 
     # Runs once for everything a rule does, so blocking a message & timing someone out are two separate events
     @commands.Cog.listener()

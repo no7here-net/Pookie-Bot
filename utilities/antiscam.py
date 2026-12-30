@@ -102,7 +102,7 @@ def check_message(message: discord.Message) -> dict | None:
     # Short messages without anything attached could easily be the same by accident
     is_short = not message.attachments and "@" not in message.content and len(message.content) < 10
 
-    # Nobody can switch channel & send something this quickly
+    # Nobody can switch channel & send something this quickly, and bots shouldn't unless someone asked them to
     burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
     matching = [other for other in burst if _get_fingerprint(other) == fingerprint]
 
@@ -384,9 +384,21 @@ def _get_text_limit() -> int:
 def _get_recent(guild_id: int, user_id: int) -> list:
     return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id]
 
-# Forwarding can send to several channels at once & so can bots, and Discord sends a message on someone's behalf when they start a thread or pin something
+# Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
 def _is_comparable(message: discord.Message) -> bool:
-    return not message.author.bot and not message.message_snapshots and not message.is_system()
+    return not message.message_snapshots and not message.is_system() and not _is_triggered(message)
+
+# Check if a bot only sent a message because of someone else, as several people could use the same command at once
+def _is_triggered(message: discord.Message) -> bool:
+    if not message.author.bot:
+        return False
+
+    # Commands & buttons say so on the message itself, along with replies
+    if message.interaction_metadata or message.reference:
+        return True
+
+    # Anything else could be an answer to what someone has just said in the same channel
+    return any(other.channel.id == message.channel.id and not other.author.bot and 0 <= (message.created_at - other.created_at).total_seconds() <= 10 for other in _recent)
 
 # Fetch how many milliseconds apart two messages were sent, as the bot can receive several at once after a delay
 def _get_gap(message: discord.Message, other: discord.Message) -> int:
