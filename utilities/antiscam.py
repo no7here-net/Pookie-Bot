@@ -84,8 +84,8 @@ async def stop():
 
     await scanner.stop()
 
-# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam or None if it doesn't
-def check_message(message: discord.Message) -> str | None:
+# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam & which messages with attachments gave it away, or None if it doesn't
+def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
     cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
 
@@ -117,7 +117,10 @@ def check_message(message: discord.Message) -> str | None:
     channels = {other.channel.id for other in matching}
 
     if len(channels) >= burst_limit:
-        return f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in matching)}ms."
+        return {
+            "reason": f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in matching)}ms.",
+            "messages": {other.id: other.channel.id for other in matching if other.attachments}
+        }
 
     if is_short:
         return None
@@ -126,7 +129,10 @@ def check_message(message: discord.Message) -> str | None:
     channels = {other.channel.id for other in duplicates}
 
     if len(channels) >= (antiscam.get("duplicate_channels") or 3):
-        return f"Sent the same message in {len(channels)} channels within {max(_get_gap(message, other) for other in duplicates) / 1000:.1f} seconds."
+        return {
+            "reason": f"Sent the same message in {len(channels)} channels within {max(_get_gap(message, other) for other in duplicates) / 1000:.1f} seconds.",
+            "messages": {other.id: other.channel.id for other in duplicates if other.attachments}
+        }
 
     return None
 
@@ -157,7 +163,7 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or score >= _get_text_limit()
     }
 
-# Quarantines a compromised account & deletes everything it sent recently, along with any other messages it's given
+# Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from
 async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None):
     if (guild.id, user_id) in _responding:
         _responding[(guild.id, user_id)].update(messages or {})
@@ -175,7 +181,8 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
         learnt = 0
         evidence_id = removed.get("evidence_id")
 
-        if evidence_id and scanner.is_enabled():
+        # Anything else could have been sent by the account's owner, and learning a normal image would quarantine the next person to send it
+        if evidence_id in _responding[(guild.id, user_id)] and scanner.is_enabled():
             try:
                 learnt = await learn_images(guild.id, user_id, evidence_id)
             except Exception as e:
@@ -371,8 +378,8 @@ async def _clean_up(guild: discord.Guild, user_id: int) -> dict:
     evidence_id = next(iter(extra), None)
     removed = {}
 
-    # Keep one message with attachments back, so they can be saved before Discord removes them
-    evidence = next((message for message in reversed(recent) if message.attachments), None)
+    # Keep one message with attachments back, so they can be saved before Discord removes them. Only use one that didn't give the account away if nothing else did
+    evidence = next((message for message in reversed(recent) if message.attachments and (message.id in extra or not extra)), None)
 
     if evidence:
         evidence_id = evidence.id
