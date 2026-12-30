@@ -19,17 +19,19 @@
 # Handles interactions like buttons
 # Manages Accept / Ban buttons for invite system
 # Shows saved media to bot admins
+# Asks if forwarded messages are being reported & if reports are scams
 # Changes page in wrapped
 
 import discord
 import time
 
-from utilities import media
+from utilities import media, reports
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
 from utilities.helpers import is_admin
 from utilities.invites import process_verification, process_ban
+from utilities.scams import learn_images
 from utilities.wrapped import build_page, get_pages
 
 class VerificationView(discord.ui.View):
@@ -154,6 +156,109 @@ class MediaButton(discord.ui.DynamicItem[discord.ui.Button], template=r"media:(?
 def create_media_view(kind: str, reference_id: int) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(MediaButton(kind, reference_id))
+    return view
+
+# Buttons for saying whether something forwarded to the bot is being reported, which also carry on working after a restart
+class ReportButton(discord.ui.DynamicItem[discord.ui.Button], template=r"report:(?P<answer>yes|no):(?P<id>\d+)"):
+    def __init__(self, answer: str, message_id: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="Yes" if answer == "yes" else "No",
+            emoji=discord.PartialEmoji.from_str(get_emoji("success" if answer == "yes" else "error")),
+            custom_id=f"report:{answer}:{message_id}"
+        ))
+        self.answer = answer
+        self.message_id = message_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["answer"], int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        # Remove the buttons straight away, so it can't be reported twice
+        if self.answer == "no":
+            embed = Embeds.info("Nothing was reported, as you didn't confirm.")
+            await interaction.response.edit_message(embed=embed, view=None)
+            return
+
+        embed = Embeds.info("Checking your report. This can take a few seconds.")
+        await interaction.response.edit_message(embed=embed, view=None)
+
+        try:
+            message = await interaction.user.fetch_message(self.message_id)
+            embed = await reports.check_report(interaction.client, interaction.user, message)
+        except discord.NotFound:
+            embed = Embeds.error("The message you forwarded could not be found. Try forwarding it again.")
+        except Exception as e:
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to report a message through DMs but it failed (Message ID: {self.message_id}). Check log.", str(e) or type(e).__name__)
+            embed = Embeds.error("Failed to report the message. Try again shortly.")
+
+        await interaction.edit_original_response(embed=embed)
+
+# Buttons on the log of a report for saying whether it's a scam, when that isn't clear
+class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:(?P<answer>yes|no):(?P<id>\d+)"):
+    def __init__(self, answer: str, message_id: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="It's a scam" if answer == "yes" else "It isn't a scam",
+            emoji=discord.PartialEmoji.from_str(get_emoji("success" if answer == "yes" else "error")),
+            custom_id=f"review:{answer}:{message_id}"
+        ))
+        self.answer = answer
+        self.message_id = message_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["answer"], int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user.id):
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to review a report (Message ID: {self.message_id}) but was blocked as they do not have permission.")
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        learnt = 0
+
+        if self.answer == "yes":
+            try:
+                learnt = await learn_images(0, 0, self.message_id, "reported through DMs")
+            except Exception as e:
+                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to mark a report as a scam (Message ID: {self.message_id}) but it failed. Check log.", str(e))
+                embed = Embeds.error("Couldn't mark it as a scam right now. Try again shortly.")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) said a report {"is" if self.answer == "yes" else "isn't"} a scam, and {learnt} image(s) were learnt from it (Message ID: {self.message_id}).")
+
+        # Say what was decided on the original & remove these buttons
+        original = interaction.message.embeds[0]
+        original.add_field(name="Scam", value=f"{"Yes" if self.answer == "yes" else "No"}, according to <@{interaction.user.id}>", inline=False)
+        await interaction.message.edit(embed=original, view=create_media_view("message", self.message_id))
+
+        if learnt:
+            embed = Embeds.success(f"{learnt} image(s) will be recognised as scams from now on.")
+        elif self.answer == "yes":
+            embed = Embeds.warning("Nothing new was learnt, as the images are already known, too plain to recognise or no longer saved.")
+        else:
+            embed = Embeds.success("The report has been marked as not being a scam.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+# Creates a view asking someone if they're reporting what they forwarded
+def create_report_view(message_id: int) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(ReportButton("yes", message_id))
+    view.add_item(ReportButton("no", message_id))
+    return view
+
+# Creates a view asking bot admins if a report is a scam, along with the media button
+def create_review_view(message_id: int) -> discord.ui.View:
+    view = create_media_view("message", message_id)
+    view.add_item(ReviewButton("yes", message_id))
+    view.add_item(ReviewButton("no", message_id))
     return view
 
 # Shows saved media from a message, or someone's saved profile pictures. The interaction must already be deferred

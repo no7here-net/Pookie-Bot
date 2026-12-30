@@ -19,29 +19,44 @@
 # Handles moderation
 # - Echo command
 # - Quarantine command
-# - Anti-scam, which checks messages as they are sent & AutoMod rules that count as a scam
+# - Commands for managing known scams
+# - Anti-scam, which checks messages as they are sent, AutoMod rules that count as a scam & reports through DMs
 
+import datetime
+import re
 import discord
 
 from typing import Literal
 from discord import app_commands
 from discord.ext import commands
 
-from utilities.antiscam import check_message, respond, start, stop
+from utilities.antiscam import check_message, respond, review_message, start, stop
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, is_admin
+from utilities.interactions import ReportButton, ReviewButton
+from utilities.logs import get_guild_id
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
+from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.database import is_quarantined
+from utilities.reports import ask_report
 from utilities.posts import shorten
 
+# Require bot admin for commands that change what counts as a scam
+def is_bot_admin(interaction: discord.Interaction) -> bool:
+    return is_admin(interaction.user.id)
+
 class Moderation(commands.Cog):
+    scam_group = app_commands.Group(name="scam", description="Manage the scams Pookie Bot recognises.")
+
     def __init__(self, bot):
         self.bot = bot
 
     # Starts scanning images when cog starts
     async def cog_load(self):
+        # Keeps the buttons on old reports working after a restart
+        self.bot.add_dynamic_items(ReportButton, ReviewButton)
         await start(self.bot)
 
     async def cog_unload(self):
@@ -168,6 +183,74 @@ class Moderation(commands.Cog):
             embed = Embeds.info("\n".join(lines))
             await interaction.followup.send(embed=embed, ephemeral=True)
 
+    @scam_group.command(name="learn", description="Remember the images in a message as scams, even if it has been deleted.")
+    @app_commands.describe(message="Link to or ID of the message.")
+    @app_commands.check(is_bot_admin)
+    async def learn_scam(self, interaction: discord.Interaction, message: str):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        result = await self._review_images(interaction, message)
+
+        if not result:
+            return
+
+        learnt = await learn_images(0, 0, result.get("message_id"), f"added by {interaction.user.name}")
+
+        if learnt:
+            Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) added {learnt} scam image(s) from a message (Message ID: {result.get("message_id")}).")
+            embed = Embeds.success(f"{learnt} image(s) will be recognised as scams from now on. Whoever sent the message hasn't been quarantined.")
+        elif result.get("known"):
+            embed = Embeds.info("The images in that message are already known scams.")
+        else:
+            embed = Embeds.error("The images in that message are too plain to recognise, as they'd match others by accident.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @scam_group.command(name="forget", description="Stop recognising the images in a message as scams.")
+    @app_commands.describe(message="Link to or ID of any message with the images in it.")
+    @app_commands.check(is_bot_admin)
+    async def forget_scam(self, interaction: discord.Interaction, message: str):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        result = await self._review_images(interaction, message)
+
+        if not result:
+            return
+
+        forgotten = await forget_message(result.get("message_id"))
+
+        if forgotten:
+            Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) removed {forgotten} known scam image(s) using a message (Message ID: {result.get("message_id")}).")
+            embed = Embeds.success(f"{forgotten} known scam image(s) have been forgotten. Anyone who was quarantined for sending them still has to be released.")
+        else:
+            embed = Embeds.error("None of the images in that message are known scams.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @scam_group.command(name="list", description="Show the scams that Pookie Bot recognises.")
+    @app_commands.check(is_bot_admin)
+    async def list_scams(self, interaction: discord.Interaction):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            entries = await fetch_scams()
+        except Exception as e:
+            Logger.error("Failed to fetch known scams. Check log.", str(e))
+            embed = Embeds.error("Unknown error occurred whilst interacting with the database.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        # These are stored in UTC, and 0 means it didn't come from a compromised account
+        lines = [f"**{discord.utils.escape_markdown(name)}**{f" (<@{user_id}>)" if user_id else ""} - {count} image(s), last added {discord.utils.format_dt(added_at.replace(tzinfo=datetime.UTC), "R")}" for name, user_id, count, added_at in entries[:25]]
+
+        if len(entries) > 25:
+            lines.append(f"...and {len(entries) - 25} more.")
+
+        lines.append(f"\n{sum(entry[2] for entry in entries)} image(s) and {count_phrases()} phrase(s) in total.")
+        embed = Embeds.info("\n".join(lines))
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
     # =========
     # ANTI-SCAM
     # =========
@@ -182,8 +265,17 @@ class Moderation(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        # Bots & webhooks aren't anyone's account, and DMs can't be moderated
-        if message.author.bot or message.webhook_id or not message.guild or not get_guild_config(message.guild.id):
+        # Bots & webhooks aren't anyone's account
+        if message.author.bot or message.webhook_id:
+            return
+
+        # Forwarding something to the bot might be a report, anything else in DMs is ignored
+        if not get_guild_id(message):
+            if message.message_snapshots:
+                await ask_report(self.bot, message)
+            return
+
+        if not message.guild or not get_guild_config(message.guild.id):
             return
 
         reason = check_message(message)
@@ -205,6 +297,31 @@ class Moderation(commands.Cog):
     # ================
     # INTERNAL HELPERS
     # ================
+
+    # Scans the images in a message someone entered, or tells them why that isn't possible & returns None
+    async def _review_images(self, interaction: discord.Interaction, message: str) -> dict | None:
+        # Both a link & an ID end with the message ID
+        match = re.search(r"(\d{15,20})$", message.strip())
+
+        if not match:
+            embed = Embeds.error("That isn't a valid message link or ID.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return None
+
+        try:
+            result = await review_message(int(match[1]))
+        except Exception as e:
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to check the images in a message (Message ID: {match[1]}) but it failed. Check log.", str(e))
+            embed = Embeds.error("Couldn't check the images in that message right now. Try again shortly.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return None
+
+        if not result.get("images"):
+            embed = Embeds.error("There are no saved images for that message.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return None
+
+        return {**result, "message_id": int(match[1])}
 
     # Warns about anything that would stop the bot from dealing with a compromised account, as it would be too late to find out then
     def _check_permissions(self, guild: discord.Guild):

@@ -45,12 +45,12 @@
     - [ ] Unmute
     - [ ] Announce
     - [x] Quarantine
-    - [ ] Auto-mod
+    - [x] Auto-mod
         - [x] Message speed & duplicates
         - [x] AutoMod rules
         - [x] Image matching
         - [x] Text in images
-        - [ ] Reports through DMs
+        - [x] Reports through DMs
 - [x] Stats
     - [x] Message logging
     - [x] Voice logging
