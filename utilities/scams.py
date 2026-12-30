@@ -60,21 +60,15 @@ async def import_scams():
 # Loads every known scam from the database, keeping what was already loaded if that isn't possible
 async def load_scams():
     try:
-        _images[:] = await fetch_rows("SELECT DISTINCT file_hash, phash, dhash, name FROM scam_images")
+        _images[:] = await fetch_rows("SELECT DISTINCT file_hash, phash, dhash, name FROM scam_images WHERE is_forgotten = FALSE")
         _phrases[:] = await fetch_rows("SELECT phrase, points FROM scam_phrases ORDER BY points DESC, phrase")
     except Exception as e:
         Logger.warning("Failed to load known scams from the database. Check log.", str(e))
 
 # Checks if an image is a known scam by its file or what it looks like, returning which one or None if it isn't
 def find_scam_image(file_hash: str, phash: int = None, dhash: int = None) -> str | None:
-    limit = (config.get("antiscam") or {}).get("image_distance") or 13
-
     for known_file_hash, known_phash, known_dhash, name in _images:
-        if file_hash == known_file_hash:
-            return name
-
-        # Counts how many of the 64 bits are different. Both have to be close, as one by itself could be a coincidence
-        if phash is not None and dhash is not None and (phash ^ known_phash).bit_count() <= limit and (dhash ^ known_dhash).bit_count() <= limit:
+        if _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
             return name
 
     return None
@@ -93,8 +87,8 @@ def score_text(text: str) -> tuple:
 
     return sum(points for _, points in found), [phrase for phrase, _ in found]
 
-# Remembers the images in a message as scams once they've been scanned, returning how many were new
-async def learn_images(guild_id: int, user_id: int, message_id: int) -> int:
+# Remembers the images in a message as scams once they've been scanned, returning how many were new. Both IDs are 0 if they didn't come from a compromised account
+async def learn_images(guild_id: int, user_id: int, message_id: int, name: str = "learnt from another compromised account") -> int:
     # They're usually already done by now
     for _ in range(20):
         if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status = 'pending' AND status IN ('pending', 'done') LIMIT 1", (message_id,)):
@@ -114,7 +108,13 @@ async def learn_images(guild_id: int, user_id: int, message_id: int) -> int:
         if dhash.bit_count() < 8 or find_scam_image(file_hash, phash, dhash):
             continue
 
-        count += await run_query("INSERT IGNORE INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at) VALUES (%s, %s, %s, %s, %s, 'learnt from another compromised account', %s)", (file_hash, guild_id, user_id, phash, dhash, utc_now(),))
+        # It might have been forgotten before
+        await run_query("""
+            INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE name = VALUES(name), added_at = VALUES(added_at), is_forgotten = FALSE
+        """, (file_hash, guild_id, user_id, phash, dhash, name, utc_now(),))
+        count += 1
 
     if count:
         await load_scams()
@@ -130,9 +130,46 @@ async def forget_images(guild_id: int, user_id: int) -> int:
 
     return count
 
+# Forgets every known scam that matches an image in a message, returning how many there were
+async def forget_message(message_id: int) -> int:
+    rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.file_hash IS NOT NULL", (message_id,))
+    count = 0
+
+    # Keep the entry, or anything from known_scams.json would come back the next time the bot starts
+    for known_file_hash, known_phash, known_dhash, _ in list(_images):
+        if any(_is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash) for file_hash, phash, dhash in rows):
+            await run_query("UPDATE scam_images SET is_forgotten = TRUE WHERE file_hash = %s", (known_file_hash,))
+            count += 1
+
+    if count:
+        await load_scams()
+
+    return count
+
+# Fetch what every known scam image is & where it came from, newest first
+async def fetch_scams() -> tuple:
+    return await fetch_rows("SELECT name, user_id, COUNT(*), MAX(added_at) FROM scam_images WHERE is_forgotten = FALSE GROUP BY name, user_id ORDER BY MAX(added_at) DESC")
+
+# Fetch how many phrases count towards text being a scam
+def count_phrases() -> int:
+    return len(_phrases)
+
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Check if an image is the same file as a known scam, or looks like it
+def _is_match(file_hash: str, phash: int | None, dhash: int | None, known_file_hash: str, known_phash: int, known_dhash: int) -> bool:
+    if file_hash == known_file_hash:
+        return True
+
+    if phash is None or dhash is None:
+        return False
+
+    # Counts how many of the 64 bits are different. Both have to be close, as one by itself could be a coincidence
+    limit = (config.get("antiscam") or {}).get("image_distance") or 13
+
+    return (phash ^ known_phash).bit_count() <= limit and (dhash ^ known_dhash).bit_count() <= limit
 
 def _read_known_scams() -> tuple:
     if not os.path.exists("known_scams.json"):

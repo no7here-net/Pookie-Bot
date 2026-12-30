@@ -48,8 +48,12 @@ _responding = {}
 # Messages that have been dealt with, as each one can have several scam images in it
 _handled = deque(maxlen=1000)
 
-# Task that scans images, along with any responses it has started
+# Messages being checked for someone else, so nothing happens to whoever sent them
+_reviewing = set()
+
+# Task that scans images & what wakes it up, along with any responses it has started
 _worker = None
+_wake_event = asyncio.Event()
 _responses = set()
 
 # How many times each file has failed to be scanned
@@ -116,6 +120,33 @@ def check_message(message: discord.Message) -> str | None:
 
     return None
 
+# Scans every image saved from a message without doing anything to whoever sent it, returning what was found
+async def review_message(message_id: int) -> dict:
+    _reviewing.add(message_id)
+
+    try:
+        await run_query("UPDATE media_history SET scan_status = 'pending' WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed') AND status = 'done' AND scan_status NOT IN ('pending', 'reading')", (message_id,))
+        _wake_event.set()
+
+        # Give up after a minute, as there could be a lot of others waiting
+        for _ in range(240):
+            if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
+                break
+            await asyncio.sleep(0.25)
+
+        rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash, s.text FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status = 'done'", (message_id,))
+    finally:
+        _reviewing.discard(message_id)
+
+    known = [bool(find_scam_image(file_hash, phash, dhash)) for file_hash, phash, dhash, _ in rows]
+    score, _ = score_text("\n".join(row[3] for row in rows if row[3]))
+
+    return {
+        "images": sum(is_known or row[1] is not None for is_known, row in zip(known, rows, strict=True)),
+        "known": sum(known),
+        "is_scam": any(known) or score >= _get_text_limit()
+    }
+
 # Quarantines a compromised account & deletes everything it sent recently, along with any other messages it's given
 async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None):
     if (guild.id, user_id) in _responding:
@@ -172,12 +203,11 @@ async def _run_worker(bot: discord.Client):
         await _skip_images()
         return
 
-    event = asyncio.Event()
-    media.wake_when_saved(event)
+    media.wake_when_saved(_wake_event)
     await bot.wait_until_ready()
 
     while True:
-        event.clear()
+        _wake_event.clear()
 
         try:
             found = await _scan_next(bot)
@@ -191,7 +221,7 @@ async def _run_worker(bot: discord.Client):
 
         if not found:
             try:
-                await asyncio.wait_for(event.wait(), timeout=15)
+                await asyncio.wait_for(_wake_event.wait(), timeout=15)
             except TimeoutError:
                 pass
 
@@ -265,7 +295,7 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     guild = bot.get_guild(guild_id)
 
-    if reason and guild and message_id not in _handled:
+    if reason and guild and message_id not in _handled and message_id not in _reviewing:
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
 
@@ -296,10 +326,14 @@ async def _check_text(message_id: int) -> str | None:
     rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
     score, phrases = score_text("\n".join(row[1] for row in rows))
 
-    if score < ((config.get("antiscam") or {}).get("text_score") or 8):
+    if score < _get_text_limit():
         return None
 
     return f"Sent images with text from known scams ({score} points): {", ".join(f"\"{phrase}\"" for phrase in phrases[:4])}."
+
+# Fetch how many points text needs to count as a scam
+def _get_text_limit() -> int:
+    return (config.get("antiscam") or {}).get("text_score") or 8
 
 # Fetch everything someone has sent recently, oldest first
 def _get_recent(guild_id: int, user_id: int) -> list:

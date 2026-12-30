@@ -422,6 +422,9 @@ async def _upgrade_tables(cur):
                 ADD COLUMN IF NOT EXISTS text MEDIUMTEXT CHARACTER SET utf8mb4 AFTER dhash,
                 ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE AFTER text
         """)
+
+        # Scam images - forgotten ones are kept, or anything from known_scams.json would be added again
+        await cur.execute("ALTER TABLE scam_images ADD COLUMN IF NOT EXISTS is_forgotten BOOLEAN NOT NULL DEFAULT FALSE")
     finally:
         # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
         await cur.execute("SET time_zone = @@GLOBAL.time_zone")
