@@ -69,6 +69,8 @@ async def stop_posting():
     for task in _tasks.values():
         task.cancel()
 
+    await asyncio.gather(*_tasks.values(), return_exceptions=True)
+
     _bot = None
     _waiting.clear()
     _tasks.clear()
@@ -126,7 +128,15 @@ async def _send_posts(bot: discord.Client, channel_id: int):
 
         try:
             channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
-            await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=posts[0][2], allowed_mentions=discord.AllowedMentions.none(), silent=True)
+
+            try:
+                await _send(channel, posts)
+            except discord.HTTPException as e:
+                # Discord refuses the whole message if there's something wrong with one of them
+                if e.status != 400 or len(posts) == 1:
+                    raise
+                await _send_separately(channel, posts)
+
             _failed_channels.discard(channel_id)
         except Exception as e:
             if channel_id not in _failed_channels:
@@ -137,6 +147,20 @@ async def _send_posts(bot: discord.Client, channel_id: int):
         for post in posts:
             if waiting and waiting[0] is post:
                 waiting.popleft()
+
+async def _send(channel: discord.abc.Messageable, posts: list):
+    await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=posts[0][2], allowed_mentions=discord.AllowedMentions.none(), silent=True)
+
+# Sends posts one at a time, so only the ones that Discord refuses are lost
+async def _send_separately(channel: discord.abc.Messageable, posts: list):
+    for post in posts:
+        try:
+            await _send(channel, [post])
+        except discord.HTTPException as e:
+            # Anything else is a problem with the channel rather than the log
+            if e.status != 400:
+                raise
+            Logger.warning(f"Discord refused a log for channel (ID: {channel.id}). It's still saved in the database. Check log.", str(e), post=False)
 
 # Posts an entry from Logger
 def _post_log_entry(label: str, message: str, output: str | None):
