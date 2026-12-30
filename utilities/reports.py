@@ -25,7 +25,7 @@ import time
 
 from collections import deque
 
-from utilities import antiscam, interactions, media
+from utilities import antiscam, interactions
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import is_admin
@@ -60,7 +60,6 @@ async def check_report(bot: discord.Client, user: discord.User, message: discord
     learnt = 0
 
     try:
-        await media.wait_for_message(message, 30)
         result = await antiscam.review_message(message.id)
 
         # Anyone could report a normal image by accident, so only trust bot admins unless something else says it's a scam

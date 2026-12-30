@@ -149,8 +149,8 @@ def check_message(message: discord.Message) -> dict | None:
 async def review_message(message_id: int) -> dict:
     # Leave everything as it was if nothing is going to scan it, or it would still be waiting the next time the bot starts
     if scanner.is_enabled():
-        # Saved with the image, as it could be scanned after giving up below or restarting
-        await run_query("UPDATE media_history SET is_review = TRUE, scan_status = IF(status = 'done', 'pending', scan_status) WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed')", (message_id,))
+        # Saved with the image, as it could be scanned after giving up below or restarting. Anything still being downloaded is scanned once it's done
+        await run_query("UPDATE media_history SET is_review = TRUE, scan_status = IF(status IN ('pending', 'done') AND COALESCE(content_type, 'image/') LIKE 'image/%%', 'pending', scan_status) WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed')", (message_id,))
         _wake_event.set()
 
     # Give up after a minute, as there could be a lot of others waiting
