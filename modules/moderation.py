@@ -297,7 +297,7 @@ class Moderation(commands.Cog):
             return
 
         username = execution.member.name if execution.member else await fetch_username(self.bot, execution.user_id)
-        await respond(execution.guild, execution.user_id, username, {"reason": f"Triggered an AutoMod rule (ID: {execution.rule_id})."})
+        await respond(execution.guild, execution.user_id, username, {"reason": f"Triggered an AutoMod rule (ID: {execution.rule_id}).", "channel_id": execution.channel_id})
 
     # ================
     # INTERNAL HELPERS

@@ -28,7 +28,7 @@ import discord
 from collections import deque
 
 from utilities import interactions, media, scanner
-from utilities.config import config
+from utilities.config import config, get_guild_config
 from utilities.database import fetch_rows, run_query
 from utilities.embeds import Embeds
 from utilities.helpers import fetch_username
@@ -182,9 +182,14 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
         *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id))
         failed = results[0].get("failed") if results else []
 
-        # Admins can't be timed out, so only tell them the first time in case they carry on
-        if results and results[0].get("is_new") and not await _send_dm(guild, user_id, reason):
-            failed.append("send them a DM")
+        # Admins can't be timed out, so only tell anyone the first time in case they carry on
+        if results and results[0].get("is_new"):
+            is_told = await _send_dm(guild, user_id, reason)
+
+            if not is_told:
+                failed.append("send them a DM")
+            if not await _announce(guild, user_id, reason, scam.get("channel_id"), is_told):
+                failed.append("tell everyone else")
 
         learnt = 0
         evidence_id = removed.get("evidence_id")
@@ -347,7 +352,7 @@ async def _scan_next(bot: discord.Client) -> bool:
         username = member.name if member else await fetch_username(bot, user_id)
 
         # Carry on scanning in the meantime, as cleaning up takes a few seconds
-        _start_response(respond(guild, user_id, username, {**scam, "messages": {message_id: channel_id}}, bool(member) or not is_bot))
+        _start_response(respond(guild, user_id, username, {**scam, "messages": {message_id: channel_id}, "channel_id": channel_id}, bool(member) or not is_bot))
 
     return True
 
@@ -431,6 +436,25 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         return True
     except Exception as e:
         Logger.warning(f"\"{member.name}\" (ID: {user_id}) could not be sent a DM about being quarantined. Check log.", str(e))
+        return False
+
+# Tells everyone else that someone was quarantined in the channel they gave themselves away in, or general if it was several of them. Returns whether it could be sent
+async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None, is_told: bool) -> bool:
+    channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
+
+    # Nothing is posted if general isn't in the config
+    if not channel_id:
+        return True
+
+    embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
+    embed.add_field(name="Reason", value=reason, inline=False)
+
+    try:
+        channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+        await channel.send(embed=embed)
+        return True
+    except Exception as e:
+        Logger.warning(f"Failed to announce that someone was quarantined (ID: {user_id}) in channel (ID: {channel_id}). Check log.", str(e))
         return False
 
 # Fetch everything someone has sent recently, oldest first
