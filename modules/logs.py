@@ -637,14 +637,14 @@ class Logs(commands.Cog):
             if viewers:
                 Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) can be seen by {len(viewers)} people who aren't bot admins: {", ".join(viewers[:5])}{"..." if len(viewers) > 5 else ""}")
 
-    # Saves a new message, returning whether it hadn't been saved before
-    async def _log_message(self, message: discord.Message) -> bool:
+    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from
+    async def _log_message(self, message: discord.Message, is_backlog: bool = False) -> bool:
         guild_id = logs.get_guild_id(message)
 
         if not logs.is_logged(guild_id, message.channel.id) or not await logs.save_message(message):
             return False
 
-        await media.queue_message(message)
+        await media.queue_message(message, is_backlog)
 
         # Only DMs are posted, as anything in the server can already be seen there
         if guild_id:
@@ -819,17 +819,15 @@ class Logs(commands.Cog):
                 Logger.warning("Failed to fetch channels that were skipped before. They will be tried again next time the bot connects. Check log.", str(e))
 
             for channel in await self._get_channels(after.id, skipped):
-                # Go back to when it was first skipped, as nothing sent since then has been seen
-                start = discord.Object(id=min(after.id, skipped.get(channel.id, after.id)))
-
                 try:
-                    async for message in channel.history(limit=None, after=start, oldest_first=True):
+                    if channel.id in skipped:
+                        # Go back to when it was first skipped, as nothing sent since then has been seen
+                        count += await self._catch_up_skipped(channel, min(after.id, skipped.get(channel.id)))
+                        continue
+
+                    async for message in channel.history(limit=None, after=after, oldest_first=True):
                         if await self._log_message(message):
                             count += 1
-
-                    if channel.id in skipped:
-                        await logs.clear_state(f"skipped_{channel.id}")
-                        Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on everything since it was first skipped.")
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying everything again won't help, and would mean starting from the same message forever
                     if channel.id not in skipped:
@@ -846,6 +844,21 @@ class Logs(commands.Cog):
 
             if count:
                 Logger.info(f"Caught up on {count} messages sent whilst offline.")
+
+    # Saves every message sent in a channel whilst the bot couldn't read it, returning how many were new
+    async def _catch_up_skipped(self, channel: discord.abc.Messageable, message_id: int) -> int:
+        started_at = discord.utils.utcnow()
+        count = 0
+
+        async for message in channel.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
+            # Anything sent since this started is treated as normal
+            if await self._log_message(message, message.created_at < started_at):
+                count += 1
+
+        await logs.clear_state(f"skipped_{channel.id}")
+        Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on {count} messages sent since it was first skipped.")
+
+        return count
 
     # Check if the bot can read what has been sent in a channel
     def _is_readable(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:

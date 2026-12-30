@@ -251,7 +251,7 @@ async def _skip_images():
 # Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         LEFT JOIN image_scans s ON s.file_hash = h.file_hash
@@ -263,7 +263,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     if not rows:
         return False
 
-    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review = rows[0]
+    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog = rows[0]
     is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
     next_status = "done" if file_hash else "skipped"
     reason = None
@@ -309,15 +309,42 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     # Nothing happens to whoever sent it if it was only being checked for someone else
     if reason and guild and message_id not in _handled and not is_review:
+        # The bot probably couldn't read the channel for a reason, so only learn from what was sent there
+        if is_backlog:
+            _handled.append(message_id)
+            _start_response(_learn_backlog(message_id))
+            return True
+
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
 
         # Carry on scanning in the meantime, as cleaning up takes a few seconds
-        response = asyncio.create_task(respond(guild, user_id, username, reason, {message_id: channel_id}))
-        _responses.add(response)
-        response.add_done_callback(_responses.discard)
+        _start_response(respond(guild, user_id, username, reason, {message_id: channel_id}))
 
     return True
+
+# Runs a response to a scam in the background, keeping hold of it until it's done
+def _start_response(coroutine):
+    response = asyncio.create_task(coroutine)
+    _responses.add(response)
+    response.add_done_callback(_responses.discard)
+
+# Learns the images in a scam from before the bot could read the channel, without doing anything to the message or whoever sent it
+async def _learn_backlog(message_id: int):
+    try:
+        # There could be a lot of others to get through before the rest of its images
+        while True:
+            if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
+                break
+            await asyncio.sleep(5)
+
+        learnt = await learn_images(0, 0, message_id, "found in an older message")
+    except Exception as e:
+        Logger.warning(f"Failed to learn the images in an older message (Message ID: {message_id}). Check log.", str(e) or type(e).__name__, task=True)
+        return
+
+    if learnt:
+        Logger.info(f"Learnt {learnt} new scam image(s) from an older message (Message ID: {message_id}).", task=True)
 
 # Scans a file & saves what it looks like, returning nothing for both if it isn't an image that can be opened
 async def _scan_file(file_hash: str) -> tuple:
