@@ -617,7 +617,8 @@ async def _finish_download(item: dict, file_hash: str, size: int = None, content
                     raise CacheFull()
 
                 if not file_status:
-                    if not size:
+                    # Nothing was downloaded, which isn't the same as a file that's empty
+                    if size is None:
                         await conn.rollback()
                         return False
 
