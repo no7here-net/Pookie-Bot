@@ -673,14 +673,14 @@ class Logs(commands.Cog):
 
         return logs.is_logged(guild_id, channel_id) and (not thread or logs.is_logged(guild_id, thread.parent_id))
 
-    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from
-    async def _log_message(self, message: discord.Message, is_backlog: bool = False) -> bool:
+    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from. Bot admins are asked about anything sent whilst it was offline
+    async def _log_message(self, message: discord.Message, is_backlog: bool = False, is_offline: bool = False) -> bool:
         guild_id = logs.get_guild_id(message)
 
         if not self._is_logged(guild_id, message.channel.id) or not await logs.save_message(message):
             return False
 
-        await media.queue_message(message, is_backlog)
+        await media.queue_message(message, is_backlog, is_offline)
 
         # Only DMs are posted, as anything in the server can already be seen there
         if guild_id:
@@ -845,6 +845,7 @@ class Logs(commands.Cog):
 
             # Go back an extra 5 minutes, as messages aren't always saved in the order they were sent
             after = discord.Object(id=discord.utils.time_snowflake(discord.utils.snowflake_time(message_id) - datetime.timedelta(minutes=5)))
+            started_at = discord.utils.utcnow()
             count = 0
             failed = False
 
@@ -857,7 +858,8 @@ class Logs(commands.Cog):
             for channel in await self._get_channels(after.id, skipped):
                 try:
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
-                        if await self._log_message(message):
+                        # Anything sent since this started is treated as normal
+                        if await self._log_message(message, is_offline=message.created_at < started_at):
                             count += 1
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying again won't help, and would mean starting from the same message forever

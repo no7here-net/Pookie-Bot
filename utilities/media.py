@@ -133,8 +133,8 @@ async def stop():
 # QUEUEING
 # ========
 
-# Queues everything in a message, including anything inside a forwarded one. A backlog is anything from before the bot could read the channel, which is only learnt from
-async def queue_message(message: discord.Message, is_backlog: bool = False):
+# Queues everything in a message, including anything inside a forwarded one. A backlog is anything from before the bot could read the channel, which is only learnt from. Bot admins are asked about anything sent whilst it was offline
+async def queue_message(message: discord.Message, is_backlog: bool = False, is_offline: bool = False):
     if not is_enabled() or message.id in _cancelled:
         return
 
@@ -147,7 +147,7 @@ async def queue_message(message: discord.Message, is_backlog: bool = False):
         # Attachments keep their ID when forwarded, so the same one is never downloaded twice
         for attachment in part.attachments:
             context = "attachment" if part is message else "forward"
-            await _queue(context, message.id, message.author.id, f"attachment:{attachment.id}", attachment.url, attachment.filename, guild_id, message.channel.id, attachment.id, attachment.size, attachment.content_type, is_scanned, is_backlog)
+            await _queue(context, message.id, message.author.id, f"attachment:{attachment.id}", attachment.url, attachment.filename, guild_id, message.channel.id, attachment.id, attachment.size, attachment.content_type, is_scanned, is_backlog, is_offline)
 
         for sticker in part.stickers:
             await _queue("sticker", message.id, message.author.id, f"sticker:{sticker.id}", sticker.url, f"{sticker.name}.{sticker.format.file_extension}", guild_id, message.channel.id, sticker.id)
@@ -162,7 +162,7 @@ async def queue_message(message: discord.Message, is_backlog: bool = False):
         for url, proxy_url in _find_embedded_media(part):
             # Discord's own links have a signature that changes, so leave it out when checking if it's already saved
             source = url.split("?")[0] if _is_discord_url(url) else url
-            await _queue("embed", message.id, message.author.id, f"embed:{source}", proxy_url, unquote(PurePosixPath(urlsplit(url).path).name) or "embed", guild_id, message.channel.id, is_scanned=is_scanned, is_backlog=is_backlog)
+            await _queue("embed", message.id, message.author.id, f"embed:{source}", proxy_url, unquote(PurePosixPath(urlsplit(url).path).name) or "embed", guild_id, message.channel.id, is_scanned=is_scanned, is_backlog=is_backlog, is_offline=is_offline)
 
 # Queues a custom emoji, which only has to be saved once no matter who uses it
 async def queue_emoji(emoji_id: int, name: str, animated: bool):
@@ -406,7 +406,7 @@ async def _queue_avatar(context: str, user_id: int, avatar: discord.Asset, guild
     await _queue(context, user_id, user_id, f"{context}:{user_id}:{avatar.key}", url, f"{avatar.key}.{extension}", guild_id)
 
 # Adds a file to the queue, with the source used to tell if it has already been saved from somewhere else
-async def _queue(context: str, reference_id: int, user_id: int, source: str, url: str, filename: str, guild_id: int = None, channel_id: int = None, source_id: int = None, size: int = None, content_type: str = None, is_scanned: bool = False, is_backlog: bool = False):
+async def _queue(context: str, reference_id: int, user_id: int, source: str, url: str, filename: str, guild_id: int = None, channel_id: int = None, source_id: int = None, size: int = None, content_type: str = None, is_scanned: bool = False, is_backlog: bool = False, is_offline: bool = False):
     if not _is_discord_url(url):
         return
 
@@ -414,8 +414,8 @@ async def _queue(context: str, reference_id: int, user_id: int, source: str, url
     is_scanned = is_scanned and (content_type or "image/").startswith("image/") and (size or 0) <= scanner.MAX_FILE_SIZE
 
     await save("""
-        INSERT INTO media_history (event_uuid, user_id, guild_id, channel_id, context, reference_id, source_key, source_id, source_url, original_filename, size, content_type, status, scan_status, is_backlog, timestamp)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s)
+        INSERT INTO media_history (event_uuid, user_id, guild_id, channel_id, context, reference_id, source_key, source_id, source_url, original_filename, size, content_type, status, scan_status, is_backlog, is_offline, timestamp)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE event_uuid = event_uuid
     """, (
         str(uuid.uuid4()),
@@ -432,6 +432,7 @@ async def _queue(context: str, reference_id: int, user_id: int, source: str, url
         content_type[:100] if content_type else None,
         "pending" if is_scanned else "none",
         is_backlog,
+        is_offline,
         utc_now(),
     ))
     _wake_workers()

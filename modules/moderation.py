@@ -35,7 +35,7 @@ from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, is_admin
-from utilities.interactions import ReportButton, ReviewButton
+from utilities.interactions import OfflineButton, ReportButton, ReviewButton
 from utilities.logs import get_guild_id, is_log_channel
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
@@ -56,7 +56,7 @@ class Moderation(commands.Cog):
     # Starts scanning images when cog starts
     async def cog_load(self):
         # Keeps the buttons on old reports working after a restart
-        self.bot.add_dynamic_items(ReportButton, ReviewButton)
+        self.bot.add_dynamic_items(ReportButton, ReviewButton, OfflineButton)
         await start(self.bot)
 
     async def cog_unload(self):
