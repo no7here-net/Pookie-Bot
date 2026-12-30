@@ -817,6 +817,9 @@ class Logs(commands.Cog):
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
                         if await self._log_message(message):
                             count += 1
+                except (discord.Forbidden, discord.NotFound) as e:
+                    # Trying again won't help, and would mean starting from the same message forever
+                    Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
                 except Exception as e:
                     failed = True
                     Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again next time the bot connects. Check log.", str(e))
