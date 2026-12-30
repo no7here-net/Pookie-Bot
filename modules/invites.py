@@ -26,7 +26,7 @@ from discord.ext import commands, tasks
 from utilities.config import config, get_guild_config
 from utilities.embeds import Embeds
 from utilities.output import Logger
-from utilities.helpers import fetch_username
+from utilities.helpers import fetch_username, is_admin
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending
 from utilities.database import is_quarantined, clear_pending, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
@@ -108,6 +108,22 @@ class Invites(commands.Cog):
                 return
 
         elif action == "remove":
+            join_state = await fetch_join_state(interaction.guild.id, user.id)
+
+            if not join_state.get("success"):
+                embed = Embeds.error("Couldn't check who pre-verified this user right now. Try again shortly.")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
+            preverified_by_id = join_state.get("preverified_by_id")
+
+            # Require bot admin / user ban perms to undo someone else's pre-verification
+            if preverified_by_id and preverified_by_id != interaction.user.id and not (interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)):
+                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to remove pre-verification for \"{user.name}\" (ID: {user.id}) but was blocked as someone else added it.")
+                embed = Embeds.error("You can only remove users you pre-verified yourself.")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
             # Just remove from pre_verified list
             result = await preverify_logic(self.bot, action, interaction.guild.id, user.id, interaction.user.id)
             if not result.get("success"):
