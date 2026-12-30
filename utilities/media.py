@@ -281,7 +281,7 @@ async def release_file(file_hash: str):
     if await fetch_rows("SELECT 1 FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,)):
         return
 
-    if scanner.is_enabled() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status = 'pending' LIMIT 1", (file_hash,)):
+    if scanner.is_enabled() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (file_hash,)):
         return
 
     _remove_from_cache(file_hash)
@@ -794,7 +794,7 @@ async def _clean_cache():
     waiting = {row[0] for row in await fetch_rows("SELECT file_hash FROM media_files WHERE status = 'cached'")}
 
     if scanner.is_enabled():
-        waiting.update(row[0] for row in await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status = 'pending' AND file_hash IS NOT NULL"))
+        waiting.update(row[0] for row in await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading') AND file_hash IS NOT NULL"))
 
     for name in os.listdir("media_cache"):
         if name in waiting:

@@ -49,7 +49,7 @@
         - [x] Message speed & duplicates
         - [x] AutoMod rules
         - [x] Image matching
-        - [ ] Text in images
+        - [x] Text in images
         - [ ] Reports through DMs
 - [x] Stats
     - [x] Message logging

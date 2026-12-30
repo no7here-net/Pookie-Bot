@@ -415,6 +415,13 @@ async def _upgrade_tables(cur):
                 ADD KEY IF NOT EXISTS file_lookup (file_hash),
                 ADD KEY IF NOT EXISTS user_media (user_id)
         """)
+
+        # Images - text is only kept if there's something suspicious in it
+        await cur.execute("""
+            ALTER TABLE image_scans
+                ADD COLUMN IF NOT EXISTS text MEDIUMTEXT CHARACTER SET utf8mb4 AFTER dhash,
+                ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE AFTER text
+        """)
     finally:
         # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
         await cur.execute("SET time_zone = @@GLOBAL.time_zone")

@@ -18,7 +18,7 @@
 
 # Handles spotting compromised accounts & cleaning up after them
 # - Comparing messages to what else someone has just sent
-# - Scanning images & comparing them to known scams
+# - Scanning images, comparing them to known scams & reading the text in them
 # - Quarantining the account & deleting what it sent
 
 import asyncio
@@ -37,7 +37,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, import_scams, learn_images
+from utilities.scams import find_scam_image, import_scams, learn_images, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -198,63 +198,79 @@ async def _run_worker(bot: discord.Client):
 # Lets go of every image that was waiting, as nothing is going to scan them
 async def _skip_images():
     try:
-        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status = 'pending' AND file_hash IS NOT NULL")
-        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status = 'pending'")
+        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading') AND file_hash IS NOT NULL")
+        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading')")
 
         for row in rows:
             await media.release_file(row[0])
     except Exception as e:
         Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
 
-# Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one
+# Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         LEFT JOIN image_scans s ON s.file_hash = h.file_hash
-        WHERE h.scan_status = 'pending' AND h.status != 'pending'
-        ORDER BY h.timestamp DESC
+        WHERE h.scan_status IN ('pending', 'reading') AND h.status != 'pending'
+        ORDER BY h.scan_status = 'pending' DESC, h.timestamp DESC
         LIMIT 1
     """)
 
     if not rows:
         return False
 
-    event_uuid, status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash = rows[0]
-    scan_status = "done" if file_hash else "skipped"
+    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read = rows[0]
+    is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
+    next_status = "done" if file_hash else "skipped"
+    reason = None
 
-    # The exact same file doesn't have to be opened, and neither does anything that was scanned before
-    if status == "done" and not is_scanned and not find_scam_image(file_hash) and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE:
-        try:
+    try:
+        if scan_status == "reading":
+            # There's no need to read the rest of a message once it has been dealt with
+            if is_image and not is_read and scanner.can_read() and message_id not in _handled:
+                await _read_file(file_hash)
+
+        # The exact same file doesn't have to be opened, and neither does anything that was scanned before
+        elif is_image and not is_scanned and not find_scam_image(file_hash):
             phash, dhash = await _scan_file(file_hash)
-            _failures.pop(file_hash, None)
-        except Exception as e:
-            _failures[file_hash] = _failures.get(file_hash, 0) + 1
 
-            if _failures[file_hash] < 3:
-                raise
+        _failures.pop(file_hash, None)
+    except Exception as e:
+        _failures[file_hash] = _failures.get(file_hash, 0) + 1
 
-            # Give up, as it would be kept in the cache forever
-            _failures.pop(file_hash)
-            scan_status = "failed"
-            Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", str(e) or type(e).__name__, task=True)
+        if _failures[file_hash] < 3:
+            raise
 
-    await run_query("UPDATE media_history SET scan_status = %s WHERE event_uuid = %s", (scan_status, event_uuid,))
+        # Give up, as it would be kept in the cache forever
+        _failures.pop(file_hash)
+        next_status = "failed"
+        Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", str(e) or type(e).__name__, task=True)
 
-    if not file_hash:
-        return True
+    if next_status == "done" and scan_status == "reading":
+        reason = await _check_text(message_id)
+    elif next_status == "done":
+        name = find_scam_image(file_hash, phash, dhash)
 
-    await media.release_file(file_hash)
-    name = find_scam_image(file_hash, phash, dhash)
+        if name:
+            reason = f"Sent a known scam image ({name})."
+        elif phash is not None and scanner.can_read():
+            next_status = "reading"
+
+    await run_query("UPDATE media_history SET scan_status = %s WHERE event_uuid = %s", (next_status, event_uuid,))
+
+    if file_hash and next_status != "reading":
+        await media.release_file(file_hash)
+
     guild = bot.get_guild(guild_id)
 
-    if name and guild and message_id not in _handled:
+    if reason and guild and message_id not in _handled:
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
 
         # Carry on scanning in the meantime, as cleaning up takes a few seconds
-        response = asyncio.create_task(respond(guild, user_id, username, f"Sent a known scam image ({name}).", {message_id: channel_id}))
+        response = asyncio.create_task(respond(guild, user_id, username, reason, {message_id: channel_id}))
         _responses.add(response)
         response.add_done_callback(_responses.discard)
 
@@ -268,6 +284,22 @@ async def _scan_file(file_hash: str) -> tuple:
     await run_query("INSERT INTO image_scans (file_hash, phash, dhash, scanned_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE file_hash = file_hash", (file_hash, phash, dhash, utc_now(),))
 
     return phash, dhash
+
+# Reads the text in a file, only saving it if there's something suspicious in it
+async def _read_file(file_hash: str):
+    text = await scanner.read_text(await media.fetch_file(file_hash))
+    score, _ = score_text(text)
+    await run_query("UPDATE image_scans SET text = %s, is_read = TRUE WHERE file_hash = %s", (text if score else None, file_hash,))
+
+# Adds up the text from every image in a message, returning why it looks like a scam or None if it doesn't
+async def _check_text(message_id: int) -> str | None:
+    rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
+    score, phrases = score_text("\n".join(row[1] for row in rows))
+
+    if score < ((config.get("antiscam") or {}).get("text_score") or 8):
+        return None
+
+    return f"Sent images with text from known scams ({score} points): {", ".join(f"\"{phrase}\"" for phrase in phrases[:4])}."
 
 # Fetch everything someone has sent recently, oldest first
 def _get_recent(guild_id: int, user_id: int) -> list:
