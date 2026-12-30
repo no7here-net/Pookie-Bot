@@ -36,7 +36,7 @@ from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, is_admin
 from utilities.interactions import ReportButton, ReviewButton
-from utilities.logs import get_guild_id
+from utilities.logs import get_guild_id, is_log_channel
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.database import is_quarantined
@@ -265,8 +265,8 @@ class Moderation(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        # Bots & webhooks aren't anyone's account
-        if message.author.bot or message.webhook_id:
+        # There's no reason for the bot to check itself
+        if message.author.id == self.bot.user.id:
             return
 
         # Forwarding something to the bot might be a report, anything else in DMs is ignored
@@ -275,13 +275,15 @@ class Moderation(commands.Cog):
                 await ask_report(self.bot, message)
             return
 
-        if not message.guild or not get_guild_config(message.guild.id):
+        if not message.guild or not get_guild_config(message.guild.id) or is_log_channel(message.channel):
             return
 
         result = check_message(message)
 
         if result:
-            await respond(message.guild, message.author.id, message.author.name, result.get("reason"), result.get("messages"))
+            # Webhooks & some apps aren't in the server
+            can_quarantine = not message.author.bot or bool(message.guild.get_member(message.author.id))
+            await respond(message.guild, message.author.id, message.author.name, result.get("reason"), result.get("messages"), can_quarantine)
 
     # Runs once for everything a rule does, so blocking a message & timing someone out are two separate events
     @commands.Cog.listener()
@@ -289,6 +291,9 @@ class Moderation(commands.Cog):
         rules = (config.get("antiscam") or {}).get("automod_rules") or []
 
         if execution.rule_id not in rules or not get_guild_config(execution.guild_id):
+            return
+
+        if execution.user_id == self.bot.user.id or (execution.channel and is_log_channel(execution.channel)):
             return
 
         username = execution.member.name if execution.member else await fetch_username(self.bot, execution.user_id)
