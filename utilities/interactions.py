@@ -418,7 +418,15 @@ async def send_media(interaction: discord.Interaction, kind: str, reference_id: 
     description = f"Links stop working <t:{int(time.time() + 300)}:R>.\n"
     files = []
 
+    attached_size = 0
+
     for count, entry in enumerate(entries):
+        # Checked before anything is opened, as it wouldn't be shown
+        if count >= 10:
+            description += f"\n...and {len(entries) - count} more."
+            break
+
+        file = None
         name = discord.utils.escape_markdown(entry.get("filename")[:80])
         file_hash = entry.get("file_hash")
         size = entry.get("size") or 0
@@ -433,9 +441,9 @@ async def send_media(interaction: discord.Interaction, kind: str, reference_id: 
             elif entry.get("status") == "done" and entry.get("file_status") == "cached":
                 path = media.get_cached_file(file_hash)
 
-                # It isn't in Backblaze yet, so attach it instead if it's small enough
-                if path and size <= interaction.guild.filesize_limit:
-                    files.append(discord.File(path, filename=entry.get("filename")))
+                # It isn't in Backblaze yet, so attach it instead if there's enough room along with the others
+                if path and attached_size + size <= interaction.guild.filesize_limit:
+                    file = discord.File(path, filename=entry.get("filename"))
                     line = f"**{name}** - attached, as it's still being uploaded."
                 else:
                     line = f"**{name}** - still being uploaded, try again shortly."
@@ -446,14 +454,20 @@ async def send_media(interaction: discord.Interaction, kind: str, reference_id: 
             line = f"**{name}** - couldn't be opened right now."
 
         # Links are long, so cap the output to stop it overflowing the embed description limit
-        if count >= 10 or len(description) + len(line) > 3900:
+        if len(description) + len(line) > 3900:
+            if file:
+                file.close()
             description += f"\n...and {len(entries) - count} more."
             break
+
+        if file:
+            files.append(file)
+            attached_size += size
         description += f"\n{line}"
 
     Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) viewed saved media (ID: {reference_id}).")
     embed = Embeds.info(description)
-    await interaction.followup.send(embed=embed, files=files[:10], ephemeral=True)
+    await interaction.followup.send(embed=embed, files=files, ephemeral=True)
 
 # Button for a page of wrapped, a user ID of 0 is the whole server
 class WrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrapped:(?P<year>\d+):(?P<user_id>\d+):(?P<page>\w+)"):
