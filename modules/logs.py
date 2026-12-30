@@ -818,11 +818,18 @@ class Logs(commands.Cog):
                 skipped = {}
                 Logger.warning("Failed to fetch channels that were skipped before. They will be tried again next time the bot connects. Check log.", str(e))
 
-            for channel in await self._get_channels(after.id):
+            for channel in await self._get_channels(after.id, skipped):
+                # Go back to when it was first skipped, as nothing sent since then has been seen
+                start = discord.Object(id=min(after.id, skipped.get(channel.id, after.id)))
+
                 try:
-                    async for message in channel.history(limit=None, after=after, oldest_first=True):
+                    async for message in channel.history(limit=None, after=start, oldest_first=True):
                         if await self._log_message(message):
                             count += 1
+
+                    if channel.id in skipped:
+                        await logs.clear_state(f"skipped_{channel.id}")
+                        Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on everything since it was first skipped.")
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying everything again won't help, and would mean starting from the same message forever
                     if channel.id not in skipped:
@@ -854,8 +861,8 @@ class Logs(commands.Cog):
 
         return permissions.view_channel and permissions.read_message_history
 
-    # Fetch every channel that has messages newer than a certain one
-    async def _get_channels(self, message_id: int) -> list:
+    # Fetch every channel that has messages newer than a certain one, along with any that were skipped before
+    async def _get_channels(self, message_id: int, skipped: dict) -> list:
         channels = []
 
         for server_config in config.get("servers") or []:
@@ -869,7 +876,7 @@ class Logs(commands.Cog):
                     continue
 
                 # Include any the bot can't read even if there's nothing new, so it's known where to start from if that changes
-                if (channel.last_message_id and channel.last_message_id > message_id) or not self._is_readable(channel):
+                if (channel.last_message_id and channel.last_message_id > message_id) or channel.id in skipped or not self._is_readable(channel):
                     channels.append(channel)
 
         try:
