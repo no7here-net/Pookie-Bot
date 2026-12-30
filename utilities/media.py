@@ -26,6 +26,7 @@ import aiohttp
 import aiomysql
 import discord
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import os
@@ -632,7 +633,9 @@ async def _finish_download(item: dict, file_hash: str, size: int = None, content
                 await cur.execute("UPDATE media_history SET file_hash = %s, status = %s, error = NULL WHERE event_uuid = %s", (file_hash, "blocked" if file_status == "purged" else "done", event_uuid,))
                 await conn.commit()
             except BaseException:
-                await conn.rollback()
+                # The connection is already closed if this was cancelled. An error from that would replace the cancellation, and the worker would never stop
+                with contextlib.suppress(Exception):
+                    await conn.rollback()
                 raise
 
     _wake_workers()
