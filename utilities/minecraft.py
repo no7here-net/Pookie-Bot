@@ -80,6 +80,19 @@ class ThreadSafeMCRcon(MCRcon):
         self.socket.connect((self.host, self.port))
         self._send(3, self.password)
 
+    # Reading from a closed connection returns nothing straight away, so mcrcon's own version would never stop trying
+    def _read(self, length: int) -> bytes:
+        data = b""
+
+        while len(data) < length:
+            received = self.socket.recv(length - len(data))
+
+            if not received:
+                raise ConnectionError("The server closed the connection.")
+            data += received
+
+        return data
+
 # Check Minecraft host(s)
 async def check_rcon(task: bool = False) -> dict:
     # Fetch Minecraft server list from config
