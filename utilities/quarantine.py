@@ -71,7 +71,7 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
     }
 
 # Lets an account back into the server, which includes verifying it as that's what quarantining took away
-async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int) -> dict:
+async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int, is_mistake: bool = False) -> dict:
     try:
         # A rowcount of 0 means there was nothing to delete
         if await run_query("DELETE FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,)) == 0:
@@ -89,7 +89,7 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
             "error": "Unknown error occurred whilst interacting with the database."
         }
 
-    await log_action(guild.id, user_id, released_by_id, "unquarantine", "Released from quarantine.")
+    await log_action(guild.id, user_id, released_by_id, "unquarantine", "Quarantined by mistake." if is_mistake else "Released from quarantine.")
 
     member = guild.get_member(user_id)
     failed = []
@@ -105,11 +105,12 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         if _get_verified_role(guild) not in member.roles and not await verify_member(member):
             failed.append("verify them")
 
-    # They would be quarantined again for sending the same thing otherwise
+    # What they sent is still a scam if they've just got their account back, so only forget it if there never was one
     try:
-        await forget_images(guild.id, user_id)
+        if is_mistake:
+            await forget_images(guild.id, user_id)
     except Exception as e:
-        failed.append("forget the images they sent")
+        failed.append("forget the images learnt from them")
         Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but the scam images learnt from them could not be removed. Check log.", str(e))
 
     return {

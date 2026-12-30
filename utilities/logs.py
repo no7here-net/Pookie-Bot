@@ -327,6 +327,15 @@ async def fetch_state(name: str) -> str | None:
 
     return rows[0][0] if rows else None
 
+# Fetch the ID & channel of every message someone has sent since a certain time, besides any that were already deleted
+async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.datetime) -> tuple:
+    return await fetch_rows("""
+        SELECT m.message_id, m.channel_id
+        FROM message_logs m
+        LEFT JOIN message_logs d ON d.message_id = m.message_id AND d.action = 'delete'
+        WHERE m.guild_id = %s AND m.user_id = %s AND m.action = 'create' AND m.timestamp >= %s AND d.message_id IS NULL
+    """, (guild_id, user_id, since,))
+
 # Permanently deletes everything saved about someone, besides moderation logs
 async def delete_user_logs(user_id: int) -> int:
     # The bot's side of their DMs is about them too
