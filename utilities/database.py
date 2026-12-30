@@ -328,6 +328,20 @@ async def init_db():
                         )
                     """)
 
+                    # 18. Scam Images (user_id is who sent it so it can be forgotten if it was a mistake, both IDs are 0 for ones that came with the bot)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS scam_images (
+                            file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                            guild_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            phash BIGINT UNSIGNED NOT NULL,
+                            dhash BIGINT UNSIGNED NOT NULL,
+                            name VARCHAR(100) NOT NULL,
+                            added_at DATETIME(3) NOT NULL,
+                            PRIMARY KEY (file_hash, guild_id, user_id)
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))

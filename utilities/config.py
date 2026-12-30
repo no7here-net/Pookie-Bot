@@ -50,6 +50,14 @@ def _validate_numeric(new_config: dict) -> str | None:
     for key in ("cache_limit_mb", "min_free_disk_mb", "large_file_mb"):
         checks.append((f"media.{key}", media.get(key)))
 
+    quarantine = new_config.get("quarantine") or {}
+    checks.append(("quarantine.timeout_days", quarantine.get("timeout_days")))
+
+    antiscam = new_config.get("antiscam") or {}
+
+    for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "image_distance"):
+        checks.append((f"antiscam.{key}", antiscam.get(key)))
+
     wrapped = new_config.get("wrapped") or {}
 
     for key in ("first_year", "cache_minutes"):
