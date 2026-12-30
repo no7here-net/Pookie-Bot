@@ -248,7 +248,7 @@ class Logs(commands.Cog):
         message = payload.message
         guild_id = logs.get_guild_id(message)
 
-        if not logs.is_logged(guild_id, message.channel.id):
+        if not self._is_logged(guild_id, message.channel.id):
             return
 
         # Link previews usually arrive as an edit, anything already saved is ignored
@@ -289,7 +289,7 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
-        if not logs.is_logged(payload.guild_id, payload.channel_id):
+        if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
         message = await self._log_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
@@ -310,7 +310,7 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
-        if not logs.is_logged(payload.guild_id, payload.channel_id):
+        if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
         cached = {message.id: message for message in payload.cached_messages}
@@ -536,7 +536,7 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
-        if not logs.is_logged(payload.guild_id, payload.channel_id):
+        if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
         # Custom emojis that have since been deleted don't have a name
@@ -548,29 +548,29 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_reaction(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.emoji.name or "unknown", payload.emoji.id, payload.burst, "remove")
 
     # Every reaction was removed from a message at once, Discord doesn't say who did it
     @commands.Cog.listener()
     async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_reaction(payload.message_id, payload.guild_id, payload.channel_id, 0, "", None, False, "clear")
 
     # Every reaction with one emoji was removed from a message at once
     @commands.Cog.listener()
     async def on_raw_reaction_clear_emoji(self, payload: discord.RawReactionClearEmojiEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_reaction(payload.message_id, payload.guild_id, payload.channel_id, 0, payload.emoji.name or "unknown", payload.emoji.id, False, "clear_emoji")
 
     @commands.Cog.listener()
     async def on_raw_poll_vote_add(self, payload: discord.RawPollVoteActionEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_vote(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.answer_id, "add")
 
     @commands.Cog.listener()
     async def on_raw_poll_vote_remove(self, payload: discord.RawPollVoteActionEvent):
-        if logs.is_logged(payload.guild_id, payload.channel_id):
+        if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_vote(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.answer_id, "remove")
 
     # ========
@@ -666,11 +666,18 @@ class Logs(commands.Cog):
             if viewers:
                 Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) can be seen by {len(viewers)} people who aren't bot admins: {", ".join(viewers[:5])}{"..." if len(viewers) > 5 else ""}")
 
+    # Check if something in a channel should be logged, ignoring threads in the log channels along with the channels themselves
+    def _is_logged(self, guild_id: int | None, channel_id: int) -> bool:
+        guild = self.bot.get_guild(guild_id) if guild_id else None
+        thread = guild.get_thread(channel_id) if guild else None
+
+        return logs.is_logged(guild_id, channel_id) and (not thread or logs.is_logged(guild_id, thread.parent_id))
+
     # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from
     async def _log_message(self, message: discord.Message, is_backlog: bool = False) -> bool:
         guild_id = logs.get_guild_id(message)
 
-        if not logs.is_logged(guild_id, message.channel.id) or not await logs.save_message(message):
+        if not self._is_logged(guild_id, message.channel.id) or not await logs.save_message(message):
             return False
 
         await media.queue_message(message, is_backlog)
@@ -944,7 +951,7 @@ class Logs(commands.Cog):
                 continue
 
             for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads]:
-                if not logs.is_logged(guild.id, channel.id):
+                if not self._is_logged(guild.id, channel.id):
                     continue
 
                 # Threads can be read by anyone who can read the channel they're in
@@ -958,7 +965,7 @@ class Logs(commands.Cog):
 
             # Threads could have been archived before the bot came back, and Discord only sends the active ones
             for channel in [*guild.text_channels, *guild.forums]:
-                if channel.id in skipped or not self._is_readable(channel):
+                if not logs.is_logged(guild.id, channel.id) or channel.id in skipped or not self._is_readable(channel):
                     continue
 
                 try:
