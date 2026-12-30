@@ -158,8 +158,8 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or score >= _get_text_limit()
     }
 
-# Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from
-async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None):
+# Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from. Webhooks & apps that aren't in the server can't be quarantined, so only their messages are dealt with
+async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None, can_quarantine: bool = True):
     if (guild.id, user_id) in _responding:
         _responding[(guild.id, user_id)].update(messages or {})
         return
@@ -168,10 +168,9 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
 
     try:
         # Neither has to wait for the other, and both need to happen as soon as possible
-        result, removed = await asyncio.gather(
-            quarantine_user(guild, user_id, username, guild.me.id, f"Compromised account: {reason}"),
-            _clean_up(guild, user_id)
-        )
+        tasks = [quarantine_user(guild, user_id, username, guild.me.id, f"Compromised account: {reason}")] if can_quarantine else []
+        *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id))
+        failed = results[0].get("failed") if results else []
 
         learnt = 0
         evidence_id = removed.get("evidence_id")
@@ -183,18 +182,23 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
             except Exception as e:
                 Logger.warning(f"Failed to learn the images sent by a compromised account (ID: {user_id}). Check log.", str(e))
 
-        Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
-        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": result.get("failed"), "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt})
+        if can_quarantine:
+            Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
+            embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
+        else:
+            Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
+            embed = Embeds.warning(f"Messages from an app or webhook (ID: {user_id}) were deleted, as they look like a scam. It couldn't be quarantined, as it isn't in the server.")
 
-        embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
+        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt})
+
         embed.add_field(name="Reason", value=reason, inline=False)
         embed.add_field(name="Deleted", value=f"{removed.get("count")} message(s) from {len(removed.get("channels"))} channel(s)", inline=False)
 
         if learnt:
             embed.add_field(name="Learnt", value=f"{learnt} new image(s), which will be recognised from now on", inline=False)
 
-        if result.get("failed") or removed.get("failed"):
-            failed = [*result.get("failed"), *([f"delete {removed.get("failed")} message(s)"] if removed.get("failed") else [])]
+        if failed or removed.get("failed"):
+            failed = [*failed, *([f"delete {removed.get("failed")} message(s)"] if removed.get("failed") else [])]
             embed.add_field(name="Couldn't", value="\n".join(failed), inline=False)
 
         embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
@@ -251,7 +255,8 @@ async def _skip_images():
 # Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
+            EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE)
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         LEFT JOIN image_scans s ON s.file_hash = h.file_hash
@@ -263,7 +268,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     if not rows:
         return False
 
-    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog = rows[0]
+    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot = rows[0]
     is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
     next_status = "done" if file_hash else "skipped"
     reason = None
@@ -319,7 +324,7 @@ async def _scan_next(bot: discord.Client) -> bool:
         username = member.name if member else await fetch_username(bot, user_id)
 
         # Carry on scanning in the meantime, as cleaning up takes a few seconds
-        _start_response(respond(guild, user_id, username, reason, {message_id: channel_id}))
+        _start_response(respond(guild, user_id, username, reason, {message_id: channel_id}, bool(member) or not is_bot))
 
     return True
 
@@ -379,9 +384,9 @@ def _get_text_limit() -> int:
 def _get_recent(guild_id: int, user_id: int) -> list:
     return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id]
 
-# Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
+# Forwarding can send to several channels at once & so can bots, and Discord sends a message on someone's behalf when they start a thread or pin something
 def _is_comparable(message: discord.Message) -> bool:
-    return not message.message_snapshots and not message.is_system()
+    return not message.author.bot and not message.message_snapshots and not message.is_system()
 
 # Fetch how many milliseconds apart two messages were sent, as the bot can receive several at once after a delay
 def _get_gap(message: discord.Message, other: discord.Message) -> int:

@@ -102,7 +102,8 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
             failed.append("remove their timeout")
             Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but their timeout could not be removed. Check log.", str(e))
 
-        if _get_verified_role(guild) not in member.roles and not await verify_member(member):
+        # Bots don't go through verification, so they never had the role to begin with
+        if not member.bot and _get_verified_role(guild) not in member.roles and not await verify_member(member):
             failed.append("verify them")
 
     # What they sent is still a scam if they've just got their account back, so only forget it if there never was one

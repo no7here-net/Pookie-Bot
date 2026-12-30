@@ -265,8 +265,8 @@ class Moderation(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        # Bots & webhooks aren't anyone's account
-        if message.author.bot or message.webhook_id:
+        # There's no reason for the bot to check itself
+        if message.author.id == self.bot.user.id:
             return
 
         # Forwarding something to the bot might be a report, anything else in DMs is ignored

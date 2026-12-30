@@ -140,8 +140,8 @@ async def queue_message(message: discord.Message, is_backlog: bool = False):
 
     guild_id = get_guild_id(message)
 
-    # Bots & webhooks aren't anyone's account, and DMs can't be moderated
-    is_scanned = scanner.is_enabled() and bool(guild_id) and not message.author.bot and not message.webhook_id
+    # DMs can't be moderated, and there's no reason for the bot to check itself
+    is_scanned = scanner.is_enabled() and bool(guild_id) and message.author.id != _bot.user.id
 
     for part in [message, *message.message_snapshots]:
         # Attachments keep their ID when forwarded, so the same one is never downloaded twice
