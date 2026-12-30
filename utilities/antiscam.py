@@ -100,7 +100,8 @@ def check_message(message: discord.Message) -> dict | None:
     fingerprint = _get_fingerprint(message)
 
     # Short messages without anything attached could easily be the same by accident
-    is_short = not message.attachments and "@" not in message.content and len(message.content) < 10
+    has_text = "@" in message.content or len(message.content) >= 10
+    is_short = not message.attachments and not has_text
 
     # Nobody can switch channel & send something this quickly, and bots shouldn't unless someone asked them to
     burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
@@ -109,7 +110,7 @@ def check_message(message: discord.Message) -> dict | None:
     confidence = 80
 
     # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
-    if is_short or len({other.channel.id for other in matching}) < burst_limit:
+    if is_short or (not has_text and not _is_same_file(matching)) or len({other.channel.id for other in matching}) < burst_limit:
         matching = burst
         burst_limit += 1
         confidence = 70
@@ -130,6 +131,10 @@ def check_message(message: discord.Message) -> dict | None:
     channels = {other.channel.id for other in duplicates}
 
     duplicate_limit = antiscam.get("duplicate_channels") or 3
+
+    # Every screenshot from the same device has the same dimensions, so images without any text have to be in more channels too
+    if not has_text and not _is_same_file(duplicates):
+        duplicate_limit += 1
 
     if len(channels) >= duplicate_limit:
         return {
@@ -484,6 +489,10 @@ def _get_fingerprint(message: discord.Message) -> tuple:
     attachments = [(attachment.width, attachment.height) if attachment.width else attachment.filename for attachment in message.attachments]
 
     return " ".join(message.content.lower().split()), attachments
+
+# Check if messages all have the exact same files, rather than ones that only have the same dimensions
+def _is_same_file(messages: list) -> bool:
+    return len({tuple(attachment.size for attachment in message.attachments) for message in messages}) == 1
 
 # Deletes everything an account has sent recently, including anything that arrives whilst doing so
 async def _clean_up(guild: discord.Guild, user_id: int) -> dict:
