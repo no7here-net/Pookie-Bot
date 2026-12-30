@@ -17,20 +17,18 @@
 # ========================================================================
 
 # Handles scams reported by forwarding them to the bot's DMs
-# - Checking who is allowed to report
-# - Learning from anything that's clearly a scam & passing on the rest
+# - Asking if something was meant to be a report
+# - Learning from anything that's clearly a scam & asking bot admins about the rest
 
 import discord
 import time
 
 from collections import deque
 
-from utilities import media
-from utilities.antiscam import review_message
+from utilities import antiscam, interactions, media
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import is_admin
-from utilities.interactions import create_media_view, create_report_view
 from utilities.output import Logger
 from utilities.posts import post_log
 from utilities.scams import learn_images
@@ -38,49 +36,56 @@ from utilities.scams import learn_images
 # When everyone last reported something, to limit how often they can
 _report_times = {}
 
-# Checks a message that was forwarded to the bot, ignoring anyone who isn't verified
-async def handle_report(bot: discord.Client, message: discord.Message):
-    user = message.author
+# Asks someone if they meant to report what they forwarded to the bot, ignoring anyone who isn't verified
+async def ask_report(bot: discord.Client, message: discord.Message):
+    if not _find_guild(bot, message.author.id):
+        return
+
+    embed = Embeds.info("Are you reporting this as a scam?")
+    await message.reply(embed=embed, view=interactions.create_report_view(message.id))
+
+# Checks a message that someone reported & logs it, returning what to tell them
+async def check_report(bot: discord.Client, user: discord.User, message: discord.Message) -> discord.Embed:
     guild = _find_guild(bot, user.id)
 
+    # They might have been quarantined since they forwarded it
     if not guild:
-        return
+        return Embeds.error("You don't have permission to do that.")
 
-    if _is_limited(user.id):
-        embed = Embeds.error("You've sent a lot of reports. Try again in an hour.")
-        await message.reply(embed=embed)
-        return
+    retry_after = _get_retry_after(user.id)
+
+    if retry_after:
+        return Embeds.error(f"You've been rate limited. Try again <t:{int(time.time() + retry_after)}:R>.")
+
+    learnt = 0
 
     try:
-        # Reading the text in images can take a few seconds
-        async with message.channel.typing():
-            await media.wait_for_message(message, 30)
-            result = await review_message(message.id)
-            learnt = 0
+        await media.wait_for_message(message, 30)
+        result = await antiscam.review_message(message.id)
 
-            # Anyone could send a normal image by accident, so only trust bot admins unless something else says it's a scam
-            if result.get("images") and (result.get("is_scam") or is_admin(user.id)):
-                learnt = await learn_images(0, 0, message.id, f"reported by {user.name}")
+        # Anyone could report a normal image by accident, so only trust bot admins unless something else says it's a scam
+        if result.get("images") and (result.get("is_scam") or is_admin(user.id)):
+            learnt = await learn_images(0, 0, message.id, f"reported by {user.name}")
     except Exception as e:
         Logger.warning(f"\"{user.name}\" (ID: {user.id}) reported a message through DMs but it could not be checked (Message ID: {message.id}). Check log.", str(e) or type(e).__name__)
         result = {}
-        learnt = 0
+
+    view = interactions.create_media_view("message", message.id) if result.get("images") else None
 
     if learnt:
-        Logger.info(f"\"{user.name}\" (ID: {user.id}) reported a scam through DMs, and {learnt} image(s) were learnt from it.")
         log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs. {learnt} new image(s) will be recognised from now on.")
-        view = create_media_view("message", message.id)
-        embed = Embeds.success("Thanks! I didn't know about that one, and will recognise it from now on.")
+        embed = Embeds.success("Your report has been logged. This scam will be recognised from now on.")
     elif result.get("is_scam"):
-        # There's nothing new to say about it, so it doesn't need a log
-        embed = Embeds.success("Thanks! I already know about that one.")
-        await message.reply(embed=embed)
-        return
+        log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs that was already known.")
+        embed = Embeds.success("Your report has been logged. This scam is already recognised.")
+    elif result.get("images"):
+        log_embed = Embeds.warning(f"<@{user.id}> reported a message through DMs, but it doesn't match any known scams. Is it a scam?")
+        view = interactions.create_review_view(message.id)
+        embed = Embeds.success("Your report has been logged. It doesn't match any known scams, so it needs to be checked by a bot admin.")
     else:
-        Logger.info(f"\"{user.name}\" (ID: {user.id}) reported a message through DMs that doesn't match any known scams.")
-        log_embed = Embeds.warning(f"<@{user.id}> reported a message through DMs, but it doesn't match any known scams.")
-        view = create_report_view(message.id) if result.get("images") else None
-        embed = Embeds.info("Thanks! I'm not sure about that one, so I've passed it on.")
+        # There's nothing to learn from it, so there's nothing to ask
+        log_embed = Embeds.warning(f"<@{user.id}> reported a message through DMs, but there aren't any images in it that could be checked.")
+        embed = Embeds.success("Your report has been logged. There aren't any images in it that could be checked.")
 
     text = "\n".join(snapshot.content for snapshot in message.message_snapshots if snapshot.content)
 
@@ -89,8 +94,9 @@ async def handle_report(bot: discord.Client, message: discord.Message):
         log_embed.add_field(name="Message", value=f"```\n{text[:1000].replace("`", "'")}\n```", inline=False)
 
     log_embed.set_footer(text=f"Username: {user.name} | User ID: {user.id} | Message ID: {message.id}")
-    post_log("moderation", log_embed, guild.id, view=view)
-    await message.reply(embed=embed)
+    post_log("bot", log_embed, guild.id, view=view)
+
+    return embed
 
 # ================
 # INTERNAL HELPERS
@@ -107,14 +113,14 @@ def _find_guild(bot: discord.Client, user_id: int) -> discord.Guild | None:
 
     return None
 
-# Check if someone has already sent 10 reports in the last hour, counting this one if not
-def _is_limited(user_id: int) -> bool:
+# Fetch how many seconds until someone can report something else if they've already sent 10 in the last hour, or 0 if they can now
+def _get_retry_after(user_id: int) -> float:
     now = time.monotonic()
     times = _report_times.setdefault(user_id, deque(maxlen=10))
 
     if len(times) == 10 and now - times[0] < 3600:
-        return True
+        return 3600 - (now - times[0])
 
     times.append(now)
 
-    return False
+    return 0

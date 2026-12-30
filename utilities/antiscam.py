@@ -27,12 +27,11 @@ import discord
 
 from collections import deque
 
-from utilities import media, scanner
+from utilities import interactions, media, scanner
 from utilities.config import config
 from utilities.database import fetch_rows, run_query
 from utilities.embeds import Embeds
 from utilities.helpers import fetch_username
-from utilities.interactions import create_media_view
 from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log
@@ -186,7 +185,7 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
             embed.add_field(name="Couldn't", value="\n".join(failed), inline=False)
 
         embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
-        post_log("moderation", embed, guild.id, view=create_media_view("message", evidence_id) if evidence_id else None)
+        post_log("moderation", embed, guild.id, view=interactions.create_media_view("message", evidence_id) if evidence_id else None)
     finally:
         _responding.pop((guild.id, user_id))
 

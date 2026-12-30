@@ -35,12 +35,12 @@ from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, is_admin
-from utilities.interactions import ReportButton
+from utilities.interactions import ReportButton, ReviewButton
 from utilities.logs import get_guild_id
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.database import is_quarantined
-from utilities.reports import handle_report
+from utilities.reports import ask_report
 from utilities.posts import shorten
 
 # Require bot admin for commands that change what counts as a scam
@@ -56,7 +56,7 @@ class Moderation(commands.Cog):
     # Starts scanning images when cog starts
     async def cog_load(self):
         # Keeps the buttons on old reports working after a restart
-        self.bot.add_dynamic_items(ReportButton)
+        self.bot.add_dynamic_items(ReportButton, ReviewButton)
         await start(self.bot)
 
     async def cog_unload(self):
@@ -269,10 +269,10 @@ class Moderation(commands.Cog):
         if message.author.bot or message.webhook_id:
             return
 
-        # Forwarding something to the bot reports it, anything else in DMs is ignored
+        # Forwarding something to the bot might be a report, anything else in DMs is ignored
         if not get_guild_id(message):
             if message.message_snapshots:
-                await handle_report(self.bot, message)
+                await ask_report(self.bot, message)
             return
 
         if not message.guild or not get_guild_config(message.guild.id):
