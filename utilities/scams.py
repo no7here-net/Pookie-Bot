@@ -89,9 +89,9 @@ def score_text(text: str) -> tuple:
 
 # Remembers the images in a message as scams once they've been scanned, returning how many were new. Both IDs are 0 if they didn't come from a compromised account
 async def learn_images(guild_id: int, user_id: int, message_id: int, name: str = "learnt from another compromised account") -> int:
-    # They're usually already done by now
-    for _ in range(20):
-        if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status = 'pending' AND status IN ('pending', 'done') LIMIT 1", (message_id,)):
+    # They're usually already done by now, but the text in someone else's image might have to be read first
+    for _ in range(60):
+        if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') AND status IN ('pending', 'done') LIMIT 1", (message_id,)):
             break
         await asyncio.sleep(0.25)
 

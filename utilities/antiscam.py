@@ -47,9 +47,6 @@ _responding = {}
 # Messages that have been dealt with, as each one can have several scam images in it
 _handled = deque(maxlen=1000)
 
-# Messages being checked for someone else, so nothing happens to whoever sent them
-_reviewing = set()
-
 # Task that scans images & what wakes it up, along with any responses it has started
 _worker = None
 _wake_event = asyncio.Event()
@@ -84,8 +81,8 @@ async def stop():
 
     await scanner.stop()
 
-# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam or None if it doesn't
-def check_message(message: discord.Message) -> str | None:
+# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam & which messages with attachments gave it away, or None if it doesn't
+def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
     cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
 
@@ -99,43 +96,58 @@ def check_message(message: discord.Message) -> str | None:
 
     messages = [other for other in _get_recent(message.guild.id, message.author.id) if _is_comparable(other)]
 
-    # Nobody can switch channel & send something this quickly
-    burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
-    channels = {other.channel.id for other in burst}
-
-    if len(channels) >= (antiscam.get("burst_channels") or 2):
-        return f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in burst)}ms."
+    burst_limit = antiscam.get("burst_channels") or 2
+    fingerprint = _get_fingerprint(message)
 
     # Short messages without anything attached could easily be the same by accident
-    if not message.attachments and "@" not in message.content and len(message.content) < 10:
+    is_short = not message.attachments and "@" not in message.content and len(message.content) < 10
+
+    # Nobody can switch channel & send something this quickly
+    burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
+    matching = [other for other in burst if _get_fingerprint(other) == fingerprint]
+
+    # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
+    if is_short or len({other.channel.id for other in matching}) < burst_limit:
+        matching = burst
+        burst_limit += 1
+
+    channels = {other.channel.id for other in matching}
+
+    if len(channels) >= burst_limit:
+        return {
+            "reason": f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in matching)}ms.",
+            "messages": {other.id: other.channel.id for other in matching if other.attachments}
+        }
+
+    if is_short:
         return None
 
-    fingerprint = _get_fingerprint(message)
     duplicates = [other for other in messages if _get_gap(message, other) <= (antiscam.get("duplicate_seconds") or 15) * 1000 and _get_fingerprint(other) == fingerprint]
     channels = {other.channel.id for other in duplicates}
 
     if len(channels) >= (antiscam.get("duplicate_channels") or 3):
-        return f"Sent the same message in {len(channels)} channels within {max(_get_gap(message, other) for other in duplicates) / 1000:.1f} seconds."
+        return {
+            "reason": f"Sent the same message in {len(channels)} channels within {max(_get_gap(message, other) for other in duplicates) / 1000:.1f} seconds.",
+            "messages": {other.id: other.channel.id for other in duplicates if other.attachments}
+        }
 
     return None
 
 # Scans every image saved from a message without doing anything to whoever sent it, returning what was found
 async def review_message(message_id: int) -> dict:
-    _reviewing.add(message_id)
-
-    try:
-        await run_query("UPDATE media_history SET scan_status = 'pending' WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed') AND status = 'done' AND scan_status NOT IN ('pending', 'reading')", (message_id,))
+    # Leave everything as it was if nothing is going to scan it, or it would still be waiting the next time the bot starts
+    if scanner.is_enabled():
+        # Saved with the image, as it could be scanned after giving up below or restarting
+        await run_query("UPDATE media_history SET is_review = TRUE, scan_status = IF(status = 'done', 'pending', scan_status) WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed')", (message_id,))
         _wake_event.set()
 
-        # Give up after a minute, as there could be a lot of others waiting
-        for _ in range(240):
-            if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
-                break
-            await asyncio.sleep(0.25)
+    # Give up after a minute, as there could be a lot of others waiting
+    for _ in range(240):
+        if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
+            break
+        await asyncio.sleep(0.25)
 
-        rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash, s.text FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status = 'done'", (message_id,))
-    finally:
-        _reviewing.discard(message_id)
+    rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash, s.text FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status = 'done'", (message_id,))
 
     known = [bool(find_scam_image(file_hash, phash, dhash)) for file_hash, phash, dhash, _ in rows]
     score, _ = score_text("\n".join(row[3] for row in rows if row[3]))
@@ -146,7 +158,7 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or score >= _get_text_limit()
     }
 
-# Quarantines a compromised account & deletes everything it sent recently, along with any other messages it's given
+# Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from
 async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None):
     if (guild.id, user_id) in _responding:
         _responding[(guild.id, user_id)].update(messages or {})
@@ -164,7 +176,8 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
         learnt = 0
         evidence_id = removed.get("evidence_id")
 
-        if evidence_id and scanner.is_enabled():
+        # Anything else could have been sent by the account's owner, and learning a normal image would quarantine the next person to send it
+        if evidence_id in _responding[(guild.id, user_id)] and scanner.is_enabled():
             try:
                 learnt = await learn_images(guild.id, user_id, evidence_id)
             except Exception as e:
@@ -238,7 +251,7 @@ async def _skip_images():
 # Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         LEFT JOIN image_scans s ON s.file_hash = h.file_hash
@@ -250,7 +263,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     if not rows:
         return False
 
-    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read = rows[0]
+    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review = rows[0]
     is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
     next_status = "done" if file_hash else "skipped"
     reason = None
@@ -294,7 +307,8 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     guild = bot.get_guild(guild_id)
 
-    if reason and guild and message_id not in _handled and message_id not in _reviewing:
+    # Nothing happens to whoever sent it if it was only being checked for someone else
+    if reason and guild and message_id not in _handled and not is_review:
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
 
@@ -360,8 +374,8 @@ async def _clean_up(guild: discord.Guild, user_id: int) -> dict:
     evidence_id = next(iter(extra), None)
     removed = {}
 
-    # Keep one message with attachments back, so they can be saved before Discord removes them
-    evidence = next((message for message in reversed(recent) if message.attachments), None)
+    # Keep one message with attachments back, so they can be saved before Discord removes them. Only use one that didn't give the account away if nothing else did
+    evidence = next((message for message in reversed(recent) if message.attachments and (message.id in extra or not extra)), None)
 
     if evidence:
         evidence_id = evidence.id

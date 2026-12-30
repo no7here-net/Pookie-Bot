@@ -278,10 +278,10 @@ class Moderation(commands.Cog):
         if not message.guild or not get_guild_config(message.guild.id):
             return
 
-        reason = check_message(message)
+        result = check_message(message)
 
-        if reason:
-            await respond(message.guild, message.author.id, message.author.name, reason)
+        if result:
+            await respond(message.guild, message.author.id, message.author.name, result.get("reason"), result.get("messages"))
 
     # Runs once for everything a rule does, so blocking a message & timing someone out are two separate events
     @commands.Cog.listener()
