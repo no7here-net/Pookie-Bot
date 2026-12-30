@@ -30,10 +30,14 @@ from utilities.helpers import fetch_username
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending
 from utilities.database import is_quarantined, clear_pending, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
+from utilities.logs import fetch_state, save_state
 
 class Invites(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+        # Members currently going through the gatekeeper, so nobody is put through it twice at once
+        self.joining = set()
 
         # Starts auto-sweeper when cog starts
         self.verify_sweeper.start()
@@ -145,102 +149,18 @@ class Invites(commands.Cog):
             Logger.info(f"\"{member.name}#{member.discriminator}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) as a bot, skipping gatekeeper.")
             return
 
-        # Match server in config
-        server_config = get_guild_config(member.guild.id)
+        key = (member.guild.id, member.id)
 
-        if not server_config:
-            Logger.warning(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) but the server is not in config.json, skipping gatekeeper.")
+        # The sweeper could have found them at the same moment they joined
+        if key in self.joining:
             return
 
-        # Find the joins channel
-        channel = await self._get_joins_channel(member.guild, server_config)
+        self.joining.add(key)
 
-        # Fetch quarantine state
-        quarantine = await is_quarantined(member.guild.id, member.id)
-
-        embed = None
-
-        if quarantine is None:
-            Logger.warning(f"\"{member.name}\" (ID: {member.id}) could not be checked against the quarantined list due to a database exception. Falling back to standard verification.")
-            embed = Embeds.warning(f"<@{member.id}> has joined the server but could not be checked against the quarantine list. If they are not quarantined, they require manual verification.")
-        elif quarantine:
-            Logger.info(f"\"{member.name}\" (ID: {member.id}) joined while quarantined. Ignoring verification flow.")
-            embed = Embeds.warning(f"Quarantined account <@{member.id}> has joined the server. They will remain unverified and ignored by the gatekeeper system.")
-
-        if embed and channel:
-            try:
-                await channel.send(embed=embed)
-            except Exception:
-                Logger.warning(f"Failed to send quarantine join warning for \"{member.name}\" (ID: {member.id}) in channel (ID: {channel.id}).")
-
-        # Only a confirmed quarantine halts the gatekeeper
-        if quarantine:
-            return
-
-        # Fetch pre-verification state & any leftover pending message from a previous join
-        join_state = await fetch_join_state(member.guild.id, member.id)
-
-        if not join_state.get("success"):
-            # Fail towards the gatekeeper: treat them as a normal joiner rather than letting them through
-            Logger.warning(f"\"{member.name}\" (ID: {member.id}) could not be checked against the pre-verified list due to a database exception. Falling back to standard verification.")
-
-        old_message_id = join_state.get("pending_message_id")
-
-        if not channel:
-            Logger.error(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) but the joins channel could not be found. The gatekeeper timer still applies, so they must be verified manually via role grant.")
-
-        # Pre-verified members skip the gate entirely
-        if join_state.get("preverified_by_id"):
-            # verify_member() handles role granting, database cleanup and its own logging
-            if await verify_member(member):
-                await self._announce_preverify(channel, member.id, join_state.get("preverified_by_id"), old_message_id)
-                return
-
-            # If granting the role fails, fall through to the standard flow so they are at least visible & pending
-            Logger.warning(f"\"{member.name}\" (ID: {member.id}) is pre-verified but could not be verified on join. Falling back to standard verification.")
-
-        # Standard flow: post the gatekeeper message with verification buttons
-        message_id = 0
-        message = None
-
-        if channel:
-            embed = Embeds.info(f"<@{member.id}> joined and is awaiting verification. Their account was created <t:{int(member.created_at.timestamp())}:R>. They will be banned <t:{int(time.time() + 86400)}:R> unless verified.\n\n**Only verify users if you know who they are.**")
-
-            try:
-                message = await channel.send(embed=embed, view=VerificationView())
-                message_id = message.id
-            except Exception:
-                Logger.warning(f"\"{member.name}\" (ID: {member.id}) joined but the verification message could not be sent to the joins channel (ID: {channel.id}).")
-
-        # Track them even if no message could be sent, so the 24 hour timer still applies. As message_id of 0 can never match a real message, so the buttons & sweeper edit safely don't
-        if not await register_pending(member.guild.id, member.id, message_id):
-            Logger.error(f"\"{member.name}\" (ID: {member.id}) joined but could not be added to pending verifications. The gatekeeper cannot track them. Manual verification or removal required.")
-
-            # Disarm the buttons, as they cannot work without a database entry
-            if message:
-                try:
-                    embed = Embeds.error(f"<@{member.id}> joined but couldn't be tracked due to a database error. Manual verification or removal required.")
-                    await message.edit(embed=embed, view=None)
-                except Exception:
-                    Logger.warning(f"\"{member.name}\" (ID: {member.id})'s join message could not be updated to reflect the tracking failure (Message ID: {message_id}).")
-            return
-
-        # Retire the previous join message if they rejoined whilst still pending, so only the newest buttons are live
-        if old_message_id and channel:
-            try:
-                old_message = await channel.fetch_message(old_message_id)
-
-                # Link straight to the live message so it can be found without scrolling
-                if message:
-                    embed = Embeds.info(f"<@{member.id}> rejoined before being verified. Verification moved to [a newer message]({message.jump_url}).")
-                else:
-                    embed = Embeds.info(f"<@{member.id}> rejoined before being verified, but a new verification message could not be posted. Manual verification or removal required.")
-
-                await old_message.edit(embed=embed, view=None)
-            except Exception:
-                Logger.warning(f"\"{member.name}\" (ID: {member.id}) rejoined but their previous join message could not be updated (Message ID: {old_message_id}).")
-
-        Logger.info(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) and is pending verification.")
+        try:
+            await self._process_join(member)
+        finally:
+            self.joining.discard(key)
 
     # Retires the gatekeeper message when a pending member leaves, so its buttons don't linger on someone who isn't here
     @commands.Cog.listener()
@@ -340,8 +260,18 @@ class Invites(commands.Cog):
                         channel = await self._get_joins_channel(guild, server_config)
                         await self._announce_preverify(channel, member.id, added_by_id, old_message_id, task=True)
 
+                # =====================
+                # PHASE 2: MISSED JOINS
+                # =====================
+
+                # Has to be before the ban sweep, as anyone who rejoined gets another 24 hours
+                try:
+                    await self._catch_up_joins(guild, server_config)
+                except Exception as e:
+                    Logger.warning(f"Failed to check for anyone who joined \"{guild.name}\" (ID: {guild.id}) whilst the bot was offline. It will be tried again next time. Check log.", str(e) or type(e).__name__, task=True)
+
             # ==================
-            # PHASE 2: BAN SWEEP
+            # PHASE 3: BAN SWEEP
             # ==================
 
             # Fetch everyone whose join_time was more than 24 hours ago, excluding anyone in pre-verified table
@@ -431,6 +361,150 @@ class Invites(commands.Cog):
     # ================
     # INTERNAL HELPERS
     # ================
+
+    # Puts a new member through the gatekeeper, or straight into the server if they're pre-verified
+    async def _process_join(self, member: discord.Member):
+        # Match server in config
+        server_config = get_guild_config(member.guild.id)
+
+        if not server_config:
+            Logger.warning(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) but the server is not in config.json, skipping gatekeeper.")
+            return
+
+        # Find the joins channel
+        channel = await self._get_joins_channel(member.guild, server_config)
+
+        # Fetch quarantine state
+        quarantine = await is_quarantined(member.guild.id, member.id)
+
+        embed = None
+
+        if quarantine is None:
+            Logger.warning(f"\"{member.name}\" (ID: {member.id}) could not be checked against the quarantined list due to a database exception. Falling back to standard verification.")
+            embed = Embeds.warning(f"<@{member.id}> has joined the server but could not be checked against the quarantine list. If they are not quarantined, they require manual verification.")
+        elif quarantine:
+            Logger.info(f"\"{member.name}\" (ID: {member.id}) joined while quarantined. Ignoring verification flow.")
+            embed = Embeds.warning(f"Quarantined account <@{member.id}> has joined the server. They will remain unverified and ignored by the gatekeeper system.")
+
+        if embed and channel:
+            try:
+                await channel.send(embed=embed)
+            except Exception:
+                Logger.warning(f"Failed to send quarantine join warning for \"{member.name}\" (ID: {member.id}) in channel (ID: {channel.id}).")
+
+        # Only a confirmed quarantine halts the gatekeeper
+        if quarantine:
+            return
+
+        # Fetch pre-verification state & any leftover pending message from a previous join
+        join_state = await fetch_join_state(member.guild.id, member.id)
+
+        if not join_state.get("success"):
+            # Fail towards the gatekeeper: treat them as a normal joiner rather than letting them through
+            Logger.warning(f"\"{member.name}\" (ID: {member.id}) could not be checked against the pre-verified list due to a database exception. Falling back to standard verification.")
+
+        old_message_id = join_state.get("pending_message_id")
+
+        if not channel:
+            Logger.error(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) but the joins channel could not be found. The gatekeeper timer still applies, so they must be verified manually via role grant.")
+
+        # Pre-verified members skip the gate entirely
+        if join_state.get("preverified_by_id"):
+            # verify_member() handles role granting, database cleanup and its own logging
+            if await verify_member(member):
+                await self._announce_preverify(channel, member.id, join_state.get("preverified_by_id"), old_message_id)
+                return
+
+            # If granting the role fails, fall through to the standard flow so they are at least visible & pending
+            Logger.warning(f"\"{member.name}\" (ID: {member.id}) is pre-verified but could not be verified on join. Falling back to standard verification.")
+
+        # Standard flow: post the gatekeeper message with verification buttons
+        message_id = 0
+        message = None
+
+        if channel:
+            embed = Embeds.info(f"<@{member.id}> joined and is awaiting verification. Their account was created <t:{int(member.created_at.timestamp())}:R>. They will be banned <t:{int(time.time() + 86400)}:R> unless verified.\n\n**Only verify users if you know who they are.**")
+
+            try:
+                message = await channel.send(embed=embed, view=VerificationView())
+                message_id = message.id
+            except Exception:
+                Logger.warning(f"\"{member.name}\" (ID: {member.id}) joined but the verification message could not be sent to the joins channel (ID: {channel.id}).")
+
+        # Track them even if no message could be sent, so the 24 hour timer still applies. As message_id of 0 can never match a real message, so the buttons & sweeper edit safely don't
+        if not await register_pending(member.guild.id, member.id, message_id):
+            Logger.error(f"\"{member.name}\" (ID: {member.id}) joined but could not be added to pending verifications. The gatekeeper cannot track them. Manual verification or removal required.")
+
+            # Disarm the buttons, as they cannot work without a database entry
+            if message:
+                try:
+                    embed = Embeds.error(f"<@{member.id}> joined but couldn't be tracked due to a database error. Manual verification or removal required.")
+                    await message.edit(embed=embed, view=None)
+                except Exception:
+                    Logger.warning(f"\"{member.name}\" (ID: {member.id})'s join message could not be updated to reflect the tracking failure (Message ID: {message_id}).")
+            return
+
+        # Retire the previous join message if they rejoined whilst still pending, so only the newest buttons are live
+        if old_message_id and channel:
+            try:
+                old_message = await channel.fetch_message(old_message_id)
+
+                # Link straight to the live message so it can be found without scrolling
+                if message:
+                    embed = Embeds.info(f"<@{member.id}> rejoined before being verified. Verification moved to [a newer message]({message.jump_url}).")
+                else:
+                    embed = Embeds.info(f"<@{member.id}> rejoined before being verified, but a new verification message could not be posted. Manual verification or removal required.")
+
+                await old_message.edit(embed=embed, view=None)
+            except Exception:
+                Logger.warning(f"\"{member.name}\" (ID: {member.id}) rejoined but their previous join message could not be updated (Message ID: {old_message_id}).")
+
+        Logger.info(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) and is pending verification.")
+
+    # Puts anyone who joined whilst the bot was offline through the gatekeeper, as Discord only says who joined whilst it's connected
+    async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
+        role = guild.get_role((server_config.get("roles") or {}).get("verified"))
+
+        # Without either of these there's no way of telling who has been missed, so try again next time
+        if not role or not guild.chunked:
+            return
+
+        state_name = f"gatekeeper_{guild.id}"
+        started_at = int(time.time())
+        last_checked_at = await fetch_state(state_name)
+
+        # The first time this runs there's nothing to compare to, so leave everyone who is already here alone
+        for member in list(guild.members) if last_checked_at else []:
+            # Go back an extra minute, as Discord's clock could be slightly different
+            if member.bot or role in member.roles or not member.joined_at or member.joined_at.timestamp() < int(last_checked_at) - 60:
+                continue
+
+            quarantine = await is_quarantined(guild.id, member.id)
+            join_state = await fetch_join_state(guild.id, member.id)
+
+            # Try again next time, rather than risk missing someone or asking about them twice
+            if quarantine is None or not join_state.get("success"):
+                return
+
+            join_time = join_state.get("pending_join_time")
+
+            # An entry from before they joined is left over from last time, so it doesn't count
+            if quarantine or (join_time and join_time.timestamp() >= member.joined_at.timestamp() - 60):
+                continue
+
+            try:
+                # The cache can be slightly behind, so check they weren't only just verified
+                member = await guild.fetch_member(member.id)
+            except discord.NotFound:
+                continue
+
+            if role in member.roles:
+                continue
+
+            Logger.info(f"\"{member.name}\" (ID: {member.id}) was found to have joined whilst the bot was offline.", task=True)
+            await self.on_member_join(member)
+
+        await save_state(state_name, str(started_at))
 
     # Resolves the joins channel for a server config, preferring the cache with an API fallback
     async def _get_joins_channel(self, guild: discord.Guild, server_config: dict):
