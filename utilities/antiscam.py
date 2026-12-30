@@ -47,9 +47,6 @@ _responding = {}
 # Messages that have been dealt with, as each one can have several scam images in it
 _handled = deque(maxlen=1000)
 
-# Messages being checked for someone else, so nothing happens to whoever sent them
-_reviewing = set()
-
 # Task that scans images & what wakes it up, along with any responses it has started
 _worker = None
 _wake_event = asyncio.Event()
@@ -138,21 +135,19 @@ def check_message(message: discord.Message) -> dict | None:
 
 # Scans every image saved from a message without doing anything to whoever sent it, returning what was found
 async def review_message(message_id: int) -> dict:
-    _reviewing.add(message_id)
-
-    try:
-        await run_query("UPDATE media_history SET scan_status = 'pending' WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed') AND status = 'done' AND scan_status NOT IN ('pending', 'reading')", (message_id,))
+    # Leave everything as it was if nothing is going to scan it, or it would still be waiting the next time the bot starts
+    if scanner.is_enabled():
+        # Saved with the image, as it could be scanned after giving up below or restarting
+        await run_query("UPDATE media_history SET is_review = TRUE, scan_status = IF(status = 'done', 'pending', scan_status) WHERE reference_id = %s AND context IN ('attachment', 'forward', 'embed')", (message_id,))
         _wake_event.set()
 
-        # Give up after a minute, as there could be a lot of others waiting
-        for _ in range(240):
-            if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
-                break
-            await asyncio.sleep(0.25)
+    # Give up after a minute, as there could be a lot of others waiting
+    for _ in range(240):
+        if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
+            break
+        await asyncio.sleep(0.25)
 
-        rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash, s.text FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status = 'done'", (message_id,))
-    finally:
-        _reviewing.discard(message_id)
+    rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash, s.text FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status = 'done'", (message_id,))
 
     known = [bool(find_scam_image(file_hash, phash, dhash)) for file_hash, phash, dhash, _ in rows]
     score, _ = score_text("\n".join(row[3] for row in rows if row[3]))
@@ -256,7 +251,7 @@ async def _skip_images():
 # Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         LEFT JOIN image_scans s ON s.file_hash = h.file_hash
@@ -268,7 +263,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     if not rows:
         return False
 
-    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read = rows[0]
+    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review = rows[0]
     is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
     next_status = "done" if file_hash else "skipped"
     reason = None
@@ -312,7 +307,8 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     guild = bot.get_guild(guild_id)
 
-    if reason and guild and message_id not in _handled and message_id not in _reviewing:
+    # Nothing happens to whoever sent it if it was only being checked for someone else
+    if reason and guild and message_id not in _handled and not is_review:
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
 
