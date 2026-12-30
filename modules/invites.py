@@ -279,9 +279,22 @@ class Invites(commands.Cog):
                     if not member:
                         continue
 
-                    # Fetch any pending join message before verify_member() deletes the row
+                    # Fetch any pending join message before the row is deleted
                     join_state = await fetch_join_state(guild_id, user_id)
                     old_message_id = join_state.get("pending_message_id")
+                    verified_role_id = (server_config.get("roles") or {}).get("verified")
+
+                    # They were given the role by hand, so there's nothing left to do
+                    if any(role.id == verified_role_id for role in member.roles):
+                        try:
+                            await clear_verification_state(guild_id, user_id)
+                        except Exception as e:
+                            Logger.warning(f"\"{member.name}\" (ID: {member.id}) was already verified but their pre-verification could not be removed. It will be tried again next time. Check log.", str(e), task=True)
+                            continue
+
+                        await self._retire_join_message(guild, server_config, old_message_id, Embeds.info(f"<@{member.id}> was verified by hand."), task=True)
+                        Logger.info(f"\"{member.name}\" (ID: {member.id}) was already verified, so their pre-verification was removed.", task=True)
+                        continue
 
                     if await verify_member(member, task=True):
                         Logger.info(f"\"{member.name}\" (ID: {member.id}) was caught by the pre-verification sweep and verified.", task=True)
@@ -337,6 +350,7 @@ class Invites(commands.Cog):
                             # Enable Task log mode via True
                             Logger.info(f"\"{username}\" (ID: {user_id}) was manually verified, ignoring & removing.", task=True)
                             await clear_pending(guild_id, user_id)
+                            await self._retire_join_message(guild, server_config, message_id, Embeds.info(f"<@{user_id}> was verified by hand."), task=True)
                             continue
                     except discord.NotFound:
                         # This means they've likely left the server, so will proceed with standard logic unless they were banned whilst the bot was offline
@@ -371,7 +385,8 @@ class Invites(commands.Cog):
                                 Logger.warning(f"\"{username}\" (ID: {user_id}) was auto-banned but failed to update their join message as the channel could not be fetched.", task=True)
                                 continue
 
-                            if channel:
+                            # There isn't a message if it couldn't be sent when they joined
+                            if channel and message_id:
                                 # Find initial join message
                                 message = await channel.fetch_message(message_id)
 
