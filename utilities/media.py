@@ -26,6 +26,7 @@ import aiohttp
 import aiomysql
 import discord
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import os
@@ -283,7 +284,7 @@ async def release_file(file_hash: str):
     if await fetch_rows("SELECT 1 FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,)):
         return
 
-    if scanner.is_enabled() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (file_hash,)):
+    if _is_scanning_used() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (file_hash,)):
         return
 
     _remove_from_cache(file_hash)
@@ -617,7 +618,8 @@ async def _finish_download(item: dict, file_hash: str, size: int = None, content
                     raise CacheFull()
 
                 if not file_status:
-                    if not size:
+                    # Nothing was downloaded, which isn't the same as a file that's empty
+                    if size is None:
                         await conn.rollback()
                         return False
 
@@ -631,7 +633,9 @@ async def _finish_download(item: dict, file_hash: str, size: int = None, content
                 await cur.execute("UPDATE media_history SET file_hash = %s, status = %s, error = NULL WHERE event_uuid = %s", (file_hash, "blocked" if file_status == "purged" else "done", event_uuid,))
                 await conn.commit()
             except BaseException:
-                await conn.rollback()
+                # The connection is already closed if this was cancelled. An error from that would replace the cancellation, and the worker would never stop
+                with contextlib.suppress(Exception):
+                    await conn.rollback()
                 raise
 
     _wake_workers()
@@ -754,6 +758,10 @@ async def _get_bucket():
 
     return _b2_bucket
 
+# Check if anything is going to scan images, even if the scanner hasn't started yet as media starts first
+def _is_scanning_used() -> bool:
+    return bool((config.get("modules") or {}).get("moderation"))
+
 # Fetch the size in bytes that counts as a large file
 def _get_large_size() -> int:
     return ((config.get("media") or {}).get("large_file_mb") or 50) * 1024 * 1024
@@ -797,7 +805,7 @@ async def _clean_cache():
     os.makedirs("media_cache", exist_ok=True)
     waiting = {row[0] for row in await fetch_rows("SELECT file_hash FROM media_files WHERE status = 'cached'")}
 
-    if scanner.is_enabled():
+    if _is_scanning_used():
         waiting.update(row[0] for row in await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading') AND file_hash IS NOT NULL"))
 
     for name in os.listdir("media_cache"):

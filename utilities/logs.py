@@ -41,6 +41,9 @@ _has_unsaved = os.path.exists("logs/unsaved_events.jsonl")
 # Saves currently running, so they can finish before the bot shuts down
 _running_saves = set()
 
+# The local file can only be worked through by one thing at a time
+_retry_lock = asyncio.Lock()
+
 # ===============
 # GENERAL HELPERS
 # ===============
@@ -236,33 +239,35 @@ async def clear_state(name: str):
 async def retry_unsaved():
     global _has_unsaved
 
-    if not _has_unsaved:
-        return
+    # Starting up & the task that repeats this can both get here at once, and each would remove what the other had saved
+    async with _retry_lock:
+        if not _has_unsaved:
+            return
 
-    saved = 0
+        saved = 0
 
-    for line in _read_unsaved():
-        try:
-            query, params = json.loads(line)
-            params = tuple(datetime.datetime.fromisoformat(param["utc"]) if isinstance(param, dict) else param for param in params)
-            await asyncio.wait_for(run_query(query, params), timeout=15)
-        except Exception as e:
-            if _is_database_down(e):
-                break
+        for line in _read_unsaved():
+            try:
+                query, params = json.loads(line)
+                params = tuple(datetime.datetime.fromisoformat(param["utc"]) if isinstance(param, dict) else param for param in params)
+                await asyncio.wait_for(run_query(query, params), timeout=15)
+            except Exception as e:
+                if _is_database_down(e):
+                    break
 
-            # Trying again won't help, so keep it somewhere else
-            _write_text("rejected_events", line)
-            Logger.error("The database refused an event. It has been kept in \"logs/rejected_events.jsonl\". Check log.", str(e))
-        saved += 1
+                # Trying again won't help, so keep it somewhere else
+                _write_text("rejected_events", line)
+                Logger.error("The database refused an event. It has been kept in \"logs/rejected_events.jsonl\". Check log.", str(e))
+            saved += 1
 
-    # More could have been added in the meantime, so read it again & only remove what was just saved
-    remaining = _read_unsaved()[saved:]
+        # More could have been added in the meantime, so read it again & only remove what was just saved
+        remaining = _read_unsaved()[saved:]
 
-    _replace_unsaved(remaining)
+        _replace_unsaved(remaining)
 
-    if not remaining:
-        _has_unsaved = False
-        Logger.success(f"Database is reachable again. Saved {saved} waiting events.", task=True)
+        if not remaining:
+            _has_unsaved = False
+            Logger.success(f"Database is reachable again. Saved {saved} waiting events.", task=True)
 
 # Count how many events are waiting for the database
 def count_unsaved() -> int:
