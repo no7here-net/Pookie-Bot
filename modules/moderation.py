@@ -19,6 +19,7 @@
 # Handles moderation
 # - Echo command
 # - Quarantine command
+# - Anti-scam, which checks messages as they are sent & AutoMod rules that count as a scam
 
 import discord
 
@@ -26,10 +27,11 @@ from typing import Literal
 from discord import app_commands
 from discord.ext import commands
 
+from utilities.antiscam import check_message, respond, start, stop
 from utilities.embeds import Embeds
 from utilities.output import Logger
-from utilities.config import get_colour
-from utilities.helpers import is_admin
+from utilities.config import config, get_colour, get_guild_config
+from utilities.helpers import fetch_username, is_admin
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.database import is_quarantined
 from utilities.posts import shorten
@@ -37,6 +39,13 @@ from utilities.posts import shorten
 class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+    # Starts scanning images when cog starts
+    async def cog_load(self):
+        await start(self.bot)
+
+    async def cog_unload(self):
+        await stop()
 
     @app_commands.command(name="echo", description="Echoes a message as Pookie Bot.")
     @app_commands.describe(message="What message you want Pookie Bot to send.", channel="Which channel you want Pookie Bot to send it in.", enable_embed="Whether you want Pookie Bot to place it in an embed.")
@@ -158,6 +167,69 @@ class Moderation(commands.Cog):
 
             embed = Embeds.info("\n".join(lines))
             await interaction.followup.send(embed=embed, ephemeral=True)
+
+    # =========
+    # ANTI-SCAM
+    # =========
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                self._check_permissions(guild)
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        # Bots & webhooks aren't anyone's account, and DMs can't be moderated
+        if message.author.bot or message.webhook_id or not message.guild or not get_guild_config(message.guild.id):
+            return
+
+        reason = check_message(message)
+
+        if reason:
+            await respond(message.guild, message.author.id, message.author.name, reason)
+
+    # Runs once for everything a rule does, so blocking a message & timing someone out are two separate events
+    @commands.Cog.listener()
+    async def on_automod_action(self, execution: discord.AutoModAction):
+        rules = (config.get("antiscam") or {}).get("automod_rules") or []
+
+        if execution.rule_id not in rules or not get_guild_config(execution.guild_id):
+            return
+
+        username = execution.member.name if execution.member else await fetch_username(self.bot, execution.user_id)
+        await respond(execution.guild, execution.user_id, username, f"Triggered an AutoMod rule (ID: {execution.rule_id}).")
+
+    # ================
+    # INTERNAL HELPERS
+    # ================
+
+    # Warns about anything that would stop the bot from dealing with a compromised account, as it would be too late to find out then
+    def _check_permissions(self, guild: discord.Guild):
+        permissions = guild.me.guild_permissions
+        needed = {
+            "Time Out Members": permissions.moderate_members,
+            "Manage Roles": permissions.manage_roles,
+            "Manage Messages": permissions.manage_messages
+        }
+
+        # Discord only sends AutoMod events to bots that can manage the server
+        if (config.get("antiscam") or {}).get("automod_rules"):
+            needed["Manage Server"] = permissions.manage_guild
+
+        missing = [name for name, allowed in needed.items() if not allowed]
+
+        if missing:
+            Logger.warning(f"Anti-scam is missing permissions in \"{guild.name}\" (ID: {guild.id}): {", ".join(missing)}.")
+
+        role = guild.get_role((get_guild_config(guild.id).get("roles") or {}).get("verified"))
+
+        if not role:
+            Logger.warning(f"Anti-scam could not find the verified role in \"{guild.name}\" (ID: {guild.id}).")
+        elif role >= guild.me.top_role:
+            Logger.warning(f"Anti-scam can't remove the verified role in \"{guild.name}\" (ID: {guild.id}), as it's above the bot's own role.")
 
 async def setup(bot):
     await bot.add_cog(Moderation(bot))

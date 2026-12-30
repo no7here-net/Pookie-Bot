@@ -22,7 +22,6 @@
     },
     "modules": {
         "admin": false,
-        "antiscam": true,
         "general": false,
         "invites": true,
         "logs": true,

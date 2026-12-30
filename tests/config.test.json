@@ -16,7 +16,6 @@
     },
     "modules": {
         "admin": false,
-        "antiscam": false,
         "general": false,
         "invites": false,
         "logs": false,
