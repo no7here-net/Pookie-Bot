@@ -536,7 +536,7 @@ async def fetch_preverified_users(guild_id: int) -> tuple:
             await cur.execute("SELECT user_id, added_by_id FROM pre_verified WHERE guild_id = %s", (guild_id,))
             return await cur.fetchall()
 
-# Fetch everyone whose join_time was more than 24 hours ago, excluding anyone in the pre-verified table
+# Fetch everyone whose join_time was more than 24 hours ago, excluding anyone in the pre-verified table. Compared in seconds so it's still 24 hours when the clocks change
 async def fetch_expired_pending() -> tuple:
     async with conn_pool.acquire() as conn:
         async with conn.cursor() as cur:
@@ -544,7 +544,7 @@ async def fetch_expired_pending() -> tuple:
                 SELECT pv.user_id, pv.guild_id, pv.message_id
                 FROM pending_verifications pv
                 LEFT JOIN pre_verified p ON p.user_id = pv.user_id AND p.guild_id = pv.guild_id
-                WHERE pv.join_time < NOW() - INTERVAL 24 HOUR AND p.user_id IS NULL
+                WHERE UNIX_TIMESTAMP(pv.join_time) < UNIX_TIMESTAMP() - 86400 AND p.user_id IS NULL
             """)
             return await cur.fetchall()
 

@@ -175,7 +175,7 @@ class Moderation(commands.Cog):
                 return
 
             # Cap the output so huge lists cannot overflow the embed description limit
-            lines = [f"<@{user_id}> - added by <@{added_by_id}> <t:{int(added_at.timestamp())}:R>: {shorten(discord.utils.escape_markdown(reason or "No reason given."), 75)}" for user_id, added_by_id, reason, added_at in entries[:25]]
+            lines = [f"<@{user_id}> - added by <@{added_by_id}> <t:{int(added_at)}:R>: {shorten(discord.utils.escape_markdown(reason or "No reason given."), 75)}" for user_id, added_by_id, reason, added_at in entries[:25]]
 
             if len(entries) > 25:
                 lines.append(f"...and {len(entries) - 25} more.")

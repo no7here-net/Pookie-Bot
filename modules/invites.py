@@ -16,6 +16,7 @@
 
 # ========================================================================
 
+import asyncio
 import time
 import discord
 
@@ -28,9 +29,16 @@ from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.helpers import fetch_username, is_admin
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending
-from utilities.database import is_quarantined, clear_pending, fetch_preverified_users, fetch_expired_pending
+from utilities.database import is_quarantined, clear_pending, clear_verification_state, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
 from utilities.logs import fetch_state, save_state
+
+# Check if a use of the verify command counts towards its limit. Listing doesn't change anything, and neither does forgetting to pick a user
+def is_verify_limited(interaction: discord.Interaction) -> bool:
+    return interaction.namespace.action != "list" and interaction.namespace.user is not None
+
+def get_verify_cooldown(interaction: discord.Interaction) -> app_commands.Cooldown | None:
+    return app_commands.Cooldown(3, 86400) if is_verify_limited(interaction) else None
 
 class Invites(commands.Cog):
     def __init__(self, bot):
@@ -45,7 +53,7 @@ class Invites(commands.Cog):
     def cog_unload(self):
         self.verify_sweeper.cancel()
 
-    @app_commands.checks.cooldown(3, 86400)
+    @app_commands.checks.dynamic_cooldown(get_verify_cooldown, key=lambda interaction: (interaction.user.id, is_verify_limited(interaction)))
     @app_commands.command(name="verify", description="Manually verify a user or manage automatic member verification on member join.")
     @app_commands.describe(action="Whether to add, remove, or list pre-verified users. Add also manually verifies existing members.", user="User to target. Required for add and remove.")
     async def verify(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None):
@@ -150,7 +158,7 @@ class Invites(commands.Cog):
                 return
 
             # Cap the output so huge lists cannot overflow the embed description limit
-            lines = [f"<@{user_id}> - added by <@{added_by_id}> <t:{int(added_at.timestamp())}:R>" for user_id, added_by_id, added_at in entries[:25]]
+            lines = [f"<@{user_id}> - added by <@{added_by_id}> <t:{int(added_at)}:R>" for user_id, added_by_id, added_at in entries[:25]]
 
             if len(entries) > 25:
                 lines.append(f"...and {len(entries) - 25} more.")
@@ -195,7 +203,7 @@ class Invites(commands.Cog):
         if not join_state.get("pending_join_time"):
             return
 
-        # A ban raises this event too, and the ban path writes its own message, so don't overwrite it
+        # A ban raises this event too, and on_member_ban() deals with those
         try:
             await member.guild.fetch_ban(discord.Object(id=member.id))
             return
@@ -219,8 +227,7 @@ class Invites(commands.Cog):
             return
 
         # Match the live countdown used on the original join message
-        join_time = join_state.get("pending_join_time")
-        deadline = f"<t:{int(join_time.timestamp() + 86400)}:R>" if join_time else "when their 24 hour window expires"
+        deadline = f"<t:{int(join_state.get("pending_join_time") + 86400)}:R>"
 
         embed = Embeds.warning(f"<@{member.id}> left before verifying. They will still be banned {deadline} unless they rejoin and are verified.")
 
@@ -230,6 +237,18 @@ class Invites(commands.Cog):
 
         Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) whilst pending verification. The gatekeeper timer still applies.")
 
+
+    # Stops waiting for a pending member once they're banned, whoever it was done by
+    @commands.Cog.listener()
+    async def on_member_ban(self, guild: discord.Guild, user: discord.User | discord.Member):
+        server_config = get_guild_config(guild.id)
+
+        if not server_config:
+            return
+
+        # The bot removes anyone it bans itself & writes its own message, so give it a moment to do that first
+        await asyncio.sleep(5)
+        await self._clear_banned(guild, server_config, user.id, user.name)
 
     # Run every hour to catch users who didn't get verified in 24h
     @tasks.loop(hours=1)
@@ -266,9 +285,22 @@ class Invites(commands.Cog):
                     if not member:
                         continue
 
-                    # Fetch any pending join message before verify_member() deletes the row
+                    # Fetch any pending join message before the row is deleted
                     join_state = await fetch_join_state(guild_id, user_id)
                     old_message_id = join_state.get("pending_message_id")
+                    verified_role_id = (server_config.get("roles") or {}).get("verified")
+
+                    # They were given the role by hand, so there's nothing left to do
+                    if any(role.id == verified_role_id for role in member.roles):
+                        try:
+                            await clear_verification_state(guild_id, user_id)
+                        except Exception as e:
+                            Logger.warning(f"\"{member.name}\" (ID: {member.id}) was already verified but their pre-verification could not be removed. It will be tried again next time. Check log.", str(e), task=True)
+                            continue
+
+                        await self._retire_join_message(guild, server_config, old_message_id, Embeds.info(f"<@{member.id}> was verified by hand."), task=True)
+                        Logger.info(f"\"{member.name}\" (ID: {member.id}) was already verified, so their pre-verification was removed.", task=True)
+                        continue
 
                     if await verify_member(member, task=True):
                         Logger.info(f"\"{member.name}\" (ID: {member.id}) was caught by the pre-verification sweep and verified.", task=True)
@@ -324,10 +356,19 @@ class Invites(commands.Cog):
                             # Enable Task log mode via True
                             Logger.info(f"\"{username}\" (ID: {user_id}) was manually verified, ignoring & removing.", task=True)
                             await clear_pending(guild_id, user_id)
+                            await self._retire_join_message(guild, server_config, message_id, Embeds.info(f"<@{user_id}> was verified by hand."), task=True)
                             continue
                     except discord.NotFound:
-                        # This means they've likely left the server, so will proceed with standard logic.
-                        pass
+                        # This means they've likely left the server, so will proceed with standard logic unless they were banned whilst the bot was offline
+                        try:
+                            await guild.fetch_ban(discord.Object(id=user_id))
+                            await self._clear_banned(guild, server_config, user_id, username, task=True)
+                            continue
+                        except discord.NotFound:
+                            pass
+                        except Exception:
+                            Logger.warning(f"\"{username}\" (ID: {user_id}) could not be checked against the ban list during sweep.", task=True)
+                            continue
                     except Exception:
                         Logger.warning(f"\"{username}\" (ID: {user_id}) could not be fetched during sweep.", task=True)
                         continue
@@ -350,7 +391,8 @@ class Invites(commands.Cog):
                                 Logger.warning(f"\"{username}\" (ID: {user_id}) was auto-banned but failed to update their join message as the channel could not be fetched.", task=True)
                                 continue
 
-                            if channel:
+                            # There isn't a message if it couldn't be sent when they joined
+                            if channel and message_id:
                                 # Find initial join message
                                 message = await channel.fetch_message(message_id)
 
@@ -505,7 +547,7 @@ class Invites(commands.Cog):
             join_time = join_state.get("pending_join_time")
 
             # An entry from before they joined is left over from last time, so it doesn't count
-            if quarantine or (join_time and join_time.timestamp() >= member.joined_at.timestamp() - 60):
+            if quarantine or (join_time and join_time >= member.joined_at.timestamp() - 60):
                 continue
 
             try:
@@ -538,6 +580,23 @@ class Invites(commands.Cog):
             return await guild.fetch_channel(channel_id)
         except Exception:
             return None
+
+    # Removes someone who was banned by something other than the bot from both verification tables, along with the buttons on their join message
+    async def _clear_banned(self, guild: discord.Guild, server_config: dict, user_id: int, username: str, task: bool = False):
+        join_state = await fetch_join_state(guild.id, user_id)
+
+        # The bot has already dealt with it, or they weren't waiting for anything
+        if not join_state.get("pending_join_time") and not join_state.get("preverified_by_id"):
+            return
+
+        try:
+            await clear_verification_state(guild.id, user_id)
+        except Exception as e:
+            Logger.warning(f"\"{username}\" (ID: {user_id}) was banned but could not be removed from pending verifications. It will be tried again once their 24 hours are up. Check log.", str(e), task=task)
+            return
+
+        await self._retire_join_message(guild, server_config, join_state.get("pending_message_id"), Embeds.info(f"<@{user_id}> was banned."), task=task)
+        Logger.info(f"\"{username}\" (ID: {user_id}) was banned, so they were removed from pending verifications.", task=task)
 
     # Edits a pending join message in place and strips its buttons, so stale buttons never linger
     async def _retire_join_message(self, guild: discord.Guild, server_config: dict, message_id: int, embed: discord.Embed, task: bool = False) -> bool:
