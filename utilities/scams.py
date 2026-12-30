@@ -73,6 +73,21 @@ def find_scam_image(file_hash: str, phash: int = None, dhash: int = None) -> str
 
     return None
 
+# Works out how close an image is to a known scam as a percentage, which is 100 for the exact same file & 70 if it only just counts
+def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -> int:
+    limit = (config.get("antiscam") or {}).get("image_distance") or 13
+    confidence = 0
+
+    for known_file_hash, known_phash, known_dhash, _ in _images:
+        if file_hash == known_file_hash:
+            return 100
+
+        if _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
+            distance = max((phash ^ known_phash).bit_count(), (dhash ^ known_dhash).bit_count())
+            confidence = max(confidence, round(99 - 29 * distance / limit))
+
+    return confidence
+
 # Adds up the points for every scam phrase in some text, returning the total & which ones they were
 def score_text(text: str) -> tuple:
     text = _simplify(text)

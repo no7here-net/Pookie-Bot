@@ -283,7 +283,7 @@ class Moderation(commands.Cog):
         if result:
             # Webhooks & some apps aren't in the server
             can_quarantine = not message.author.bot or bool(message.guild.get_member(message.author.id))
-            await respond(message.guild, message.author.id, message.author.name, result.get("reason"), result.get("messages"), can_quarantine)
+            await respond(message.guild, message.author.id, message.author.name, result, can_quarantine)
 
     # Runs once for everything a rule does, so blocking a message & timing someone out are two separate events
     @commands.Cog.listener()
@@ -297,7 +297,7 @@ class Moderation(commands.Cog):
             return
 
         username = execution.member.name if execution.member else await fetch_username(self.bot, execution.user_id)
-        await respond(execution.guild, execution.user_id, username, f"Triggered an AutoMod rule (ID: {execution.rule_id}).")
+        await respond(execution.guild, execution.user_id, username, {"reason": f"Triggered an AutoMod rule (ID: {execution.rule_id})."})
 
     # ================
     # INTERNAL HELPERS
