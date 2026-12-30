@@ -28,15 +28,15 @@ import discord
 from collections import deque
 
 from utilities import interactions, media, scanner
-from utilities.config import config
+from utilities.config import config, get_guild_config
 from utilities.database import fetch_rows, run_query
 from utilities.embeds import Embeds
 from utilities.helpers import fetch_username
 from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
-from utilities.posts import post_log
+from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, import_scams, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, import_scams, learn_images, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -81,7 +81,7 @@ async def stop():
 
     await scanner.stop()
 
-# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam & which messages with attachments gave it away, or None if it doesn't
+# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam, how likely that is & which messages with attachments gave it away, or None if it doesn't
 def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
     cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
@@ -106,16 +106,20 @@ def check_message(message: discord.Message) -> dict | None:
     burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
     matching = [other for other in burst if _get_fingerprint(other) == fingerprint]
 
+    confidence = 80
+
     # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
     if is_short or len({other.channel.id for other in matching}) < burst_limit:
         matching = burst
         burst_limit += 1
+        confidence = 70
 
     channels = {other.channel.id for other in matching}
 
     if len(channels) >= burst_limit:
         return {
             "reason": f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in matching)}ms.",
+            "confidence": min(confidence + 5 * (len(channels) - burst_limit), 95),
             "messages": {other.id: other.channel.id for other in matching if other.attachments}
         }
 
@@ -125,9 +129,12 @@ def check_message(message: discord.Message) -> dict | None:
     duplicates = [other for other in messages if _get_gap(message, other) <= (antiscam.get("duplicate_seconds") or 15) * 1000 and _get_fingerprint(other) == fingerprint]
     channels = {other.channel.id for other in duplicates}
 
-    if len(channels) >= (antiscam.get("duplicate_channels") or 3):
+    duplicate_limit = antiscam.get("duplicate_channels") or 3
+
+    if len(channels) >= duplicate_limit:
         return {
             "reason": f"Sent the same message in {len(channels)} channels within {max(_get_gap(message, other) for other in duplicates) / 1000:.1f} seconds.",
+            "confidence": min(70 + 5 * (len(channels) - duplicate_limit), 95),
             "messages": {other.id: other.channel.id for other in duplicates if other.attachments}
         }
 
@@ -159,7 +166,10 @@ async def review_message(message_id: int) -> dict:
     }
 
 # Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from. Webhooks & apps that aren't in the server can't be quarantined, so only their messages are dealt with
-async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None, can_quarantine: bool = True):
+async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True):
+    reason = scam.get("reason")
+    messages = scam.get("messages")
+
     if (guild.id, user_id) in _responding:
         _responding[(guild.id, user_id)].update(messages or {})
         return
@@ -171,6 +181,15 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
         tasks = [quarantine_user(guild, user_id, username, guild.me.id, f"Compromised account: {reason}")] if can_quarantine else []
         *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id))
         failed = results[0].get("failed") if results else []
+
+        # Admins can't be timed out, so only tell anyone the first time in case they carry on
+        if results and results[0].get("is_new"):
+            is_told = await _send_dm(guild, user_id, reason)
+
+            if not is_told:
+                failed.append("send them a DM")
+            if not await _announce(guild, user_id, reason, scam.get("channel_id"), is_told):
+                failed.append("tell everyone else")
 
         learnt = 0
         evidence_id = removed.get("evidence_id")
@@ -189,9 +208,15 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
             embed = Embeds.warning(f"Messages from an app or webhook (ID: {user_id}) were deleted, as they look like a scam. It couldn't be quarantined, as it isn't in the server.")
 
-        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt})
+        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "phrases": scam.get("phrases")})
 
         embed.add_field(name="Reason", value=reason, inline=False)
+
+        if scam.get("phrases"):
+            embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
+        if scam.get("confidence"):
+            embed.add_field(name="Confidence", value=f"{scam.get("confidence")}%", inline=False)
+
         embed.add_field(name="Deleted", value=f"{removed.get("count")} message(s) from {len(removed.get("channels"))} channel(s)", inline=False)
 
         if learnt:
@@ -271,7 +296,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot = rows[0]
     is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
     next_status = "done" if file_hash else "skipped"
-    reason = None
+    scam = None
 
     try:
         if scan_status == "reading":
@@ -296,12 +321,15 @@ async def _scan_next(bot: discord.Client) -> bool:
         Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", str(e) or type(e).__name__, task=True)
 
     if next_status == "done" and scan_status == "reading":
-        reason = await _check_text(message_id)
+        scam = await _check_text(message_id)
     elif next_status == "done":
         name = find_scam_image(file_hash, phash, dhash)
 
         if name:
-            reason = f"Sent a known scam image ({name})."
+            scam = {
+                "reason": f"Sent a known scam image ({name}).",
+                "confidence": get_image_confidence(file_hash, phash, dhash)
+            }
         elif phash is not None and scanner.can_read():
             next_status = "reading"
 
@@ -313,7 +341,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     guild = bot.get_guild(guild_id)
 
     # Nothing happens to whoever sent it if it was only being checked for someone else
-    if reason and guild and message_id not in _handled and not is_review:
+    if scam and guild and message_id not in _handled and not is_review:
         # The bot probably couldn't read the channel for a reason, so only learn from what was sent there
         if is_backlog:
             _handled.append(message_id)
@@ -324,7 +352,7 @@ async def _scan_next(bot: discord.Client) -> bool:
         username = member.name if member else await fetch_username(bot, user_id)
 
         # Carry on scanning in the meantime, as cleaning up takes a few seconds
-        _start_response(respond(guild, user_id, username, reason, {message_id: channel_id}, bool(member) or not is_bot))
+        _start_response(respond(guild, user_id, username, {**scam, "messages": {message_id: channel_id}, "channel_id": channel_id}, bool(member) or not is_bot))
 
     return True
 
@@ -366,19 +394,68 @@ async def _read_file(file_hash: str):
     score, _ = score_text(text)
     await run_query("UPDATE image_scans SET text = %s, is_read = TRUE WHERE file_hash = %s", (text if score else None, file_hash,))
 
-# Adds up the text from every image in a message, returning why it looks like a scam or None if it doesn't
-async def _check_text(message_id: int) -> str | None:
+# Adds up the text from every image in a message, returning why it looks like a scam & how likely that is, or None if it doesn't
+async def _check_text(message_id: int) -> dict | None:
     rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
     score, phrases = score_text("\n".join(row[1] for row in rows))
 
-    if score < _get_text_limit():
+    limit = _get_text_limit()
+
+    if score < limit:
         return None
 
-    return f"Sent images with text from known scams ({score} points): {", ".join(f"\"{phrase}\"" for phrase in phrases[:4])}."
+    # Kept apart from the reason, so whoever sent it can't find out what to change
+    return {
+        "reason": "Sent images with text from known scams.",
+        "confidence": min(round(70 + 25 * (score - limit) / limit), 95),
+        "phrases": phrases
+    }
 
 # Fetch how many points text needs to count as a scam
 def _get_text_limit() -> int:
     return (config.get("antiscam") or {}).get("text_score") or 8
+
+# Tells someone that they've been quarantined & what to do about it, returning whether it could be sent
+async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
+    member = guild.get_member(user_id)
+
+    # They have to be in the server to be sent one
+    if not member:
+        return False
+
+    # Bots can't be sent DMs by other bots
+    if member.bot:
+        return True
+
+    embed = Embeds.warning(f"You were quarantined in **{discord.utils.escape_markdown(guild.name)}**, as your account looks compromised.")
+    embed.add_field(name="Reason", value=reason, inline=False)
+    embed.add_field(name="What to do", value="Change your password & scan your device for malware.", inline=False)
+
+    try:
+        await member.send(embed=embed)
+        return True
+    except Exception as e:
+        Logger.warning(f"\"{member.name}\" (ID: {user_id}) could not be sent a DM about being quarantined. Check log.", str(e))
+        return False
+
+# Tells everyone else that someone was quarantined in the channel they gave themselves away in, or general if it was several of them. Returns whether it could be sent
+async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None, is_told: bool) -> bool:
+    channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
+
+    # Nothing is posted if general isn't in the config
+    if not channel_id:
+        return True
+
+    embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
+    embed.add_field(name="Reason", value=reason, inline=False)
+
+    try:
+        channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+        await channel.send(embed=embed)
+        return True
+    except Exception as e:
+        Logger.warning(f"Failed to announce that someone was quarantined (ID: {user_id}) in channel (ID: {channel_id}). Check log.", str(e))
+        return False
 
 # Fetch everything someone has sent recently, oldest first
 def _get_recent(guild_id: int, user_id: int) -> list:
