@@ -37,7 +37,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, import_scams
+from utilities.scams import find_scam_image, import_scams, learn_images
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -131,19 +131,30 @@ async def respond(guild: discord.Guild, user_id: int, username: str, reason: str
             _clean_up(guild, user_id)
         )
 
+        learnt = 0
+        evidence_id = removed.get("evidence_id")
+
+        if evidence_id and scanner.is_enabled():
+            try:
+                learnt = await learn_images(guild.id, user_id, evidence_id)
+            except Exception as e:
+                Logger.warning(f"Failed to learn the images sent by a compromised account (ID: {user_id}). Check log.", str(e))
+
         Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
-        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": result.get("failed"), "messages": removed.get("count"), "channels": removed.get("channels")})
+        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": result.get("failed"), "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt})
 
         embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
         embed.add_field(name="Reason", value=reason, inline=False)
         embed.add_field(name="Deleted", value=f"{removed.get("count")} message(s) from {len(removed.get("channels"))} channel(s)", inline=False)
+
+        if learnt:
+            embed.add_field(name="Learnt", value=f"{learnt} new image(s), which will be recognised from now on", inline=False)
 
         if result.get("failed") or removed.get("failed"):
             failed = [*result.get("failed"), *([f"delete {removed.get("failed")} message(s)"] if removed.get("failed") else [])]
             embed.add_field(name="Couldn't", value="\n".join(failed), inline=False)
 
         embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
-        evidence_id = removed.get("evidence_id")
         post_log("moderation", embed, guild.id, view=create_media_view("message", evidence_id) if evidence_id else None)
     finally:
         _responding.pop((guild.id, user_id))
