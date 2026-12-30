@@ -208,6 +208,12 @@ class Logs(commands.Cog):
         if points:
             await self._catch_up(min(points))
 
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await self._check_access(guild, min(points, default=None))
+
         # Save everyone's profile picture, as the old one might disappear when it's changed
         for server_config in config.get("servers") or []:
             guild = self.bot.get_guild(server_config.get("guild_id"))
@@ -324,6 +330,25 @@ class Logs(commands.Cog):
         file = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted_messages.txt")
         post_log("messages", embed, payload.guild_id, file=file)
 
+    # ==============
+    # CHANNEL ACCESS
+    # ==============
+
+    # Changing a category does this for every channel that's synced to it too
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        if before.overwrites != after.overwrites:
+            await self._check_access(after.guild)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        await self._check_access(channel.guild)
+
+    @commands.Cog.listener()
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        if before.permissions != after.permissions and after in after.guild.me.roles:
+            await self._check_access(after.guild)
+
     # ==================
     # MEMBERS & PROFILES
     # ==================
@@ -386,6 +411,10 @@ class Logs(commands.Cog):
                 "added": [role.id for role in after.roles if role not in before.roles],
                 "removed": [role.id for role in before.roles if role not in after.roles]
             })
+
+            # The bot's own roles decide which channels it can read
+            if after.id == self.bot.user.id:
+                await self._check_access(after.guild)
 
     # Changes to someone's profile everywhere on Discord
     @commands.Cog.listener()
@@ -820,19 +849,12 @@ class Logs(commands.Cog):
 
             for channel in await self._get_channels(after.id, skipped):
                 try:
-                    if channel.id in skipped:
-                        # Go back to when it was first skipped, as nothing sent since then has been seen
-                        count += await self._catch_up_skipped(channel, min(after.id, skipped.get(channel.id)))
-                        continue
-
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
                         if await self._log_message(message):
                             count += 1
                 except (discord.Forbidden, discord.NotFound) as e:
-                    # Trying everything again won't help, and would mean starting from the same message forever
-                    if channel.id not in skipped:
-                        await logs.save_skipped_channel(channel.id, after.id)
-                        Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
+                    # Trying again won't help, and would mean starting from the same message forever
+                    Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
                 except Exception as e:
                     failed = True
                     Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again next time the bot connects. Check log.", str(e))
@@ -860,6 +882,31 @@ class Logs(commands.Cog):
 
         return count
 
+    # Remembers any channel the bot can't read & which message to start from, and catches up on any that it now can
+    async def _check_access(self, guild: discord.Guild, message_id: int = None):
+        if not logs.is_logged(guild.id):
+            return
+
+        async with self.catch_up_lock:
+            try:
+                skipped = await logs.fetch_skipped_channels()
+            except Exception as e:
+                Logger.warning(f"Failed to check which channels the bot can read in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+                return
+
+            for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels]:
+                if not logs.is_logged(guild.id, channel.id) or self._is_readable(channel) == (channel.id not in skipped):
+                    continue
+
+                try:
+                    if channel.id in skipped:
+                        await self._catch_up_skipped(channel, skipped.get(channel.id))
+                    else:
+                        await logs.save_skipped_channel(channel.id, message_id or discord.utils.time_snowflake(discord.utils.utcnow()))
+                        Logger.warning(f"The bot can't read channel (ID: {channel.id}). It will catch up on what it missed once it can.")
+                except Exception as e:
+                    Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again next time the bot connects. Check log.", str(e))
+
     # Check if the bot can read what has been sent in a channel
     def _is_readable(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:
         # Discord only sends threads that the bot can see
@@ -874,7 +921,7 @@ class Logs(commands.Cog):
 
         return permissions.view_channel and permissions.read_message_history
 
-    # Fetch every channel that has messages newer than a certain one, along with any that were skipped before
+    # Fetch every channel that has messages newer than a certain one, besides any that _check_access() deals with
     async def _get_channels(self, message_id: int, skipped: dict) -> list:
         channels = []
 
@@ -888,8 +935,10 @@ class Logs(commands.Cog):
                 if not logs.is_logged(guild.id, channel.id):
                     continue
 
-                # Include any the bot can't read even if there's nothing new, so it's known where to start from if that changes
-                if (channel.last_message_id and channel.last_message_id > message_id) or channel.id in skipped or not self._is_readable(channel):
+                if channel.id in skipped or not self._is_readable(channel):
+                    continue
+
+                if channel.last_message_id and channel.last_message_id > message_id:
                     channels.append(channel)
 
         try:
