@@ -151,7 +151,7 @@ class Invites(commands.Cog):
                 return
 
             # Cap the output so huge lists cannot overflow the embed description limit
-            lines = [f"<@{user_id}> - added by <@{added_by_id}> <t:{int(added_at.timestamp())}:R>" for user_id, added_by_id, added_at in entries[:25]]
+            lines = [f"<@{user_id}> - added by <@{added_by_id}> <t:{int(added_at)}:R>" for user_id, added_by_id, added_at in entries[:25]]
 
             if len(entries) > 25:
                 lines.append(f"...and {len(entries) - 25} more.")
@@ -220,8 +220,7 @@ class Invites(commands.Cog):
             return
 
         # Match the live countdown used on the original join message
-        join_time = join_state.get("pending_join_time")
-        deadline = f"<t:{int(join_time.timestamp() + 86400)}:R>" if join_time else "when their 24 hour window expires"
+        deadline = f"<t:{int(join_state.get("pending_join_time") + 86400)}:R>"
 
         embed = Embeds.warning(f"<@{member.id}> left before verifying. They will still be banned {deadline} unless they rejoin and are verified.")
 
@@ -541,7 +540,7 @@ class Invites(commands.Cog):
             join_time = join_state.get("pending_join_time")
 
             # An entry from before they joined is left over from last time, so it doesn't count
-            if quarantine or (join_time and join_time.timestamp() >= member.joined_at.timestamp() - 60):
+            if quarantine or (join_time and join_time >= member.joined_at.timestamp() - 60):
                 continue
 
             try:

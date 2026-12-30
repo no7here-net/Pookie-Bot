@@ -82,7 +82,7 @@ async def preverify_list(guild_id: int) -> dict:
     try:
         async with db.conn_pool.acquire() as conn:
             async with conn.cursor() as cur:
-                await cur.execute("SELECT user_id, added_by_id, added_at FROM pre_verified WHERE guild_id = %s ORDER BY added_at ASC", (guild_id,))
+                await cur.execute("SELECT user_id, added_by_id, UNIX_TIMESTAMP(added_at) FROM pre_verified WHERE guild_id = %s ORDER BY added_at ASC", (guild_id,))
                 entries = await cur.fetchall()
 
         return {
@@ -106,7 +106,7 @@ async def fetch_join_state(guild_id: int, user_id: int) -> dict:
                     SELECT
                         p.added_by_id,
                         pv.message_id,
-                        pv.join_time
+                        UNIX_TIMESTAMP(pv.join_time)
                     FROM (SELECT %s AS user_id, %s AS guild_id) AS target
                     LEFT JOIN pre_verified p ON p.user_id = target.user_id AND p.guild_id = target.guild_id
                     LEFT JOIN pending_verifications pv ON pv.user_id = target.user_id AND pv.guild_id = target.guild_id

@@ -139,7 +139,7 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
 # Fetch everyone who is quarantined in a guild, oldest first
 async def quarantine_list(guild_id: int) -> dict:
     try:
-        entries = await fetch_rows("SELECT user_id, added_by_id, reason, timestamp FROM quarantine WHERE guild_id = %s ORDER BY timestamp ASC", (guild_id,))
+        entries = await fetch_rows("SELECT user_id, added_by_id, reason, UNIX_TIMESTAMP(timestamp) FROM quarantine WHERE guild_id = %s ORDER BY timestamp ASC", (guild_id,))
 
         return {
             "success": True,
