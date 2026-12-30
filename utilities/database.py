@@ -342,6 +342,15 @@ async def init_db():
                         )
                     """)
 
+                    # 19. Scam Phrases (points are how much each one counts towards text being a scam)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS scam_phrases (
+                            phrase VARCHAR(200) PRIMARY KEY,
+                            points INT NOT NULL,
+                            added_at DATETIME(3) NOT NULL
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))

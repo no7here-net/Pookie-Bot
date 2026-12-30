@@ -5,3 +5,4 @@ mcrcon>=0.7.0
 b2sdk>=2.13.6
 tzdata>=2024.1
 emoji>=2.16.0
+rapidfuzz>=3.14.0
