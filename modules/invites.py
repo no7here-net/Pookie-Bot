@@ -251,11 +251,12 @@ class Invites(commands.Cog):
         if not server_config:
             return
 
-        # Only members still pending have a message worth editing
+        # Only members still pending have anything to update
         join_state = await fetch_join_state(member.guild.id, member.id)
         message_id = join_state.get("pending_message_id")
 
-        if not message_id:
+        # There might not be a message if it couldn't be sent, so check when they joined instead
+        if not join_state.get("pending_join_time"):
             return
 
         # A ban raises this event too, and the ban path writes its own message, so don't overwrite it
@@ -266,6 +267,20 @@ class Invites(commands.Cog):
             pass
         except Exception:
             Logger.warning(f"\"{member.name}\" (ID: {member.id}) left whilst pending but the ban list could not be checked. Updating their join message anyway.")
+
+        # They were verified by hand or the database failed when they were, so there is nothing left to wait for
+        verified_role_id = (server_config.get("roles") or {}).get("verified")
+
+        if any(role.id == verified_role_id for role in member.roles):
+            try:
+                await clear_pending(member.guild.id, member.id)
+            except Exception as e:
+                Logger.error(f"\"{member.name}\" (ID: {member.id}) left after being verified but could not be removed from pending verifications, so they will be banned. Manual correction required. Check log.", str(e))
+                return
+
+            await self._retire_join_message(member.guild, server_config, message_id, Embeds.info(f"<@{member.id}> was verified, but has since left the server."))
+            Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) after being verified, so they were removed from pending verifications.")
+            return
 
         # Match the live countdown used on the original join message
         join_time = join_state.get("pending_join_time")
