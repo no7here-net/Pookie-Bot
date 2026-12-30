@@ -99,18 +99,29 @@ def check_message(message: discord.Message) -> str | None:
 
     messages = [other for other in _get_recent(message.guild.id, message.author.id) if _is_comparable(other)]
 
-    # Nobody can switch channel & send something this quickly
-    burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
-    channels = {other.channel.id for other in burst}
-
-    if len(channels) >= (antiscam.get("burst_channels") or 2):
-        return f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in burst)}ms."
+    burst_limit = antiscam.get("burst_channels") or 2
+    fingerprint = _get_fingerprint(message)
 
     # Short messages without anything attached could easily be the same by accident
-    if not message.attachments and "@" not in message.content and len(message.content) < 10:
+    is_short = not message.attachments and "@" not in message.content and len(message.content) < 10
+
+    # Nobody can switch channel & send something this quickly
+    burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
+    matching = [other for other in burst if _get_fingerprint(other) == fingerprint]
+
+    # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
+    if is_short or len({other.channel.id for other in matching}) < burst_limit:
+        matching = burst
+        burst_limit += 1
+
+    channels = {other.channel.id for other in matching}
+
+    if len(channels) >= burst_limit:
+        return f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in matching)}ms."
+
+    if is_short:
         return None
 
-    fingerprint = _get_fingerprint(message)
     duplicates = [other for other in messages if _get_gap(message, other) <= (antiscam.get("duplicate_seconds") or 15) * 1000 and _get_fingerprint(other) == fingerprint]
     channels = {other.channel.id for other in duplicates}
 
