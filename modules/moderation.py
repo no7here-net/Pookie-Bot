@@ -20,7 +20,7 @@
 # - Echo command
 # - Quarantine command
 # - Commands for managing known scams
-# - Anti-scam, which checks messages as they are sent & AutoMod rules that count as a scam
+# - Anti-scam, which checks messages as they are sent, AutoMod rules that count as a scam & reports through DMs
 
 import datetime
 import re
@@ -35,9 +35,12 @@ from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, is_admin
+from utilities.interactions import ReportButton
+from utilities.logs import get_guild_id
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.database import is_quarantined
+from utilities.reports import handle_report
 from utilities.posts import shorten
 
 # Require bot admin for commands that change what counts as a scam
@@ -52,6 +55,8 @@ class Moderation(commands.Cog):
 
     # Starts scanning images when cog starts
     async def cog_load(self):
+        # Keeps the buttons on old reports working after a restart
+        self.bot.add_dynamic_items(ReportButton)
         await start(self.bot)
 
     async def cog_unload(self):
@@ -260,8 +265,17 @@ class Moderation(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        # Bots & webhooks aren't anyone's account, and DMs can't be moderated
-        if message.author.bot or message.webhook_id or not message.guild or not get_guild_config(message.guild.id):
+        # Bots & webhooks aren't anyone's account
+        if message.author.bot or message.webhook_id:
+            return
+
+        # Forwarding something to the bot reports it, anything else in DMs is ignored
+        if not get_guild_id(message):
+            if message.message_snapshots:
+                await handle_report(self.bot, message)
+            return
+
+        if not message.guild or not get_guild_config(message.guild.id):
             return
 
         reason = check_message(message)

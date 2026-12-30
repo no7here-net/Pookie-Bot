@@ -19,6 +19,7 @@
 # Handles interactions like buttons
 # Manages Accept / Ban buttons for invite system
 # Shows saved media to bot admins
+# Marks reported messages as scams
 # Changes page in wrapped
 
 import discord
@@ -30,6 +31,7 @@ from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
 from utilities.helpers import is_admin
 from utilities.invites import process_verification, process_ban
+from utilities.scams import learn_images
 from utilities.wrapped import build_page, get_pages
 
 class VerificationView(discord.ui.View):
@@ -154,6 +156,59 @@ class MediaButton(discord.ui.DynamicItem[discord.ui.Button], template=r"media:(?
 def create_media_view(kind: str, reference_id: int) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
     view.add_item(MediaButton(kind, reference_id))
+    return view
+
+# Button on reports for remembering the images in them as scams, which also carries on working after a restart
+class ReportButton(discord.ui.DynamicItem[discord.ui.Button], template=r"report:(?P<id>\d+)"):
+    def __init__(self, message_id: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="Mark as a scam",
+            custom_id=f"report:{message_id}"
+        ))
+        self.message_id = message_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["id"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user.id):
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to mark a report as a scam (Message ID: {self.message_id}) but was blocked as they do not have permission.")
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            learnt = await learn_images(0, 0, self.message_id, "reported through DMs")
+        except Exception as e:
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to mark a report as a scam (Message ID: {self.message_id}) but it failed. Check log.", str(e))
+            embed = Embeds.error("Couldn't mark it as a scam right now. Try again shortly.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        if not learnt:
+            embed = Embeds.error("There's nothing to remember. The images are already known, too plain to recognise or no longer saved.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) marked a report as a scam, and {learnt} image(s) were learnt from it (Message ID: {self.message_id}).")
+
+        # Say what happened on the original & remove this button
+        original = interaction.message.embeds[0]
+        original.add_field(name="Marked as a scam", value=f"By <@{interaction.user.id}>", inline=False)
+        await interaction.message.edit(embed=original, view=create_media_view("message", self.message_id))
+
+        embed = Embeds.success(f"{learnt} image(s) will be recognised as scams from now on.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+# Creates a view with the media & report buttons
+def create_report_view(message_id: int) -> discord.ui.View:
+    view = create_media_view("message", message_id)
+    view.add_item(ReportButton(message_id))
     return view
 
 # Shows saved media from a message, or someone's saved profile pictures. The interaction must already be deferred

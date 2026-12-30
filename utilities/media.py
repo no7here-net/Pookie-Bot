@@ -203,13 +203,15 @@ async def queue_missing_avatars(guild: discord.Guild):
 # Waits for the attachments in a message to be downloaded before it's deleted, as Discord removes them along with it. Returns whether they all were in time
 async def wait_for_message(message: discord.Message, seconds: int) -> bool:
     # Nothing would ever be downloaded
-    if not _workers or not message.attachments:
+    count = sum(len(part.attachments) for part in [message, *message.message_snapshots])
+
+    if not _workers or not count:
         return False
 
     for _ in range(seconds * 4):
-        rows = await fetch_rows("SELECT COUNT(*) FROM media_history WHERE reference_id = %s AND context = 'attachment' AND status != 'pending'", (message.id,))
+        rows = await fetch_rows("SELECT COUNT(*) FROM media_history WHERE reference_id = %s AND context IN ('attachment', 'forward') AND status != 'pending'", (message.id,))
 
-        if rows[0][0] >= len(message.attachments):
+        if rows[0][0] >= count:
             return True
         await asyncio.sleep(0.25)
 
