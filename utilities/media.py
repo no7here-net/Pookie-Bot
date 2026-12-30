@@ -510,6 +510,9 @@ async def _download_next(large: bool) -> bool:
             if isinstance(e, MediaUnavailable) or attempts >= 8:
                 is_updated = await run_query("UPDATE media_history SET status = 'failed', error = %s WHERE event_uuid = %s AND status = 'pending'", (error, event_uuid,))
 
+                # The scanner could be waiting for this one
+                _wake_workers()
+
                 # It isn't worth a warning if it was cancelled, even if that was before it had been queued
                 if is_updated and reference_id not in _cancelled:
                     Logger.warning(f"Failed to save \"{filename}\" from {context} (ID: {reference_id}). Check log.", error, task=True)

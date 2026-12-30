@@ -25,6 +25,7 @@ import os
 from discord.ext import commands
 from discord import app_commands
 
+from utilities.antiscam import finish_responding
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.output import Logger
@@ -89,6 +90,12 @@ class PookieBot(commands.Bot):
             await close_http_session()
         except Exception as e:
             Logger.warning("Failed to close the shared HTTP session cleanly.", str(e))
+
+        # Finish dealing with any compromised accounts, as only half of it could've been done
+        try:
+            await finish_responding()
+        except Exception as e:
+            Logger.warning("Failed to finish dealing with compromised accounts cleanly.", str(e))
 
         # Send any logs still waiting to be posted, as this needs the connection to Discord
         Logger.info("Bot is disconnecting from Discord.")

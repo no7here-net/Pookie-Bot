@@ -117,8 +117,8 @@ class Moderation(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         if action == "add":
-            if user.bot:
-                embed = Embeds.error("Bots can't be quarantined.")
+            if user.id == self.bot.user.id:
+                embed = Embeds.error("I can't quarantine myself.")
                 await interaction.followup.send(embed=embed, ephemeral=True)
                 return
 
