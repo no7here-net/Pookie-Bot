@@ -21,12 +21,15 @@
 # - Guild config finder
 # - Emoji finder
 # - HEX converter (for embed colours)
-# - Startup checks that numeric values are valid & required emojis are present
+# - Checks that numeric values, emojis, colours & the time zone are valid
 
 # Imports nothing from the project except the logger, to avoid circular import issues.
 
 import json
 import os
+import re
+
+from zoneinfo import ZoneInfo
 
 from utilities.output import Logger
 
@@ -76,6 +79,53 @@ def _validate_numeric(new_config: dict) -> str | None:
 
     return None
 
+# Checks everything that would otherwise only fail once something tried to use it, returning what's wrong or None if it's fine
+def _validate(new_config: dict) -> str | None:
+    if not isinstance(new_config, dict):
+        return "config.json has to be an object"
+
+    customisation = new_config.get("customisation") or {}
+    sections = {key: new_config.get(key) for key in ("auth", "modules", "minecraft", "media", "quarantine", "antiscam", "wrapped", "customisation")}
+
+    if isinstance(customisation, dict):
+        sections.update({key: customisation.get(key) for key in ("emojis", "colours")})
+    if isinstance(new_config.get("minecraft"), dict):
+        servers = new_config.get("minecraft").get("servers")
+        sections["minecraft.servers"] = servers
+
+        if isinstance(servers, dict):
+            sections.update({f"minecraft.servers.{name}": server for name, server in servers.items()})
+
+    for key, value in sections.items():
+        if value is not None and not isinstance(value, dict):
+            return f"\"{key}\" must be an object, but was {value!r}"
+
+    error = _validate_numeric(new_config)
+
+    if error:
+        return error
+
+    for name in ("success", "warning", "error", "info"):
+        emoji = (customisation.get("emojis") or {}).get(name)
+
+        if not emoji or not isinstance(emoji, str):
+            return f"emoji \"{name}\" must be text, but was {emoji!r}"
+
+        colour = (customisation.get("colours") or {}).get(name)
+
+        # Colours are optional, as there's a default
+        if colour and not (isinstance(colour, str) and re.fullmatch(r"[0-9a-fA-F]{6}", colour)):
+            return f"colour \"{name}\" must be 6 HEX characters in quotes, but was {colour!r}"
+
+    timezone = (new_config.get("wrapped") or {}).get("timezone")
+
+    try:
+        ZoneInfo(timezone or "Europe/London")
+    except Exception:
+        return f"\"wrapped.timezone\" must be a time zone such as \"Europe/London\", but was {timezone!r}"
+
+    return None
+
 # Add a function to reload config
 def reload_config():
     try:
@@ -87,21 +137,23 @@ def reload_config():
             Logger.warning("Config reload aborted: config.json is empty.")
             return False
 
-        # Reject bad numeric values, keeping the previous config rather than letting a typo reach a comparison or a socket timeout
-        error = _validate_numeric(new_config)
+        # Reject bad values, keeping the previous config rather than letting a typo reach whatever uses it
+        error = _validate(new_config)
 
         if error:
             Logger.warning(f"Config reload aborted: {error}.")
             return False
 
-        # Update config after passing check
-        config.clear()
+        # Update config after passing check. Anything removed goes last, as other threads could be reading it & it should never be empty
         config.update(new_config)
+
+        for key in set(config) - set(new_config):
+            del config[key]
 
         return True
 
-    except (FileNotFoundError, json.JSONDecodeError) as e:
-        # Catch missing files or broken JSON formatting, keeping the old config safe
+    except (OSError, ValueError) as e:
+        # Catch files that are missing or can't be read & broken JSON formatting, keeping the old config safe
         Logger.error("Failed to reload config.json. The previous config has been kept until reboot. Check log.", str(e))
         return False
 
@@ -122,18 +174,9 @@ def get_colour(name: str) -> int:
     value = colours.get(name)
     return int(value if value else "2fbffd", 16)
 
-# Reject bad numeric values on start-up too, as there is no previous config to keep
-error = _validate_numeric(config)
+# Reject bad values on start-up too, as there is no previous config to keep
+error = _validate(config)
 
 if error:
     Logger.error(f"Invalid value in config.json: {error}.")
     raise SystemExit(1)
-
-# Verify emojis are present and working
-for name in ["success", "warning", "error", "info"]:
-    customisation = config.get("customisation") or {}
-    emojis = customisation.get("emojis") or {}
-
-    if not emojis.get(name):
-        Logger.error(f"Failed to find emoji \"{name}\" in config.json.")
-        raise SystemExit(1)

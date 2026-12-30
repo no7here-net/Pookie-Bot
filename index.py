@@ -85,12 +85,6 @@ class PookieBot(commands.Bot):
 
     # Gracefully release shared resources when the bot shuts down
     async def close(self):
-        # Close the shared HTTP session used for Mojang / avatar lookups
-        try:
-            await close_http_session()
-        except Exception as e:
-            Logger.warning("Failed to close the shared HTTP session cleanly.", str(e))
-
         # Finish dealing with any compromised accounts, as only half of it could've been done
         try:
             await finish_responding()
@@ -107,6 +101,12 @@ class PookieBot(commands.Bot):
 
         # Disconnect from Discord before the database closes, as the modules still need it whilst they're stopping
         await super().close()
+
+        # Close the shared HTTP session used for Mojang / avatar lookups
+        try:
+            await close_http_session()
+        except Exception as e:
+            Logger.warning("Failed to close the shared HTTP session cleanly.", str(e))
 
         # Let any events that are still being saved finish first
         try:
@@ -138,10 +138,13 @@ class PookieBot(commands.Bot):
     async def _send_error_embed(self, interaction: discord.Interaction, description: str):
         embed = Embeds.error(description)
 
-        if interaction.response.is_done():
-            await interaction.followup.send(embed=embed, ephemeral=True)
-        else:
-            await interaction.response.send_message(embed=embed, ephemeral=True)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception as e:
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) could not be told about an error with a command. Check log.", str(e) or type(e).__name__)
 
     # Slash command error handler
     async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):

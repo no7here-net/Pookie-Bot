@@ -122,7 +122,11 @@ class Logger:
         # Pass it on to Discord, unless it's about posting to Discord failing as that would never end
         if post:
             if cls._listener:
-                cls._listener(label, message, output)
+                try:
+                    cls._listener(label, message, output)
+                except Exception as e:
+                    # Logging something should never be what causes an error, such as another thread doing it whilst shutting down
+                    cls._print_fallback("Failed to pass an entry on to Discord.", e)
             else:
                 cls._backlog.append((label, message, output))
 
@@ -165,7 +169,7 @@ try:
         os.mkdir("logs")
 except Exception as e:
     # Print via the shared emergency printer
-    Logger._print_fallback("Failed to start background logging worker thread.", e)
+    Logger._print_fallback("Failed to create the log folder.", e)
 
     # Abort
     raise SystemExit(1) from None
