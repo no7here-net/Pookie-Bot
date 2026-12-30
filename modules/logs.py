@@ -867,15 +867,27 @@ class Logs(commands.Cog):
             if count:
                 Logger.info(f"Caught up on {count} messages sent whilst offline.")
 
-    # Saves every message sent in a channel whilst the bot couldn't read it, returning how many were new
-    async def _catch_up_skipped(self, channel: discord.abc.Messageable, message_id: int) -> int:
+    # Saves every message sent in a channel & its threads whilst the bot couldn't read it, returning how many were new
+    async def _catch_up_skipped(self, channel: discord.abc.GuildChannel, message_id: int) -> int:
         started_at = discord.utils.utcnow()
         count = 0
 
-        async for message in channel.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
-            # Anything sent since this started is treated as normal
-            if await self._log_message(message, message.created_at < started_at):
-                count += 1
+        # Forums only have posts, which are the same as threads to Discord
+        channels = [] if isinstance(channel, discord.ForumChannel) else [channel]
+
+        if isinstance(channel, (discord.TextChannel, discord.ForumChannel)):
+            # The bot isn't always told about these as soon as it's given access, so ask for them
+            channels += [thread for thread in await channel.guild.active_threads() if thread.parent_id == channel.id]
+            channels += await self._get_archived_threads(channel, message_id)
+
+        for current in channels:
+            if not logs.is_logged(channel.guild.id, current.id):
+                continue
+
+            async for message in current.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
+                # Anything sent since this started is treated as normal
+                if await self._log_message(message, message.created_at < started_at):
+                    count += 1
 
         await logs.clear_state(f"skipped_{channel.id}")
         Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on {count} messages sent since it was first skipped.")
@@ -894,7 +906,7 @@ class Logs(commands.Cog):
                 Logger.warning(f"Failed to check which channels the bot can read in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
                 return
 
-            for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels]:
+            for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.forums]:
                 if not logs.is_logged(guild.id, channel.id) or self._is_readable(channel) == (channel.id not in skipped):
                     continue
 
@@ -935,11 +947,24 @@ class Logs(commands.Cog):
                 if not logs.is_logged(guild.id, channel.id):
                     continue
 
-                if channel.id in skipped or not self._is_readable(channel):
+                # Threads can be read by anyone who can read the channel they're in
+                parent_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+
+                if parent_id in skipped or not self._is_readable(channel):
                     continue
 
                 if channel.last_message_id and channel.last_message_id > message_id:
                     channels.append(channel)
+
+            # Threads could have been archived before the bot came back, and Discord only sends the active ones
+            for channel in [*guild.text_channels, *guild.forums]:
+                if channel.id in skipped or not self._is_readable(channel):
+                    continue
+
+                try:
+                    channels += [thread for thread in await self._get_archived_threads(channel, message_id) if logs.is_logged(guild.id, thread.id)]
+                except Exception as e:
+                    Logger.warning(f"Failed to fetch archived threads to catch up on in channel (ID: {channel.id}). Check log.", str(e))
 
         try:
             for channel_id in await logs.fetch_dm_channels():
@@ -948,6 +973,24 @@ class Logs(commands.Cog):
             Logger.warning("Failed to fetch DM channels to catch up on. Check log.", str(e))
 
         return channels
+
+    # Fetch every thread in a channel that was archived after a certain message, as nothing can be sent in one that's archived
+    async def _get_archived_threads(self, channel: discord.TextChannel | discord.ForumChannel, message_id: int) -> list:
+        sources = [channel.archived_threads(limit=None)]
+        threads = []
+
+        # Private threads have their own list, which needs Manage Threads
+        if isinstance(channel, discord.TextChannel) and not channel.is_news() and channel.permissions_for(channel.guild.me).manage_threads:
+            sources.append(channel.archived_threads(private=True, limit=None))
+
+        for source in sources:
+            async for thread in source:
+                # The most recently archived come first, so the rest are even older
+                if thread.archive_timestamp < discord.utils.snowflake_time(message_id):
+                    break
+                threads.append(thread)
+
+        return threads
 
 async def setup(bot):
     await bot.add_cog(Logs(bot))
