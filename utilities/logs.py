@@ -67,6 +67,10 @@ def is_logged(guild_id: int | None, channel_id: int = None) -> bool:
 
     return bool(get_guild_config(guild_id))
 
+# Check if a channel is used for logs, or is a thread in one that is
+def is_log_channel(channel: discord.abc.GuildChannel | discord.Thread) -> bool:
+    return any(channel_id in get_log_channels(channel.guild.id).values() for channel_id in (channel.id, getattr(channel, "parent_id", None)) if channel_id)
+
 # Fetch the server a message was sent in, as it's only attached to the message once the server has loaded
 def get_guild_id(message: discord.Message) -> int | None:
     return message.guild.id if message.guild else getattr(message.channel, "guild_id", None)
