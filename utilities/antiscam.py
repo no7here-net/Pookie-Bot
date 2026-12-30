@@ -81,6 +81,13 @@ async def stop():
 
     await scanner.stop()
 
+# Gives any accounts that are being dealt with up to 10 seconds to finish, used before the bot shuts down
+async def finish_responding():
+    for _ in range(50):
+        if not _responding:
+            break
+        await asyncio.sleep(0.2)
+
 # Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam, how likely that is & which messages with attachments gave it away, or None if it doesn't
 def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
