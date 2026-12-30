@@ -119,8 +119,8 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
     count = 0
 
     for file_hash, phash, dhash in rows:
-        # Plain images all look the same as each other, so learning one would match every other one
-        if dhash.bit_count() < 8 or find_scam_image(file_hash, phash, dhash):
+        # Plain images all look the same as each other, so learning one would match every other one. They're nearly all 0s or all 1s depending on which way they fade
+        if min(dhash.bit_count(), 64 - dhash.bit_count()) < 8 or find_scam_image(file_hash, phash, dhash):
             continue
 
         # It might have been forgotten before
@@ -130,6 +130,9 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
             ON DUPLICATE KEY UPDATE name = VALUES(name), added_at = VALUES(added_at), is_forgotten = FALSE
         """, (file_hash, guild_id, user_id, phash, dhash, name, utc_now(),))
         count += 1
+
+        # The next one could be another copy of it
+        _images.append((file_hash, phash, dhash, name))
 
     if count:
         await load_scams()
