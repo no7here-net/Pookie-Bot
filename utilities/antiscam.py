@@ -182,6 +182,10 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
         *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id))
         failed = results[0].get("failed") if results else []
 
+        # Admins can't be timed out, so only tell them the first time in case they carry on
+        if results and results[0].get("is_new") and not await _send_dm(guild, user_id, reason):
+            failed.append("send them a DM")
+
         learnt = 0
         evidence_id = removed.get("evidence_id")
 
@@ -405,6 +409,29 @@ async def _check_text(message_id: int) -> dict | None:
 # Fetch how many points text needs to count as a scam
 def _get_text_limit() -> int:
     return (config.get("antiscam") or {}).get("text_score") or 8
+
+# Tells someone that they've been quarantined & what to do about it, returning whether it could be sent
+async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
+    member = guild.get_member(user_id)
+
+    # They have to be in the server to be sent one
+    if not member:
+        return False
+
+    # Bots can't be sent DMs by other bots
+    if member.bot:
+        return True
+
+    embed = Embeds.warning(f"You were quarantined in **{discord.utils.escape_markdown(guild.name)}**, as your account looks compromised.")
+    embed.add_field(name="Reason", value=reason, inline=False)
+    embed.add_field(name="What to do", value="Change your password & scan your device for malware.", inline=False)
+
+    try:
+        await member.send(embed=embed)
+        return True
+    except Exception as e:
+        Logger.warning(f"\"{member.name}\" (ID: {user_id}) could not be sent a DM about being quarantined. Check log.", str(e))
+        return False
 
 # Fetch everything someone has sent recently, oldest first
 def _get_recent(guild_id: int, user_id: int) -> list:

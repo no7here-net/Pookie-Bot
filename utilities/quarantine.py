@@ -29,10 +29,11 @@ from utilities.invites import verify_member
 from utilities.output import Logger
 from utilities.scams import forget_images
 
-# Locks an account out of the server until it's released, returning anything that couldn't be done
+# Locks an account out of the server until it's released, returning anything that couldn't be done & whether they weren't already quarantined
 async def quarantine_user(guild: discord.Guild, user_id: int, username: str, added_by_id: int, reason: str) -> dict:
     member = guild.get_member(user_id)
     failed = []
+    is_new = True
 
     # Every step is tried even if the one before it failed, starting with whatever stops them the fastest
     if member:
@@ -56,7 +57,8 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
             Logger.warning(f"\"{username}\" (ID: {user_id}) could not have the verified role removed whilst being quarantined. Check log.", str(e))
 
     try:
-        await run_query("INSERT INTO quarantine (user_id, guild_id, added_by_id, reason) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE user_id = user_id", (user_id, guild.id, added_by_id, reason,))
+        # A rowcount of 0 means they were already in there
+        is_new = await run_query("INSERT INTO quarantine (user_id, guild_id, added_by_id, reason) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE user_id = user_id", (user_id, guild.id, added_by_id, reason,)) > 0
         await log_action(guild.id, user_id, added_by_id, "quarantine", reason)
 
         # The gatekeeper ignores anyone who is quarantined, so stop it from verifying or banning them
@@ -67,7 +69,8 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
 
     return {
         "success": not failed,
-        "failed": failed
+        "failed": failed,
+        "is_new": is_new
     }
 
 # Lets an account back into the server, which includes verifying it as that's what quarantining took away
