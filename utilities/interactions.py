@@ -20,6 +20,7 @@
 # Manages Accept / Ban buttons for invite system
 # Shows saved media to bot admins
 # Asks if forwarded messages are being reported & if reports are scams
+# Asks what to do about scams sent whilst the bot was offline
 # Changes page in wrapped
 # Reports errors from any of them
 
@@ -27,12 +28,13 @@ import discord
 import functools
 import time
 
-from utilities import media, reports
+from utilities import antiscam, media, reports
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
-from utilities.helpers import is_admin
+from utilities.helpers import fetch_username, is_admin
 from utilities.invites import process_verification, process_ban
+from utilities.logs import fetch_message
 from utilities.scams import learn_images
 from utilities.wrapped import build_page, get_pages
 
@@ -323,6 +325,79 @@ def create_review_view(message_id: int) -> discord.ui.View:
     view = create_media_view("message", message_id)
     view.add_item(ReviewButton("yes", message_id))
     view.add_item(ReviewButton("no", message_id))
+    return view
+
+# Buttons on the log of a scam that was sent whilst the bot was offline, for deciding what to do about it
+class OfflineButton(discord.ui.DynamicItem[discord.ui.Button], template=r"offline:(?P<answer>yes|no):(?P<user_id>\d+):(?P<channel_id>\d+):(?P<id>\d+)"):
+    def __init__(self, answer: str, user_id: int, channel_id: int, message_id: int):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="Quarantine" if answer == "yes" else "Ignore",
+            emoji=discord.PartialEmoji.from_str(get_emoji("success" if answer == "yes" else "error")),
+            custom_id=f"offline:{answer}:{user_id}:{channel_id}:{message_id}"
+        ))
+        self.answer = answer
+        self.user_id = user_id
+        self.channel_id = channel_id
+        self.message_id = message_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["answer"], int(match["user_id"]), int(match["channel_id"]), int(match["id"]))
+
+    @handle_errors
+    @one_at_a_time
+    async def callback(self, interaction: discord.Interaction):
+        # Same as the quarantine command, besides nobody being able to decide on their own messages
+        if interaction.user.id == self.user_id or not (interaction.user.guild_permissions.administrator or is_admin(interaction.user.id)):
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to decide on a scam sent whilst offline (Message ID: {self.message_id}) but was blocked as they do not have permission.")
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        original = interaction.message.embeds[0]
+        decision = "Ignored"
+
+        if self.answer == "yes":
+            fields = {field.name: field.value for field in original.fields}
+            message = await fetch_message(self.message_id)
+            member = interaction.guild.get_member(self.user_id)
+            username = member.name if member else await fetch_username(interaction.client, self.user_id)
+
+            # Webhooks & apps that aren't in the server can only have their messages deleted
+            can_quarantine = bool(member) or not (message or {}).get("is_bot")
+            decision = "Quarantined" if can_quarantine else "Messages deleted"
+
+            await antiscam.respond(interaction.guild, self.user_id, username, {
+                "reason": fields.get("Reason"),
+                "confidence": int(fields.get("Confidence").rstrip("%")),
+                "phrases": fields.get("Phrases").split("\n") if fields.get("Phrases") else None,
+                "messages": {self.message_id: self.channel_id},
+                "channel_id": self.channel_id,
+                "sent_at": discord.utils.snowflake_time(self.message_id),
+                "added_by_id": interaction.user.id
+            }, can_quarantine)
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) {"dealt with" if self.answer == "yes" else "ignored"} a scam sent whilst the bot was offline (Message ID: {self.message_id}).")
+
+        # Say what was decided on the original & remove these buttons
+        original.add_field(name="Decision", value=f"{decision} by <@{interaction.user.id}>", inline=False)
+        await update_message(interaction, original, create_media_view("message", self.message_id))
+
+        if self.answer == "yes":
+            embed = Embeds.success(f"<@{self.user_id}> has been dealt with. The moderation log says if there's anything that couldn't be done.")
+        else:
+            embed = Embeds.success("Nothing was done about the message.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+# Creates a view asking what to do about a scam that was sent whilst the bot was offline, along with the media button
+def create_offline_view(user_id: int, channel_id: int, message_id: int) -> discord.ui.View:
+    view = create_media_view("message", message_id)
+    view.add_item(OfflineButton("yes", user_id, channel_id, message_id))
+    view.add_item(OfflineButton("no", user_id, channel_id, message_id))
     return view
 
 # Shows saved media from a message, or someone's saved profile pictures. The interaction must already be deferred

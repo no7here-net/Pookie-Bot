@@ -410,6 +410,7 @@ async def _upgrade_tables(cur):
                 ADD COLUMN IF NOT EXISTS scan_status VARCHAR(20) NOT NULL DEFAULT 'none' AFTER error,
                 ADD COLUMN IF NOT EXISTS is_review BOOLEAN NOT NULL DEFAULT FALSE AFTER scan_status,
                 ADD COLUMN IF NOT EXISTS is_backlog BOOLEAN NOT NULL DEFAULT FALSE AFTER is_review,
+                ADD COLUMN IF NOT EXISTS is_offline BOOLEAN NOT NULL DEFAULT FALSE AFTER is_backlog,
                 ADD UNIQUE KEY IF NOT EXISTS unique_use (reference_id, context, source_key),
                 ADD KEY IF NOT EXISTS queue (status, next_attempt_at),
                 ADD KEY IF NOT EXISTS scan_queue (scan_status, timestamp),
