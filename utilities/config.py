@@ -55,7 +55,7 @@ def _validate_numeric(new_config: dict) -> str | None:
 
     antiscam = new_config.get("antiscam") or {}
 
-    for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "image_distance"):
+    for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "image_distance", "text_score"):
         checks.append((f"antiscam.{key}", antiscam.get(key)))
 
     wrapped = new_config.get("wrapped") or {}

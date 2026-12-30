@@ -19,11 +19,16 @@
 # Handles recognising scams that have been seen before
 # - Adding the ones in known_scams.json to the database
 # - Comparing images to them
+# - Scoring text by the phrases in it
 # - Learning new ones & forgetting any that were a mistake
 
 import asyncio
 import json
 import os
+import re
+import unicodedata
+
+from rapidfuzz import fuzz
 
 from utilities.config import config
 from utilities.database import fetch_rows, run_query
@@ -33,11 +38,20 @@ from utilities.output import Logger
 # Every known scam image, along with what it looks like
 _images = []
 
+# Phrases that scams use, along with how many points each one is worth
+_phrases = []
+
 # Adds any scams from known_scams.json that aren't in the database yet, so the file isn't needed after the first time
 async def import_scams():
     try:
-        for file_hash, phash, dhash, name in await asyncio.to_thread(_read_known_scams):
+        images, phrases = await asyncio.to_thread(_read_known_scams)
+
+        for file_hash, phash, dhash, name in images:
             await run_query("INSERT IGNORE INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at) VALUES (%s, 0, 0, %s, %s, %s, %s)", (file_hash, phash, dhash, name, utc_now(),))
+
+        # Unlike images, what a phrase is worth might be changed later
+        for phrase, points in phrases:
+            await run_query("INSERT INTO scam_phrases (phrase, points, added_at) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE points = VALUES(points)", (phrase, points, utc_now(),))
     except Exception as e:
         Logger.warning("Failed to add the scams from known_scams.json to the database. Check log.", str(e) or type(e).__name__)
 
@@ -47,6 +61,7 @@ async def import_scams():
 async def load_scams():
     try:
         _images[:] = await fetch_rows("SELECT DISTINCT file_hash, phash, dhash, name FROM scam_images")
+        _phrases[:] = await fetch_rows("SELECT phrase, points FROM scam_phrases ORDER BY points DESC, phrase")
     except Exception as e:
         Logger.warning("Failed to load known scams from the database. Check log.", str(e))
 
@@ -63,6 +78,20 @@ def find_scam_image(file_hash: str, phash: int = None, dhash: int = None) -> str
             return name
 
     return None
+
+# Adds up the points for every scam phrase in some text, returning the total & which ones they were
+def score_text(text: str) -> tuple:
+    text = _simplify(text)
+    found = []
+
+    for phrase, points in _phrases:
+        simple_phrase = _simplify(phrase)
+
+        # Allows for a few letters being misread. Anything shorter than the phrase would match part of it instead
+        if simple_phrase and len(simple_phrase) <= len(text) and fuzz.partial_ratio(simple_phrase, text) >= 88:
+            found.append((phrase, points))
+
+    return sum(points for _, points in found), [phrase for phrase, _ in found]
 
 # Remembers the images in a message as scams once they've been scanned, returning how many were new
 async def learn_images(guild_id: int, user_id: int, message_id: int) -> int:
@@ -105,11 +134,18 @@ async def forget_images(guild_id: int, user_id: int) -> int:
 # INTERNAL HELPERS
 # ================
 
-def _read_known_scams() -> list:
+def _read_known_scams() -> tuple:
     if not os.path.exists("known_scams.json"):
-        return []
+        return [], []
 
-    with open("known_scams.json") as f:
-        images = json.load(f).get("images") or []
+    with open("known_scams.json", encoding="utf-8") as f:
+        known_scams = json.load(f)
 
-    return [(image["file_hash"], int(image["phash"], 16), int(image["dhash"], 16), image["name"]) for image in images]
+    images = [(image["file_hash"], int(image["phash"], 16), int(image["dhash"], 16), image["name"]) for image in known_scams.get("images") or []]
+    phrases = [(phrase, int(points)) for phrase, points in (known_scams.get("phrases") or {}).items()]
+
+    return images, phrases
+
+# Leaves only letters & numbers, as spaces & punctuation are the first thing to be misread
+def _simplify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", unicodedata.normalize("NFKC", text).lower())

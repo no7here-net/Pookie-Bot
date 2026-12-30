@@ -281,7 +281,7 @@ async def release_file(file_hash: str):
     if await fetch_rows("SELECT 1 FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,)):
         return
 
-    if scanner.is_enabled() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status = 'pending' LIMIT 1", (file_hash,)):
+    if scanner.is_enabled() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (file_hash,)):
         return
 
     _remove_from_cache(file_hash)
@@ -504,8 +504,10 @@ async def _download_next(large: bool) -> bool:
 
             # Give up if Discord doesn't have it, or after 8 attempts which takes about an hour & a half
             if isinstance(e, MediaUnavailable) or attempts >= 8:
-                # Nothing is updated if it was cancelled whilst downloading, which isn't worth a warning
-                if await run_query("UPDATE media_history SET status = 'failed', error = %s WHERE event_uuid = %s AND status = 'pending'", (error, event_uuid,)):
+                is_updated = await run_query("UPDATE media_history SET status = 'failed', error = %s WHERE event_uuid = %s AND status = 'pending'", (error, event_uuid,))
+
+                # It isn't worth a warning if it was cancelled, even if that was before it had been queued
+                if is_updated and reference_id not in _cancelled:
                     Logger.warning(f"Failed to save \"{filename}\" from {context} (ID: {reference_id}). Check log.", error, task=True)
             else:
                 next_attempt_at = utc_now() + datetime.timedelta(seconds=min(5 * 3 ** (attempts - 1), 3600))
@@ -794,7 +796,7 @@ async def _clean_cache():
     waiting = {row[0] for row in await fetch_rows("SELECT file_hash FROM media_files WHERE status = 'cached'")}
 
     if scanner.is_enabled():
-        waiting.update(row[0] for row in await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status = 'pending' AND file_hash IS NOT NULL"))
+        waiting.update(row[0] for row in await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading') AND file_hash IS NOT NULL"))
 
     for name in os.listdir("media_cache"):
         if name in waiting:

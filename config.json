@@ -77,7 +77,8 @@
         "duplicate_seconds": 15,
         "clean_up_minutes": 10,
         "automod_rules": [],
-        "image_distance": 13
+        "image_distance": 13,
+        "text_score": 8
     },
     "wrapped": {
         "timezone": "Europe/London",

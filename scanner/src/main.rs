@@ -17,15 +17,19 @@
 // ========================================================================
 
 // Handles opening images, kept away from the rest of the bot as they can be sent by anyone
-// - Locks itself down so it can't open files, use the network or start anything
-// - Reads images from stdin, each one being 4 bytes for its size & then the file itself
+// - Loads the models for reading text, if it's given the path to both of them
+// - Locks itself down so it can't open files, use the network or start other programs
+// - Reads images from stdin, each one being "l" to look at it or "t" to read its text, then 4 bytes for its size & the file itself
 // - Replies to each one with a line of JSON
 
 use std::error::Error;
 use std::io::{Cursor, Read, Write, stdin, stdout};
 
-use image::{ImageFormat, ImageReader, RgbImage};
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
 use image_hasher::{HashAlg, HasherConfig};
+use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
+use rten::Model;
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use serde_json::{Value, json};
 
@@ -33,24 +37,35 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MAX_FILE_SIZE: usize = 20 * 1024 * 1024;
 const MAX_PIXELS: u64 = 40_000_000;
-const MAX_MEMORY: u64 = 1024 * 1024 * 1024;
+const MAX_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 
-// Everything the scanner is allowed to ask the system for, anything else stops it immediately
-const ALLOWED: [i64; 17] = [
+// Text is still readable at this size, and anything larger only takes longer
+const MAX_TEXT_DIMENSION: u32 = 2000;
+const MAX_TEXT_LENGTH: usize = 20_000;
+
+// Everything the scanner is allowed to ask the system for, anything else is refused
+const ALLOWED: [i64; 18] = [
     libc::SYS_read, libc::SYS_readv, libc::SYS_write, libc::SYS_writev,
     libc::SYS_mmap, libc::SYS_munmap, libc::SYS_mremap, libc::SYS_mprotect, libc::SYS_madvise, libc::SYS_brk,
-    libc::SYS_futex, libc::SYS_getrandom, libc::SYS_clock_gettime, libc::SYS_sigaltstack, libc::SYS_rt_sigreturn,
+    libc::SYS_futex, libc::SYS_sched_yield, libc::SYS_getrandom, libc::SYS_clock_gettime, libc::SYS_sigaltstack, libc::SYS_rt_sigreturn,
     libc::SYS_exit, libc::SYS_exit_group,
 ];
 
 fn main() -> Result<()> {
+    let models: Vec<String> = std::env::args().skip(1).collect();
+    let reader = match models.as_slice() {
+        [detection, recognition] => Some(load_reader(detection, recognition)?),
+        _ => None,
+    };
+
     lock_down()?;
     reply(json!({"ready": true}))?;
 
-    let mut size = [0; 4];
+    let mut request = [0; 5];
 
     // Stops by itself once the bot does, as there is nothing left to read from
-    while stdin().read_exact(&mut size).is_ok() {
+    while stdin().read_exact(&mut request).is_ok() {
+        let [action, size @ ..] = request;
         let size = u32::from_be_bytes(size) as usize;
 
         if size > MAX_FILE_SIZE {
@@ -59,7 +74,12 @@ fn main() -> Result<()> {
 
         let mut file = vec![0; size];
         stdin().read_exact(&mut file)?;
-        reply(scan(&file).unwrap_or_else(|error| json!({"error": error.to_string()})))?;
+
+        let result = match action {
+            b't' => read(&file, reader.as_ref()),
+            _ => look(&file),
+        };
+        reply(result.unwrap_or_else(|error| json!({"error": error.to_string()})))?;
     }
 
     Ok(())
@@ -74,9 +94,9 @@ fn lock_down() -> Result<()> {
     }
 
     let rules = ALLOWED.iter().map(|&call| (call, vec![])).collect();
-    let filter = SeccompFilter::new(rules, SeccompAction::KillProcess, SeccompAction::Allow, std::env::consts::ARCH.try_into()?)?;
+    let filter = SeccompFilter::new(rules, SeccompAction::Errno(libc::EPERM as u32), SeccompAction::Allow, std::env::consts::ARCH.try_into()?)?;
     let program: BpfProgram = filter.try_into()?;
-    seccompiler::apply_filter(&program)?;
+    seccompiler::apply_filter_all_threads(&program)?;
 
     Ok(())
 }
@@ -88,13 +108,43 @@ fn reply(value: Value) -> Result<()> {
     Ok(())
 }
 
-fn scan(file: &[u8]) -> Result<Value> {
+// Works out what an image looks like
+fn look(file: &[u8]) -> Result<Value> {
     let image = open(file)?;
 
     Ok(json!({
         "phash": hash(&image, HashAlg::Median, true),
         "dhash": hash(&image, HashAlg::Gradient, false)
     }))
+}
+
+// Reads the text in an image
+fn read(file: &[u8], reader: Option<&OcrEngine>) -> Result<Value> {
+    let reader = reader.ok_or("There are no models for reading text.")?;
+    let mut image = open(file)?;
+
+    if image.width().max(image.height()) > MAX_TEXT_DIMENSION {
+        image = DynamicImage::from(image).resize(MAX_TEXT_DIMENSION, MAX_TEXT_DIMENSION, FilterType::Triangle).into_rgb8();
+    }
+
+    let input = reader.prepare_input(ImageSource::from_bytes(image.as_raw(), image.dimensions())?)?;
+    let text: String = reader.get_text(&input)?.chars().take(MAX_TEXT_LENGTH).collect();
+
+    Ok(json!({"text": text}))
+}
+
+fn load_reader(detection: &str, recognition: &str) -> Result<OcrEngine> {
+    let engine = OcrEngine::new(OcrEngineParams {
+        detection_model: Some(Model::load_file(detection)?),
+        recognition_model: Some(Model::load_file(recognition)?),
+        ..Default::default()
+    })?;
+
+    // Start every thread it uses now, as that isn't allowed after locking down
+    rayon::broadcast(|_| ());
+    rten::thread_pool().run(|| rayon::broadcast(|_| ()));
+
+    Ok(engine)
 }
 
 // Opens an image based on what's in it rather than what it says it is
