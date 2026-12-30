@@ -182,13 +182,11 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
         *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id))
         failed = results[0].get("failed") if results else []
 
-        # Admins can't be timed out, so only tell anyone the first time in case they carry on
+        # The server owner can't be timed out, so only tell anyone the first time in case they carry on
         if results and results[0].get("is_new"):
-            is_told = await _send_dm(guild, user_id, reason)
-
-            if not is_told:
+            if not await _send_dm(guild, user_id, reason):
                 failed.append("send them a DM")
-            if not await _announce(guild, user_id, reason, scam.get("channel_id"), is_told):
+            if not await _announce(guild, user_id, reason, scam.get("channel_id")):
                 failed.append("tell everyone else")
 
         learnt = 0
@@ -439,7 +437,7 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         return False
 
 # Tells everyone else that someone was quarantined in the channel they gave themselves away in, or general if it was several of them. Returns whether it could be sent
-async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None, is_told: bool) -> bool:
+async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None) -> bool:
     channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
 
     # Nothing is posted if general isn't in the config
