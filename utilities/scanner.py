@@ -26,6 +26,7 @@
 
 import aiohttp
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +34,8 @@ import re
 import shutil
 import signal
 import time
+
+from collections import deque
 
 from utilities.helpers import format_duration
 from utilities.output import Logger
@@ -52,6 +55,11 @@ _MODELS = {
 }
 
 _process = None
+
+# What the scanner last said went wrong & the task reading it
+_errors = deque(maxlen=5)
+_error_reader = None
+
 _is_enabled = False
 _can_read = False
 
@@ -120,12 +128,13 @@ async def read_text(path: str) -> str:
 
 # Sends an image to the scanner along with what to do with it, returning its reply
 async def _request(action: bytes, path: str) -> dict:
+    # Nothing is wrong with the scanner if this fails, so there's no reason to start a new one
+    file = await asyncio.to_thread(_read, path)
+
     async with _lock:
         try:
             if not _process or _process.returncode is not None:
                 await _launch()
-
-            file = await asyncio.to_thread(_read, path)
 
             # Reading text usually takes about a second, but it could be a lot longer on a busy server
             async with asyncio.timeout(60 if action == b"t" else 15):
@@ -133,13 +142,16 @@ async def _request(action: bytes, path: str) -> dict:
                 await _process.stdin.drain()
                 return await _read_reply()
         except BaseException as e:
+            # It might have said why it stopped
+            error = await _read_error() if isinstance(e, OSError) and not isinstance(e, TimeoutError) else ""
+
             # It could be stuck or halfway through a reply, so start again with a new one next time
             await _kill()
 
             if isinstance(e, TimeoutError):
                 raise ScannerError("The scanner took too long.") from None
             if isinstance(e, OSError):
-                raise ScannerError(f"The scanner stopped unexpectedly ({e or type(e).__name__}).") from None
+                raise ScannerError(f"The scanner stopped unexpectedly ({str(e) or type(e).__name__}). {error}".strip()) from None
             raise
 
 # Builds the scanner, which is nearly instant if nothing has changed
@@ -174,7 +186,8 @@ async def _build():
             output = (await process.communicate())[1].decode(errors="replace")
     except BaseException:
         # Cargo starts several other programs, so stop all of them
-        os.killpg(process.pid, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
         await process.wait()
         raise
 
@@ -232,18 +245,20 @@ def _save_model(name: str, file_hash: str, file: bytes) -> bool:
 
 # Starts the scanner & waits until it has locked itself down
 async def _launch():
-    global _process
+    global _process, _error_reader
 
     # Everything the bot has access to is in its environment, so don't pass any of it on. Reading text would otherwise use the entire CPU
     _process = await asyncio.create_subprocess_exec(
         "nice", _PROGRAM, *([f"{_MODELS_FOLDER}/{name}" for name in _MODELS] if _can_read else []),
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
         cwd="/",
         env={"RTEN_NUM_THREADS": "4", "RAYON_NUM_THREADS": "4"},
         limit=1024 * 1024
     )
+    _errors.clear()
+    _error_reader = asyncio.create_task(_collect_errors(_process))
 
     try:
         async with asyncio.timeout(15):
@@ -254,14 +269,23 @@ async def _launch():
         raise
 
 async def _kill():
-    global _process
+    global _process, _error_reader
 
     process = _process
+    error_reader = _error_reader
     _process = None
+    _error_reader = None
 
     if process and process.returncode is None:
-        process.kill()
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
         await process.wait()
+
+    # Nothing it said applies to the next one
+    if error_reader:
+        error_reader.cancel()
+        await asyncio.gather(error_reader, return_exceptions=True)
+    _errors.clear()
 
 def _read(path: str) -> bytes:
     with open(path, "rb") as f:
@@ -271,7 +295,7 @@ async def _read_reply() -> dict:
     line = await _process.stdout.readline()
 
     if not line:
-        raise ScannerError("The scanner stopped unexpectedly.")
+        raise ScannerError(f"The scanner stopped unexpectedly. {await _read_error()}".strip())
 
     try:
         reply = json.loads(line)
@@ -282,6 +306,19 @@ async def _read_reply() -> dict:
         raise ScannerError("The scanner's reply couldn't be read.")
 
     return reply
+
+# Keeps the last few things the scanner said went wrong. They have to be read even if nothing needs them, as it would get stuck once there's no room for more
+async def _collect_errors(process):
+    while text := await process.stderr.read(1000):
+        _errors.append(text.decode(errors="replace"))
+
+# Fetch why the scanner stopped, which is empty if it didn't say
+async def _read_error() -> str:
+    # It's still being read if the scanner only just stopped
+    if _error_reader:
+        await asyncio.wait({_error_reader}, timeout=1)
+
+    return "".join(_errors).strip()
 
 def _parse_hash(value: str) -> int:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value):
