@@ -21,8 +21,10 @@
 # Shows saved media to bot admins
 # Asks if forwarded messages are being reported & if reports are scams
 # Changes page in wrapped
+# Reports errors from any of them
 
 import discord
+import functools
 import time
 
 from utilities import media, reports
@@ -33,6 +35,30 @@ from utilities.helpers import is_admin
 from utilities.invites import process_verification, process_ban
 from utilities.scams import learn_images
 from utilities.wrapped import build_page, get_pages
+
+# Logs an error from a button & tells whoever pressed it, as discord.py reports these through the logging module which is disabled
+async def report_error(interaction: discord.Interaction, error: Exception):
+    Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error with the button \"{interaction.data.get("custom_id")}\". Check log.", str(error) or type(error).__name__)
+    embed = Embeds.error("An unexpected error occurred.")
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(embed=embed, ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+    except Exception as e:
+        Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) could not be told about an error with a button. Check log.", str(e) or type(e).__name__)
+
+# Passes errors from a dynamic button on to report_error(), as those don't have an error handler like views do
+def handle_errors(callback):
+    @functools.wraps(callback)
+    async def wrapper(self, interaction: discord.Interaction):
+        try:
+            await callback(self, interaction)
+        except Exception as e:
+            await report_error(interaction, e)
+
+    return wrapper
 
 class VerificationView(discord.ui.View):
     def __init__(self):
@@ -45,6 +71,9 @@ class VerificationView(discord.ui.View):
                 child.emoji = discord.PartialEmoji.from_str(get_emoji("success"))
             elif child.custom_id == "persistent_view:ban":
                 child.emoji = discord.PartialEmoji.from_str(get_emoji("error"))
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        await report_error(interaction, error)
 
     # Verify button
     @discord.ui.button(
@@ -139,6 +168,7 @@ class MediaButton(discord.ui.DynamicItem[discord.ui.Button], template=r"media:(?
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
         return cls(match["kind"], int(match["id"]))
 
+    @handle_errors
     async def callback(self, interaction: discord.Interaction):
         # Being able to see the log channel isn't enough to see the media itself
         if not is_admin(interaction.user.id):
@@ -174,6 +204,7 @@ class ReportButton(discord.ui.DynamicItem[discord.ui.Button], template=r"report:
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
         return cls(match["answer"], int(match["id"]))
 
+    @handle_errors
     async def callback(self, interaction: discord.Interaction):
         # Remove the buttons straight away, so it can't be reported twice
         if self.answer == "no":
@@ -211,6 +242,7 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
         return cls(match["answer"], int(match["id"]))
 
+    @handle_errors
     async def callback(self, interaction: discord.Interaction):
         if not is_admin(interaction.user.id):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to review a report (Message ID: {self.message_id}) but was blocked as they do not have permission.")
@@ -333,6 +365,7 @@ class WrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrappe
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
         return cls(int(match["year"]), int(match["user_id"]), match["page"])
 
+    @handle_errors
     async def callback(self, interaction: discord.Interaction):
         # Prevent Discord timing out
         await interaction.response.defer()
@@ -354,6 +387,7 @@ class MyWrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrap
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
         return cls(int(match["year"]))
 
+    @handle_errors
     async def callback(self, interaction: discord.Interaction):
         # Prevent Discord timing out
         await interaction.response.defer(ephemeral=True, thinking=True)
