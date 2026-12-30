@@ -21,6 +21,7 @@
 # - Listing everyone who is quarantined
 
 import datetime
+import json
 import discord
 
 from utilities.config import config, get_guild_config
@@ -35,37 +36,40 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
     failed = []
     is_new = True
 
+    # Roles from boosting & other apps can't be removed by anyone
+    roles = [role for role in member.roles if role.is_assignable()] if member else []
+
     # Every step is tried even if the one before it failed, starting with whatever stops them the fastest
-    if member:
-        try:
-            # Discord doesn't allow any longer than 28 days
-            days = min((config.get("quarantine") or {}).get("timeout_days") or 7, 28)
-            await member.timeout(datetime.timedelta(days=days), reason=reason)
-        except Exception as e:
-            failed.append("time them out")
-            Logger.warning(f"\"{username}\" (ID: {user_id}) could not be timed out whilst being quarantined. Check log.", str(e))
-
-        try:
-            role = _get_verified_role(guild)
-
-            if not role:
-                raise LookupError("The verified role cannot be found.")
-            if role in member.roles:
-                await member.remove_roles(role, reason=reason)
-        except Exception as e:
-            failed.append("remove the verified role")
-            Logger.warning(f"\"{username}\" (ID: {user_id}) could not have the verified role removed whilst being quarantined. Check log.", str(e))
+    is_timed_out = await _time_out(member, reason) if member else True
 
     try:
-        # A rowcount of 0 means they were already in there
-        is_new = await run_query("INSERT INTO quarantine (user_id, guild_id, added_by_id, reason) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE user_id = user_id", (user_id, guild.id, added_by_id, reason,)) > 0
+        rows = await fetch_rows("SELECT roles FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
+        is_new = not rows
+
+        # They could've been given more since they were first quarantined, so keep both
+        role_ids = {role.id for role in roles} | set(json.loads(rows[0][0] or "[]") if rows else [])
+
+        # Saved before they're removed, or there would be no way of knowing what to give back
+        await run_query("INSERT INTO quarantine (user_id, guild_id, added_by_id, reason, roles) VALUES (%s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE roles = VALUES(roles)", (user_id, guild.id, added_by_id, reason, json.dumps(sorted(role_ids)),))
         await log_action(guild.id, user_id, added_by_id, "quarantine", reason)
 
         # The gatekeeper ignores anyone who is quarantined, so stop it from verifying or banning them
         await clear_verification_state(guild.id, user_id)
     except Exception as e:
         failed.append("save it to the database")
-        Logger.error(f"\"{username}\" (ID: {user_id}) could not be saved as quarantined, so they could be verified again. Check log.", str(e))
+        Logger.error(f"\"{username}\" (ID: {user_id}) could not be saved as quarantined, so they could be verified again & their roles will have to be given back by hand (IDs: {", ".join(str(role.id) for role in roles) or "none"}). Check log.", str(e))
+
+    if roles:
+        try:
+            # Removes all of them at once, rather than one at a time
+            await member.remove_roles(*roles, reason=reason, atomic=False)
+        except Exception as e:
+            failed.append("remove their roles")
+            Logger.warning(f"\"{username}\" (ID: {user_id}) could not have their roles removed whilst being quarantined. Check log.", str(e))
+
+    # Admins can only be timed out once the role that makes them one is gone
+    if not is_timed_out and not await _time_out(member, reason):
+        failed.append("time them out")
 
     return {
         "success": not failed,
@@ -73,9 +77,12 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
         "is_new": is_new
     }
 
-# Lets an account back into the server, which includes verifying it as that's what quarantining took away
+# Lets an account back into the server, which includes verifying it & giving back every role that quarantining took away
 async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int, is_mistake: bool = False) -> dict:
     try:
+        rows = await fetch_rows("SELECT roles FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
+        role_ids = json.loads(rows[0][0] or "[]") if rows else []
+
         # A rowcount of 0 means there was nothing to delete
         if await run_query("DELETE FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,)) == 0:
             Logger.warning(f"\"{username}\" (ID: {user_id}) could not be released as they are not in the quarantine table.")
@@ -105,9 +112,15 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
             failed.append("remove their timeout")
             Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but their timeout could not be removed. Check log.", str(e))
 
+        if not await _restore_roles(member, role_ids):
+            failed.append("give all of their roles back")
+
         # Bots don't go through verification, so they never had the role to begin with
         if not member.bot and _get_verified_role(guild) not in member.roles and not await verify_member(member):
             failed.append("verify them")
+    elif role_ids:
+        failed.append("give their roles back, as they aren't in the server")
+        Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but isn't in the server, so their roles will have to be given back by hand (IDs: {", ".join(str(role_id) for role_id in role_ids)}).")
 
     # What they sent is still a scam if they've just got their account back, so only forget it if there never was one
     try:
@@ -143,6 +156,36 @@ async def quarantine_list(guild_id: int) -> dict:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Times someone out, returning whether it worked
+async def _time_out(member: discord.Member, reason: str) -> bool:
+    try:
+        # Discord doesn't allow any longer than 28 days
+        days = min((config.get("quarantine") or {}).get("timeout_days") or 7, 28)
+        await member.timeout(datetime.timedelta(days=days), reason=reason)
+        return True
+    except Exception as e:
+        Logger.warning(f"Failed to time out \"{member.name}\" (ID: {member.id}). Check log.", str(e))
+        return False
+
+# Gives back the roles that were taken away from someone, returning whether they got all of them. The verified role is left for verify_member() to deal with
+async def _restore_roles(member: discord.Member, role_ids: list) -> bool:
+    verified_role = _get_verified_role(member.guild)
+    missing = [role_id for role_id in role_ids if not verified_role or role_id != verified_role.id]
+    roles = [role for role in map(member.guild.get_role, missing) if role and role.is_assignable()]
+
+    try:
+        if roles:
+            await member.add_roles(*roles, reason="Released from quarantine.", atomic=False)
+            missing = [role_id for role_id in missing if role_id not in [role.id for role in roles]]
+    except Exception as e:
+        Logger.warning(f"Failed to give roles back to \"{member.name}\" (ID: {member.id}). Check log.", str(e))
+
+    # They could've been deleted or moved above the bot since then
+    if missing:
+        Logger.warning(f"\"{member.name}\" (ID: {member.id}) was released from quarantine without all of their roles, so the rest will have to be given back by hand (IDs: {", ".join(str(role_id) for role_id in missing)}).")
+
+    return not missing
 
 # Fetch the verified role, or None if it's missing from the config or server
 def _get_verified_role(guild: discord.Guild) -> discord.Role | None:

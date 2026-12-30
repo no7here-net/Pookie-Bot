@@ -98,7 +98,7 @@ class Moderation(commands.Cog):
         return
 
     @app_commands.command(name="quarantine", description="Lock a compromised account out of the server or let it back in.")
-    @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also verifies them again.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also forgets any scam images learnt from them.")
+    @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also forgets any scam images learnt from them.")
     async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = "No reason given.", mistake: bool = False):
         # Require bot admin / server admin perms to manage quarantines
         if not (interaction.user.guild_permissions.administrator or is_admin(interaction.user.id)):

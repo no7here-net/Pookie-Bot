@@ -418,6 +418,9 @@ async def _upgrade_tables(cur):
                 ADD KEY IF NOT EXISTS user_media (user_id)
         """)
 
+        # Quarantines - the roles that were taken away, so they can be given back
+        await cur.execute("ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS roles TEXT AFTER reason")
+
         # Images - text is only kept if there's something suspicious in it
         await cur.execute("""
             ALTER TABLE image_scans
