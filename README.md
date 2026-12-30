@@ -11,6 +11,12 @@
         - [ ] London server
         - [ ] Roubaix server
     - [ ] Eval
+- [ ] Anti-scam
+    - [x] Message speed & duplicates
+    - [x] AutoMod rules
+    - [x] Image matching
+    - [ ] Text in images
+    - [ ] Reports through DMs
 - [ ] General
     - [ ] Ping
     - [ ] Status
@@ -44,7 +50,7 @@
     - [ ] Unban
     - [ ] Unmute
     - [ ] Announce
-    - [ ] Quarantine
+    - [x] Quarantine
     - [ ] Auto-mod
 - [x] Stats
     - [x] Message logging
