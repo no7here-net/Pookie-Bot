@@ -99,14 +99,20 @@ class Logs(commands.Cog):
 
         lines = [f"**Events waiting for the database:** {logs.count_unsaved()}"]
 
-        if media.is_enabled():
-            result = await media.fetch_status()
+        try:
+            result = await media.fetch_status() if media.is_enabled() else None
+        except Exception as e:
+            result = {}
+            Logger.warning("Failed to check how much media is saved. Check log.", str(e) or type(e).__name__)
 
+        if result:
             lines.append(f"**Media waiting to download:** {result.get("pending")}")
             lines.append(f"**Media waiting to upload:** {result.get("cached")}")
             lines.append(f"**Media that couldn't be saved:** {result.get("failed")}")
             lines.append(f"**Files in Backblaze:** {result.get("uploaded")} ({result.get("uploaded_size") / 1024 ** 3:.2f} GB)")
             lines.append(f"**Cache used:** {result.get("cache_used") / 1024 ** 2:.0f} MB")
+        elif media.is_enabled():
+            lines.append("**Media:** Couldn't be checked, as the database can't be reached.")
         else:
             lines.append("**Media:** Not being saved, as Backblaze isn't set up.")
 
@@ -490,6 +496,10 @@ class Logs(commands.Cog):
         old_channel = before.channel
         new_channel = after.channel
         actions = []
+
+        # Discord sometimes says someone left without the bot knowing they were there
+        if not old_channel and not new_channel:
+            return
 
         # Work out everything that changed, only posting what isn't None as people mute & deafen themselves constantly
         if not old_channel:

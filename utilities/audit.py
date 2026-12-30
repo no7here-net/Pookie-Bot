@@ -189,7 +189,7 @@ def _simplify(value):
 
 # Mentions whatever an entry is about, or uses its name if it can't be mentioned
 def _describe_target(entry: discord.AuditLogEntry, target_id: int | None, changes: dict) -> str:
-    if target_id and not entry.action.name.endswith("_delete") or entry.action.name.startswith("overwrite_"):
+    if target_id and (not entry.action.name.endswith("_delete") or entry.action.name.startswith("overwrite_")):
         if entry.action.target_type in ("channel", "thread"):
             return f"<#{target_id}>"
         elif entry.action.target_type == "role":

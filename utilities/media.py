@@ -57,6 +57,7 @@ _b2_bucket = None
 # Workers for downloading & uploading, along with an event for each that wakes it up when there is something to do
 _workers = []
 _wake_events = []
+_worker_events = []
 
 # Downloads & uploads currently being worked on, so two workers can't pick the same one
 _in_progress = set()
@@ -79,6 +80,9 @@ _error_logged = False
 
 # Downloads finish one at a time, as the database could otherwise end up waiting on itself
 _finish_lock = asyncio.Lock()
+
+# Several uploads can start at the same time, but only one of them has to log in
+_bucket_lock = asyncio.Lock()
 
 # Raised when a download has to wait until there is space for it
 class CacheFull(Exception):
@@ -114,6 +118,7 @@ async def start(bot: discord.Client):
     for work, large in [(_download_next, False)] * 4 + [(_download_next, True)] + [(_upload_next, False)] * 2 + [(_upload_next, True)]:
         event = asyncio.Event()
         _wake_events.append(event)
+        _worker_events.append(event)
         _workers.append(asyncio.create_task(_run_worker(work, large, event)))
 
 # Stops everything, anything unfinished carries on next time the bot starts
@@ -123,7 +128,10 @@ async def stop():
 
     await asyncio.gather(*_workers, return_exceptions=True)
     _workers.clear()
-    _wake_events.clear()
+
+    # Leave anything added by wake_when_saved() alone, as that isn't part of this
+    _wake_events[:] = [event for event in _wake_events if event not in _worker_events]
+    _worker_events.clear()
     _in_progress.clear()
 
     if _http_session:
@@ -291,7 +299,8 @@ async def release_file(file_hash: str):
 
 # Sets something that gets woken up whenever a file is saved
 def wake_when_saved(event: asyncio.Event):
-    _wake_events.append(event)
+    if event not in _wake_events:
+        _wake_events.append(event)
 
 # Creates a link to a file in Backblaze that stops working after a certain number of seconds
 async def create_link(file_hash: str, duration: int) -> str:
@@ -705,8 +714,14 @@ async def _upload(file_hash: str, size: int, content_type: str):
 
     # Something else removed it, so download it again
     if not get_cached_file(file_hash):
-        await run_query("UPDATE media_history SET status = 'pending', file_hash = NULL, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
-        await run_query("DELETE FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,))
+        # Another download of the same file could be finishing right now
+        async with _finish_lock:
+            if get_cached_file(file_hash):
+                return
+
+            await run_query("UPDATE media_history SET status = 'pending', file_hash = NULL, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
+            await run_query("DELETE FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,))
+
         Logger.warning(f"A file is missing from the media cache (Hash: {file_hash}). It will be downloaded again.", task=True)
         return
 
@@ -753,13 +768,14 @@ async def _remove(file_hash: str, status: str):
 async def _get_bucket():
     global _b2_bucket
 
-    if not _b2_bucket:
-        backblaze = (config.get("auth") or {}).get("backblaze") or {}
-        api = B2Api(InMemoryAccountInfo())
+    async with _bucket_lock:
+        if not _b2_bucket:
+            backblaze = (config.get("auth") or {}).get("backblaze") or {}
+            api = B2Api(InMemoryAccountInfo())
 
-        # Anything from b2sdk has to run in a thread, or the bot would freeze until it's done
-        await asyncio.to_thread(api.authorize_account, os.environ.get(backblaze.get("key_id")), os.environ.get(backblaze.get("application_key")))
-        _b2_bucket = await asyncio.to_thread(api.get_bucket_by_name, backblaze.get("bucket"))
+            # Anything from b2sdk has to run in a thread, or the bot would freeze until it's done
+            await asyncio.to_thread(api.authorize_account, os.environ.get(backblaze.get("key_id")), os.environ.get(backblaze.get("application_key")))
+            _b2_bucket = await asyncio.to_thread(api.get_bucket_by_name, backblaze.get("bucket"))
 
     return _b2_bucket
 
@@ -808,6 +824,7 @@ def _remove_from_cache(name: str):
 # Removes anything left over from the last run that isn't waiting to be uploaded or scanned
 async def _clean_cache():
     os.makedirs("media_cache", exist_ok=True)
+    _cache_sizes.clear()
     waiting = {row[0] for row in await fetch_rows("SELECT file_hash FROM media_files WHERE status = 'cached'")}
 
     if _is_scanning_used():
