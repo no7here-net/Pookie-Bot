@@ -33,6 +33,13 @@ from utilities.database import is_quarantined, clear_pending, clear_verification
 from utilities.interactions import VerificationView
 from utilities.logs import fetch_state, save_state
 
+# Check if a use of the verify command counts towards its limit. Listing doesn't change anything, and neither does forgetting to pick a user
+def is_verify_limited(interaction: discord.Interaction) -> bool:
+    return interaction.namespace.action != "list" and interaction.namespace.user is not None
+
+def get_verify_cooldown(interaction: discord.Interaction) -> app_commands.Cooldown | None:
+    return app_commands.Cooldown(3, 86400) if is_verify_limited(interaction) else None
+
 class Invites(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -46,7 +53,7 @@ class Invites(commands.Cog):
     def cog_unload(self):
         self.verify_sweeper.cancel()
 
-    @app_commands.checks.cooldown(3, 86400)
+    @app_commands.checks.dynamic_cooldown(get_verify_cooldown, key=lambda interaction: (interaction.user.id, is_verify_limited(interaction)))
     @app_commands.command(name="verify", description="Manually verify a user or manage automatic member verification on member join.")
     @app_commands.describe(action="Whether to add, remove, or list pre-verified users. Add also manually verifies existing members.", user="User to target. Required for add and remove.")
     async def verify(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None):
