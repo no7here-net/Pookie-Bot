@@ -29,6 +29,7 @@
 # Event log tables store every timestamp as UTC in DATETIME columns, so nothing is lost or repeated when the clocks change
 
 import aiomysql
+import contextlib
 import warnings
 import uuid
 import os
@@ -77,10 +78,14 @@ async def init_db():
         except Exception:
             no_password_warning()
 
-        async with setup_conn.cursor() as cur:
-            await cur.execute(f"CREATE DATABASE IF NOT EXISTS {db_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-
-        setup_conn.close()
+        try:
+            async with setup_conn.cursor() as cur:
+                await cur.execute(f"CREATE DATABASE IF NOT EXISTS {db_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        except aiomysql.OperationalError as e:
+            # The bot might not be allowed to create databases, which only matters if it doesn't exist. Connecting to it below fails if so
+            Logger.warning("Failed to create the MariaDB database. Trying to use it anyway, in case it already exists. Check log.", str(e))
+        finally:
+            setup_conn.close()
     except Exception as e:
         Logger.error("Failed to create/verify the MariaDB database. Check log.", str(e))
         return
@@ -433,7 +438,9 @@ async def _upgrade_tables(cur):
         await cur.execute("ALTER TABLE scam_images ADD COLUMN IF NOT EXISTS is_forgotten BOOLEAN NOT NULL DEFAULT FALSE")
     finally:
         # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
-        await cur.execute("SET time_zone = @@GLOBAL.time_zone")
+        # Whatever went wrong above is more useful than this failing because of it
+        with contextlib.suppress(Exception):
+            await cur.execute("SET time_zone = @@GLOBAL.time_zone")
 
 # Fetch every row for a query, leaving the caller to handle failures
 async def fetch_rows(query: str, params: tuple = ()) -> tuple:
