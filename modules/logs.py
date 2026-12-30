@@ -812,14 +812,22 @@ class Logs(commands.Cog):
             count = 0
             failed = False
 
+            try:
+                skipped = await logs.fetch_skipped_channels()
+            except Exception as e:
+                skipped = {}
+                Logger.warning("Failed to fetch channels that were skipped before. They will be tried again next time the bot connects. Check log.", str(e))
+
             for channel in await self._get_channels(after.id):
                 try:
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
                         if await self._log_message(message):
                             count += 1
                 except (discord.Forbidden, discord.NotFound) as e:
-                    # Trying again won't help, and would mean starting from the same message forever
-                    Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
+                    # Trying everything again won't help, and would mean starting from the same message forever
+                    if channel.id not in skipped:
+                        await logs.save_skipped_channel(channel.id, after.id)
+                        Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
                 except Exception as e:
                     failed = True
                     Logger.warning(f"Failed to catch up on messages in channel (ID: {channel.id}). It will be tried again next time the bot connects. Check log.", str(e))
@@ -832,6 +840,20 @@ class Logs(commands.Cog):
             if count:
                 Logger.info(f"Caught up on {count} messages sent whilst offline.")
 
+    # Check if the bot can read what has been sent in a channel
+    def _is_readable(self, channel: discord.abc.GuildChannel | discord.Thread) -> bool:
+        # Discord only sends threads that the bot can see
+        if isinstance(channel, discord.Thread):
+            return True
+
+        permissions = channel.permissions_for(channel.guild.me)
+
+        # Voice channels also have to be joinable to see the messages in them
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)) and not permissions.connect:
+            return False
+
+        return permissions.view_channel and permissions.read_message_history
+
     # Fetch every channel that has messages newer than a certain one
     async def _get_channels(self, message_id: int) -> list:
         channels = []
@@ -843,7 +865,11 @@ class Logs(commands.Cog):
                 continue
 
             for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.threads]:
-                if logs.is_logged(guild.id, channel.id) and channel.last_message_id and channel.last_message_id > message_id:
+                if not logs.is_logged(guild.id, channel.id):
+                    continue
+
+                # Include any the bot can't read even if there's nothing new, so it's known where to start from if that changes
+                if (channel.last_message_id and channel.last_message_id > message_id) or not self._is_readable(channel):
                     channels.append(channel)
 
         try:

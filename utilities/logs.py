@@ -235,6 +235,10 @@ async def save_state(name: str, value: str):
 async def clear_state(name: str):
     await save("DELETE FROM log_state WHERE name = %s", (name,))
 
+# Remembers a channel the bot can't read & which message to start from once it can, keeping the first one if it's already there
+async def save_skipped_channel(channel_id: int, message_id: int):
+    await save("INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = value", (f"skipped_{channel_id}", str(message_id),))
+
 # Saves everything in the local file in the order it happened, stopping if the database goes down again
 async def retry_unsaved():
     global _has_unsaved
@@ -331,6 +335,12 @@ async def fetch_state(name: str) -> str | None:
     rows = await fetch_rows("SELECT value FROM log_state WHERE name = %s", (name,))
 
     return rows[0][0] if rows else None
+
+# Fetch every channel that was skipped whilst catching up, along with which message to start from
+async def fetch_skipped_channels() -> dict:
+    rows = await fetch_rows("SELECT name, value FROM log_state WHERE LEFT(name, 8) = 'skipped_'")
+
+    return {int(name.removeprefix("skipped_")): int(message_id) for name, message_id in rows}
 
 # Fetch the ID & channel of every message someone has sent since a certain time, besides any that were already deleted
 async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.datetime) -> tuple:
