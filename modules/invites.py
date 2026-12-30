@@ -26,14 +26,18 @@ from discord.ext import commands, tasks
 from utilities.config import config, get_guild_config
 from utilities.embeds import Embeds
 from utilities.output import Logger
-from utilities.helpers import fetch_username
+from utilities.helpers import fetch_username, is_admin
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending
 from utilities.database import is_quarantined, clear_pending, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
+from utilities.logs import fetch_state, save_state
 
 class Invites(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+
+        # Members currently going through the gatekeeper, so nobody is put through it twice at once
+        self.joining = set()
 
         # Starts auto-sweeper when cog starts
         self.verify_sweeper.start()
@@ -104,6 +108,22 @@ class Invites(commands.Cog):
                 return
 
         elif action == "remove":
+            join_state = await fetch_join_state(interaction.guild.id, user.id)
+
+            if not join_state.get("success"):
+                embed = Embeds.error("Couldn't check who pre-verified this user right now. Try again shortly.")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
+            preverified_by_id = join_state.get("preverified_by_id")
+
+            # Require bot admin / user ban perms to undo someone else's pre-verification
+            if preverified_by_id and preverified_by_id != interaction.user.id and not (interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)):
+                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to remove pre-verification for \"{user.name}\" (ID: {user.id}) but was blocked as someone else added it.")
+                embed = Embeds.error("You can only remove users you pre-verified yourself.")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
             # Just remove from pre_verified list
             result = await preverify_logic(self.bot, action, interaction.guild.id, user.id, interaction.user.id)
             if not result.get("success"):
@@ -145,6 +165,221 @@ class Invites(commands.Cog):
             Logger.info(f"\"{member.name}#{member.discriminator}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) as a bot, skipping gatekeeper.")
             return
 
+        key = (member.guild.id, member.id)
+
+        # The sweeper could have found them at the same moment they joined
+        if key in self.joining:
+            return
+
+        self.joining.add(key)
+
+        try:
+            await self._process_join(member)
+        finally:
+            self.joining.discard(key)
+
+    # Retires the gatekeeper message when a pending member leaves, so its buttons don't linger on someone who isn't here
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        # Match server in config
+        server_config = get_guild_config(member.guild.id)
+
+        if not server_config:
+            return
+
+        # Only members still pending have anything to update
+        join_state = await fetch_join_state(member.guild.id, member.id)
+        message_id = join_state.get("pending_message_id")
+
+        # There might not be a message if it couldn't be sent, so check when they joined instead
+        if not join_state.get("pending_join_time"):
+            return
+
+        # A ban raises this event too, and the ban path writes its own message, so don't overwrite it
+        try:
+            await member.guild.fetch_ban(discord.Object(id=member.id))
+            return
+        except discord.NotFound:
+            pass
+        except Exception:
+            Logger.warning(f"\"{member.name}\" (ID: {member.id}) left whilst pending but the ban list could not be checked. Updating their join message anyway.")
+
+        # They were verified by hand or the database failed when they were, so there is nothing left to wait for
+        verified_role_id = (server_config.get("roles") or {}).get("verified")
+
+        if any(role.id == verified_role_id for role in member.roles):
+            try:
+                await clear_pending(member.guild.id, member.id)
+            except Exception as e:
+                Logger.error(f"\"{member.name}\" (ID: {member.id}) left after being verified but could not be removed from pending verifications, so they will be banned. Manual correction required. Check log.", str(e))
+                return
+
+            await self._retire_join_message(member.guild, server_config, message_id, Embeds.info(f"<@{member.id}> was verified, but has since left the server."))
+            Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) after being verified, so they were removed from pending verifications.")
+            return
+
+        # Match the live countdown used on the original join message
+        join_time = join_state.get("pending_join_time")
+        deadline = f"<t:{int(join_time.timestamp() + 86400)}:R>" if join_time else "when their 24 hour window expires"
+
+        embed = Embeds.warning(f"<@{member.id}> left before verifying. They will still be banned {deadline} unless they rejoin and are verified.")
+
+        # The pending row is deliberately left in place so the gatekeeper timer keeps running whilst they are away
+
+        await self._retire_join_message(member.guild, server_config, message_id, embed)
+
+        Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) whilst pending verification. The gatekeeper timer still applies.")
+
+
+    # Run every hour to catch users who didn't get verified in 24h
+    @tasks.loop(hours=1)
+    async def verify_sweeper(self):
+        try:
+            # =============================
+            # PHASE 1: PRE-VERIFY CATCH-UP
+            # =============================
+
+            for server_config in config.get("servers") or []:
+                guild_id = server_config.get("guild_id")
+                guild = self.bot.get_guild(guild_id) if guild_id else None
+
+                if not guild:
+                    continue
+
+                # Make sure the member cache is complete, otherwise present members could be missed this run
+                if not guild.chunked:
+                    try:
+                        await guild.chunk()
+                    except Exception:
+                        Logger.warning(f"Failed to fetch the full member list for \"{guild.name}\" (ID: {guild.id}). Pre-verification catch-up may be incomplete this run.", task=True)
+
+                try:
+                    preverified_users = await fetch_preverified_users(guild_id)
+                except Exception:
+                    Logger.warning("Verification sweeper failed to fetch the pre-verified list from the database.", task=True)
+                    preverified_users = ()
+
+                for user_id, added_by_id in preverified_users:
+                    member = guild.get_member(user_id)
+
+                    # Not in the server yet - on_member_join() will verify them when they arrive
+                    if not member:
+                        continue
+
+                    # Fetch any pending join message before verify_member() deletes the row
+                    join_state = await fetch_join_state(guild_id, user_id)
+                    old_message_id = join_state.get("pending_message_id")
+
+                    if await verify_member(member, task=True):
+                        Logger.info(f"\"{member.name}\" (ID: {member.id}) was caught by the pre-verification sweep and verified.", task=True)
+
+                        channel = await self._get_joins_channel(guild, server_config)
+                        await self._announce_preverify(channel, member.id, added_by_id, old_message_id, task=True)
+
+                # =====================
+                # PHASE 2: MISSED JOINS
+                # =====================
+
+                # Has to be before the ban sweep, as anyone who rejoined gets another 24 hours
+                try:
+                    await self._catch_up_joins(guild, server_config)
+                except Exception as e:
+                    Logger.warning(f"Failed to check for anyone who joined \"{guild.name}\" (ID: {guild.id}) whilst the bot was offline. It will be tried again next time. Check log.", str(e) or type(e).__name__, task=True)
+
+            # ==================
+            # PHASE 3: BAN SWEEP
+            # ==================
+
+            # Fetch everyone whose join_time was more than 24 hours ago, excluding anyone in pre-verified table
+            expired_users = await fetch_expired_pending()
+
+            # Loop through all the expired users and ban
+            for entry in expired_users:
+                user_id, guild_id, message_id = entry
+
+                # Fetch username once for ban_user & logging / embeds
+                username = await fetch_username(self.bot, user_id)
+
+                guild = self.bot.get_guild(guild_id)
+
+                # Safely navigate the nested dictionaries
+                server_config = get_guild_config(guild_id)
+
+                if guild:
+                    # Handle manual verification
+                    try:
+                        # Find member in guild using API, not cache
+                        member = await guild.fetch_member(user_id)
+
+                        # Fetch verified role ID from config
+                        verified_role_id = (server_config.get("roles") or {}).get("verified")
+
+                        # Fetch the actual role object from the guild
+                        role = guild.get_role(verified_role_id) if verified_role_id else None
+
+                        if not role:
+                            Logger.warning(f"\"{username}\" (ID: {user_id}) will not be automatically verified or removed, as verified role cannot be found in \"{guild.name}\" (ID: {guild.id}).", task=True)
+                            continue
+                        if any(r.id == role.id for r in member.roles):
+                            # Enable Task log mode via True
+                            Logger.info(f"\"{username}\" (ID: {user_id}) was manually verified, ignoring & removing.", task=True)
+                            await clear_pending(guild_id, user_id)
+                            continue
+                    except discord.NotFound:
+                        # This means they've likely left the server, so will proceed with standard logic.
+                        pass
+                    except Exception:
+                        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be fetched during sweep.", task=True)
+                        continue
+
+                    # Calls ban function
+                    success = await ban_user(self.bot, guild, user_id, username, reason="Gatekeeper timeout: Failed to verify within 24 hours.", task=True)
+
+                    if success:
+                        Logger.info(f"\"{username}\" (ID: {user_id}) was banned for verification timeout.", task=True)
+
+                        try:
+                            # Use "or {}" to force a dictionary even if the key is explicitly None
+                            channels_cfg = server_config.get("channels") or {}
+                            channel_id = channels_cfg.get("joins")
+
+                            # Only attempt to get the channel if we have a valid integer ID
+                            try:
+                                channel = await guild.fetch_channel(channel_id) if channel_id else None
+                            except Exception:
+                                Logger.warning(f"\"{username}\" (ID: {user_id}) was auto-banned but failed to update their join message as the channel could not be fetched.", task=True)
+                                continue
+
+                            if channel:
+                                # Find initial join message
+                                message = await channel.fetch_message(message_id)
+
+                                # Update message & remove buttons
+                                embed = Embeds.info(f"<@{user_id}> wasn't verified within 24 hours and was auto-banned.")
+
+                                await message.edit(embed=embed, view=None)
+                        except Exception:
+                            Logger.warning(f"\"{username}\" (ID: {user_id}) was auto-banned but failed to update their join message.", task=True)
+                    else:
+                        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be banned for verification timeout.", task=True)
+                else:
+                    # Clear the orphaned entries where bot is no longer in guild
+                    Logger.info(f"\"{username}\" (ID: {user_id}) was removed from database as bot is no longer in server (ID: {guild_id}).", task=True)
+                    await clear_pending(guild_id, user_id)
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst running the verification sweeper task, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @verify_sweeper.before_loop
+    async def before_verify_sweeper(self):
+        await self.bot.wait_until_ready()
+
+    # ================
+    # INTERNAL HELPERS
+    # ================
+
+    # Puts a new member through the gatekeeper, or straight into the server if they're pre-verified
+    async def _process_join(self, member: discord.Member):
         # Match server in config
         server_config = get_guild_config(member.guild.id)
 
@@ -242,180 +477,50 @@ class Invites(commands.Cog):
 
         Logger.info(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) and is pending verification.")
 
-    # Retires the gatekeeper message when a pending member leaves, so its buttons don't linger on someone who isn't here
-    @commands.Cog.listener()
-    async def on_member_remove(self, member: discord.Member):
-        # Match server in config
-        server_config = get_guild_config(member.guild.id)
+    # Puts anyone who joined whilst the bot was offline through the gatekeeper, as Discord only says who joined whilst it's connected
+    async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
+        role = guild.get_role((server_config.get("roles") or {}).get("verified"))
 
-        if not server_config:
+        # Without either of these there's no way of telling who has been missed, so try again next time
+        if not role or not guild.chunked:
             return
 
-        # Only members still pending have a message worth editing
-        join_state = await fetch_join_state(member.guild.id, member.id)
-        message_id = join_state.get("pending_message_id")
+        state_name = f"gatekeeper_{guild.id}"
+        started_at = int(time.time())
+        last_checked_at = await fetch_state(state_name)
 
-        if not message_id:
-            return
+        # The first time this runs there's nothing to compare to, so leave everyone who is already here alone
+        for member in list(guild.members) if last_checked_at else []:
+            # Go back an extra minute, as Discord's clock could be slightly different
+            if member.bot or role in member.roles or not member.joined_at or member.joined_at.timestamp() < int(last_checked_at) - 60:
+                continue
 
-        # A ban raises this event too, and the ban path writes its own message, so don't overwrite it
-        try:
-            await member.guild.fetch_ban(discord.Object(id=member.id))
-            return
-        except discord.NotFound:
-            pass
-        except Exception:
-            Logger.warning(f"\"{member.name}\" (ID: {member.id}) left whilst pending but the ban list could not be checked. Updating their join message anyway.")
+            quarantine = await is_quarantined(guild.id, member.id)
+            join_state = await fetch_join_state(guild.id, member.id)
 
-        # Match the live countdown used on the original join message
-        join_time = join_state.get("pending_join_time")
-        deadline = f"<t:{int(join_time.timestamp() + 86400)}:R>" if join_time else "when their 24 hour window expires"
+            # Try again next time, rather than risk missing someone or asking about them twice
+            if quarantine is None or not join_state.get("success"):
+                return
 
-        embed = Embeds.warning(f"<@{member.id}> left before verifying. They will still be banned {deadline} unless they rejoin and are verified.")
+            join_time = join_state.get("pending_join_time")
 
-        # The pending row is deliberately left in place so the gatekeeper timer keeps running whilst they are away
+            # An entry from before they joined is left over from last time, so it doesn't count
+            if quarantine or (join_time and join_time.timestamp() >= member.joined_at.timestamp() - 60):
+                continue
 
-        await self._retire_join_message(member.guild, server_config, message_id, embed)
+            try:
+                # The cache can be slightly behind, so check they weren't only just verified
+                member = await guild.fetch_member(member.id)
+            except discord.NotFound:
+                continue
 
-        Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) whilst pending verification. The gatekeeper timer still applies.")
+            if role in member.roles:
+                continue
 
+            Logger.info(f"\"{member.name}\" (ID: {member.id}) was found to have joined whilst the bot was offline.", task=True)
+            await self.on_member_join(member)
 
-    # Run every hour to catch users who didn't get verified in 24h
-    @tasks.loop(hours=1)
-    async def verify_sweeper(self):
-        try:
-            # =============================
-            # PHASE 1: PRE-VERIFY CATCH-UP
-            # =============================
-
-            for server_config in config.get("servers") or []:
-                guild_id = server_config.get("guild_id")
-                guild = self.bot.get_guild(guild_id) if guild_id else None
-
-                if not guild:
-                    continue
-
-                # Make sure the member cache is complete, otherwise present members could be missed this run
-                if not guild.chunked:
-                    try:
-                        await guild.chunk()
-                    except Exception:
-                        Logger.warning(f"Failed to fetch the full member list for \"{guild.name}\" (ID: {guild.id}). Pre-verification catch-up may be incomplete this run.", task=True)
-
-                try:
-                    preverified_users = await fetch_preverified_users(guild_id)
-                except Exception:
-                    Logger.warning("Verification sweeper failed to fetch the pre-verified list from the database.", task=True)
-                    preverified_users = ()
-
-                for user_id, added_by_id in preverified_users:
-                    member = guild.get_member(user_id)
-
-                    # Not in the server yet - on_member_join() will verify them when they arrive
-                    if not member:
-                        continue
-
-                    # Fetch any pending join message before verify_member() deletes the row
-                    join_state = await fetch_join_state(guild_id, user_id)
-                    old_message_id = join_state.get("pending_message_id")
-
-                    if await verify_member(member, task=True):
-                        Logger.info(f"\"{member.name}\" (ID: {member.id}) was caught by the pre-verification sweep and verified.", task=True)
-
-                        channel = await self._get_joins_channel(guild, server_config)
-                        await self._announce_preverify(channel, member.id, added_by_id, old_message_id, task=True)
-
-            # ==================
-            # PHASE 2: BAN SWEEP
-            # ==================
-
-            # Fetch everyone whose join_time was more than 24 hours ago, excluding anyone in pre-verified table
-            expired_users = await fetch_expired_pending()
-
-            # Loop through all the expired users and ban
-            for entry in expired_users:
-                user_id, guild_id, message_id = entry
-
-                # Fetch username once for ban_user & logging / embeds
-                username = await fetch_username(self.bot, user_id)
-
-                guild = self.bot.get_guild(guild_id)
-
-                # Safely navigate the nested dictionaries
-                server_config = get_guild_config(guild_id)
-
-                if guild:
-                    # Handle manual verification
-                    try:
-                        # Find member in guild using API, not cache
-                        member = await guild.fetch_member(user_id)
-
-                        # Fetch verified role ID from config
-                        verified_role_id = (server_config.get("roles") or {}).get("verified")
-
-                        # Fetch the actual role object from the guild
-                        role = guild.get_role(verified_role_id) if verified_role_id else None
-
-                        if not role:
-                            Logger.warning(f"\"{username}\" (ID: {user_id}) will not be automatically verified or removed, as verified role cannot be found in \"{guild.name}\" (ID: {guild.id}).", task=True)
-                            continue
-                        if any(r.id == role.id for r in member.roles):
-                            # Enable Task log mode via True
-                            Logger.info(f"\"{username}\" (ID: {user_id}) was manually verified, ignoring & removing.", task=True)
-                            await clear_pending(guild_id, user_id)
-                            continue
-                    except discord.NotFound:
-                        # This means they've likely left the server, so will proceed with standard logic.
-                        pass
-                    except Exception:
-                        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be fetched during sweep.", task=True)
-                        continue
-
-                    # Calls ban function
-                    success = await ban_user(self.bot, guild, user_id, username, reason="Gatekeeper timeout: Failed to verify within 24 hours.", task=True)
-
-                    if success:
-                        Logger.info(f"\"{username}\" (ID: {user_id}) was banned for verification timeout.", task=True)
-
-                        try:
-                            # Use "or {}" to force a dictionary even if the key is explicitly None
-                            channels_cfg = server_config.get("channels") or {}
-                            channel_id = channels_cfg.get("joins")
-
-                            # Only attempt to get the channel if we have a valid integer ID
-                            try:
-                                channel = await guild.fetch_channel(channel_id) if channel_id else None
-                            except Exception:
-                                Logger.warning(f"\"{username}\" (ID: {user_id}) was auto-banned but failed to update their join message as the channel could not be fetched.", task=True)
-                                continue
-
-                            if channel:
-                                # Find initial join message
-                                message = await channel.fetch_message(message_id)
-
-                                # Update message & remove buttons
-                                embed = Embeds.info(f"<@{user_id}> wasn't verified within 24 hours and was auto-banned.")
-
-                                await message.edit(embed=embed, view=None)
-                        except Exception:
-                            Logger.warning(f"\"{username}\" (ID: {user_id}) was auto-banned but failed to update their join message.", task=True)
-                    else:
-                        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be banned for verification timeout.", task=True)
-                else:
-                    # Clear the orphaned entries where bot is no longer in guild
-                    Logger.info(f"\"{username}\" (ID: {user_id}) was removed from database as bot is no longer in server (ID: {guild_id}).", task=True)
-                    await clear_pending(guild_id, user_id)
-        except Exception as e:
-            Logger.warning("A critical error occurred whilst running the verification sweeper task, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
-
-    # Ensure bot & cache is ready first before task starts
-    @verify_sweeper.before_loop
-    async def before_verify_sweeper(self):
-        await self.bot.wait_until_ready()
-
-    # ================
-    # INTERNAL HELPERS
-    # ================
+        await save_state(state_name, str(started_at))
 
     # Resolves the joins channel for a server config, preferring the cache with an API fallback
     async def _get_joins_channel(self, guild: discord.Guild, server_config: dict):
