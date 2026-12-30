@@ -36,6 +36,9 @@ from utilities.invites import process_verification, process_ban
 from utilities.scams import learn_images
 from utilities.wrapped import build_page, get_pages
 
+# Messages with a button that's currently being dealt with
+_busy_messages = set()
+
 # Logs an error from a button & tells whoever pressed it, as discord.py reports these through the logging module which is disabled
 async def report_error(interaction: discord.Interaction, error: Exception):
     Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error with the button \"{interaction.data.get("custom_id")}\". Check log.", str(error) or type(error).__name__)
@@ -60,6 +63,31 @@ def handle_errors(callback):
 
     return wrapper
 
+# Stops the buttons on a message being used several times at once, as only the first one should count
+def one_at_a_time(callback):
+    @functools.wraps(callback)
+    async def wrapper(self, interaction: discord.Interaction, *args):
+        if interaction.message.id in _busy_messages:
+            embed = Embeds.error("This is already being dealt with.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        _busy_messages.add(interaction.message.id)
+
+        try:
+            await callback(self, interaction, *args)
+        finally:
+            _busy_messages.discard(interaction.message.id)
+
+    return wrapper
+
+# Updates the message a button is on. What the button did has already happened by now, so failing isn't an error to whoever pressed it
+async def update_message(interaction: discord.Interaction, embed: discord.Embed, view: discord.ui.View = None):
+    try:
+        await interaction.message.edit(embed=embed, view=view)
+    except Exception as e:
+        Logger.warning(f"Failed to update a message after its button was used (Message ID: {interaction.message.id}). Check log.", str(e) or type(e).__name__)
+
 class VerificationView(discord.ui.View):
     def __init__(self):
         # Disables timeout, required for persistent view
@@ -81,6 +109,7 @@ class VerificationView(discord.ui.View):
         emoji=discord.PartialEmoji.from_str(get_emoji("success")),
         custom_id="persistent_view:verify"
     )
+    @one_at_a_time
     async def verify_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         # Grab verified role ID from config and check if the user has a role matching that ID
         server_config = get_guild_config(interaction.guild.id)
@@ -106,7 +135,7 @@ class VerificationView(discord.ui.View):
 
             # Overwrite original embed & remove buttons
             embed = Embeds.info(f"<@{user_id}> was verified by <@{interaction.user.id}>.")
-            await interaction.message.edit(embed=embed, view=None)
+            await update_message(interaction, embed)
 
             # Respond to ephemeral thinking
             embed = Embeds.success(f"<@{user_id}> has been verified.")
@@ -122,6 +151,7 @@ class VerificationView(discord.ui.View):
         emoji=discord.PartialEmoji.from_str(get_emoji("error")),
         custom_id="persistent_view:ban"
     )
+    @one_at_a_time
     async def ban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         # Require bot admin / user ban perms to run ban action
         if not (interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)):
@@ -142,7 +172,7 @@ class VerificationView(discord.ui.View):
 
             # Overwrite original embed & remove buttons
             embed = Embeds.info(f"<@{user_id}> was banned by <@{interaction.user.id}>.")
-            await interaction.message.edit(embed=embed, view=None)
+            await update_message(interaction, embed)
 
             # Respond to ephemeral thinking
             embed = Embeds.success(f"<@{user_id}> has been banned.")
@@ -205,6 +235,7 @@ class ReportButton(discord.ui.DynamicItem[discord.ui.Button], template=r"report:
         return cls(match["answer"], int(match["id"]))
 
     @handle_errors
+    @one_at_a_time
     async def callback(self, interaction: discord.Interaction):
         # Remove the buttons straight away, so it can't be reported twice
         if self.answer == "no":
@@ -243,6 +274,7 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:
         return cls(match["answer"], int(match["id"]))
 
     @handle_errors
+    @one_at_a_time
     async def callback(self, interaction: discord.Interaction):
         if not is_admin(interaction.user.id):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to review a report (Message ID: {self.message_id}) but was blocked as they do not have permission.")
@@ -269,7 +301,7 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:
         # Say what was decided on the original & remove these buttons
         original = interaction.message.embeds[0]
         original.add_field(name="Scam", value=f"{"Yes" if self.answer == "yes" else "No"}, according to <@{interaction.user.id}>", inline=False)
-        await interaction.message.edit(embed=original, view=create_media_view("message", self.message_id))
+        await update_message(interaction, original, create_media_view("message", self.message_id))
 
         if learnt:
             embed = Embeds.success(f"{learnt} image(s) will be recognised as scams from now on.")
