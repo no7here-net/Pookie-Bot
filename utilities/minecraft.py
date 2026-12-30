@@ -65,20 +65,25 @@ class ThreadSafeMCRcon(MCRcon):
     def connect(self):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 
-        # Applied before connecting so it covers the TCP connect, the auth handshake and every read
-        self.socket.settimeout(self.socket_timeout)
+        try:
+            # Applied before connecting so it covers the TCP connect, the auth handshake and every read
+            self.socket.settimeout(self.socket_timeout)
 
-        if self.tlsmode > 0:
-            ctx = ssl.create_default_context()
+            if self.tlsmode > 0:
+                ctx = ssl.create_default_context()
 
-            if self.tlsmode > 1:
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
+                if self.tlsmode > 1:
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
 
-            self.socket = ctx.wrap_socket(self.socket, server_hostname=self.host)
+                self.socket = ctx.wrap_socket(self.socket, server_hostname=self.host)
 
-        self.socket.connect((self.host, self.port))
-        self._send(3, self.password)
+            self.socket.connect((self.host, self.port))
+            self._send(3, self.password)
+        except BaseException:
+            # Python only closes it by itself if this works
+            self.socket.close()
+            raise
 
     # Reading from a closed connection returns nothing straight away, so mcrcon's own version would never stop trying
     def _read(self, length: int) -> bytes:
