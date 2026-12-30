@@ -21,7 +21,7 @@
 # - Guild config finder
 # - Emoji finder
 # - HEX converter (for embed colours)
-# - Startup check that required emojis are present
+# - Startup checks that numeric values are valid & required emojis are present
 
 # Imports nothing from the project except the logger, to avoid circular import issues.
 
@@ -121,6 +121,13 @@ def get_colour(name: str) -> int:
     colours = customisation.get("colours") or {}
     value = colours.get(name)
     return int(value if value else "2fbffd", 16)
+
+# Reject bad numeric values on start-up too, as there is no previous config to keep
+error = _validate_numeric(config)
+
+if error:
+    Logger.error(f"Invalid value in config.json: {error}.")
+    raise SystemExit(1)
 
 # Verify emojis are present and working
 for name in ["success", "warning", "error", "info"]:
