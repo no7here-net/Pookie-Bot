@@ -318,6 +318,30 @@ async def init_db():
                         )
                     """)
 
+                    # 17. Image Scans (what every scanned image looks like, both are empty if it couldn't be opened)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS image_scans (
+                            file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+                            phash BIGINT UNSIGNED,
+                            dhash BIGINT UNSIGNED,
+                            scanned_at DATETIME(3) NOT NULL
+                        )
+                    """)
+
+                    # 18. Scam Images (user_id is who sent it so it can be forgotten if it was a mistake, both IDs are 0 for ones that came with the bot)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS scam_images (
+                            file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                            guild_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            phash BIGINT UNSIGNED NOT NULL,
+                            dhash BIGINT UNSIGNED NOT NULL,
+                            name VARCHAR(100) NOT NULL,
+                            added_at DATETIME(3) NOT NULL,
+                            PRIMARY KEY (file_hash, guild_id, user_id)
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))
@@ -374,8 +398,10 @@ async def _upgrade_tables(cur):
                 ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0 AFTER status,
                 ADD COLUMN IF NOT EXISTS next_attempt_at DATETIME(3) AFTER attempts,
                 ADD COLUMN IF NOT EXISTS error TEXT AFTER next_attempt_at,
+                ADD COLUMN IF NOT EXISTS scan_status VARCHAR(20) NOT NULL DEFAULT 'none' AFTER error,
                 ADD UNIQUE KEY IF NOT EXISTS unique_use (reference_id, context, source_key),
                 ADD KEY IF NOT EXISTS queue (status, next_attempt_at),
+                ADD KEY IF NOT EXISTS scan_queue (scan_status, timestamp),
                 ADD KEY IF NOT EXISTS source_lookup (source_key),
                 ADD KEY IF NOT EXISTS file_lookup (file_hash),
                 ADD KEY IF NOT EXISTS user_media (user_id)

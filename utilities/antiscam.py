@@ -1,0 +1,378 @@
+# Pookie Bot - Discord bot for GYATatouille
+# Copyright (C) 2026 no7here
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+# ========================================================================
+
+# Handles spotting compromised accounts & cleaning up after them
+# - Comparing messages to what else someone has just sent
+# - Scanning images & comparing them to known scams
+# - Quarantining the account & deleting what it sent
+
+import asyncio
+import datetime
+import discord
+
+from collections import deque
+
+from utilities import media, scanner
+from utilities.config import config
+from utilities.database import fetch_rows, run_query
+from utilities.embeds import Embeds
+from utilities.helpers import fetch_username
+from utilities.interactions import create_media_view
+from utilities.logs import fetch_recent_messages, save_event, utc_now
+from utilities.output import Logger
+from utilities.posts import post_log
+from utilities.quarantine import quarantine_user
+from utilities.scams import find_scam_image, import_scams, learn_images
+
+# Messages everyone has sent recently, used to compare them to each other & know what to delete
+_recent = deque()
+
+# Accounts currently being dealt with & any extra messages to delete, so several messages at once don't all do the same thing
+_responding = {}
+
+# Messages that have been dealt with, as each one can have several scam images in it
+_handled = deque(maxlen=1000)
+
+# Task that scans images, along with any responses it has started
+_worker = None
+_responses = set()
+
+# How many times each file has failed to be scanned
+_failures = {}
+
+# Whether this has already been logged, so it isn't repeated
+_error_logged = False
+
+# Starts scanning images as they're saved
+async def start(bot: discord.Client):
+    global _worker
+
+    if not media.is_enabled() or not (config.get("modules") or {}).get("logs"):
+        Logger.warning("Images won't be scanned, as that needs the logs module & Backblaze.")
+        await _skip_images()
+        return
+
+    await import_scams()
+    _worker = asyncio.create_task(_run_worker(bot))
+
+    # Let it start first, so images are kept for it from now on
+    await asyncio.sleep(0)
+
+# Stops scanning, anything unfinished carries on next time the bot starts
+async def stop():
+    if _worker:
+        _worker.cancel()
+        await asyncio.gather(_worker, return_exceptions=True)
+
+    await scanner.stop()
+
+# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam or None if it doesn't
+def check_message(message: discord.Message) -> str | None:
+    antiscam = config.get("antiscam") or {}
+    cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
+
+    while _recent and _recent[0].created_at < cutoff:
+        _recent.popleft()
+
+    _recent.append(message)
+
+    if not _is_comparable(message):
+        return None
+
+    messages = [other for other in _get_recent(message.guild.id, message.author.id) if _is_comparable(other)]
+
+    # Nobody can switch channel & send something this quickly
+    burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
+    channels = {other.channel.id for other in burst}
+
+    if len(channels) >= (antiscam.get("burst_channels") or 2):
+        return f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in burst)}ms."
+
+    # Short messages without anything attached could easily be the same by accident
+    if not message.attachments and "@" not in message.content and len(message.content) < 10:
+        return None
+
+    fingerprint = _get_fingerprint(message)
+    duplicates = [other for other in messages if _get_gap(message, other) <= (antiscam.get("duplicate_seconds") or 15) * 1000 and _get_fingerprint(other) == fingerprint]
+    channels = {other.channel.id for other in duplicates}
+
+    if len(channels) >= (antiscam.get("duplicate_channels") or 3):
+        return f"Sent the same message in {len(channels)} channels within {max(_get_gap(message, other) for other in duplicates) / 1000:.1f} seconds."
+
+    return None
+
+# Quarantines a compromised account & deletes everything it sent recently, along with any other messages it's given
+async def respond(guild: discord.Guild, user_id: int, username: str, reason: str, messages: dict = None):
+    if (guild.id, user_id) in _responding:
+        _responding[(guild.id, user_id)].update(messages or {})
+        return
+
+    _responding[(guild.id, user_id)] = dict(messages or {})
+
+    try:
+        # Neither has to wait for the other, and both need to happen as soon as possible
+        result, removed = await asyncio.gather(
+            quarantine_user(guild, user_id, username, guild.me.id, f"Compromised account: {reason}"),
+            _clean_up(guild, user_id)
+        )
+
+        learnt = 0
+        evidence_id = removed.get("evidence_id")
+
+        if evidence_id and scanner.is_enabled():
+            try:
+                learnt = await learn_images(guild.id, user_id, evidence_id)
+            except Exception as e:
+                Logger.warning(f"Failed to learn the images sent by a compromised account (ID: {user_id}). Check log.", str(e))
+
+        Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
+        await save_event("moderation", "scam", guild.id, user_id, guild.me.id, {"reason": reason, "failed": result.get("failed"), "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt})
+
+        embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
+        embed.add_field(name="Reason", value=reason, inline=False)
+        embed.add_field(name="Deleted", value=f"{removed.get("count")} message(s) from {len(removed.get("channels"))} channel(s)", inline=False)
+
+        if learnt:
+            embed.add_field(name="Learnt", value=f"{learnt} new image(s), which will be recognised from now on", inline=False)
+
+        if result.get("failed") or removed.get("failed"):
+            failed = [*result.get("failed"), *([f"delete {removed.get("failed")} message(s)"] if removed.get("failed") else [])]
+            embed.add_field(name="Couldn't", value="\n".join(failed), inline=False)
+
+        embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
+        post_log("moderation", embed, guild.id, view=create_media_view("message", evidence_id) if evidence_id else None)
+    finally:
+        _responding.pop((guild.id, user_id))
+
+# ================
+# INTERNAL HELPERS
+# ================
+
+# Keeps scanning until there is nothing left, then waits for something new or 15 seconds in case anything has to be tried again
+async def _run_worker(bot: discord.Client):
+    global _error_logged
+
+    # It might have to be built first, which the rest of the bot shouldn't have to wait for
+    if not await scanner.start():
+        await _skip_images()
+        return
+
+    event = asyncio.Event()
+    media.wake_when_saved(event)
+    await bot.wait_until_ready()
+
+    while True:
+        event.clear()
+
+        try:
+            found = await _scan_next(bot)
+            _error_logged = False
+        except Exception as e:
+            found = False
+
+            if not _error_logged:
+                _error_logged = True
+                Logger.warning("Failed to scan an image. It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+
+        if not found:
+            try:
+                await asyncio.wait_for(event.wait(), timeout=15)
+            except TimeoutError:
+                pass
+
+# Lets go of every image that was waiting, as nothing is going to scan them
+async def _skip_images():
+    try:
+        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status = 'pending' AND file_hash IS NOT NULL")
+        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status = 'pending'")
+
+        for row in rows:
+            await media.release_file(row[0])
+    except Exception as e:
+        Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
+
+# Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one
+async def _scan_next(bot: discord.Client) -> bool:
+    rows = await fetch_rows("""
+        SELECT h.event_uuid, h.status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash
+        FROM media_history h
+        LEFT JOIN media_files f ON f.file_hash = h.file_hash
+        LEFT JOIN image_scans s ON s.file_hash = h.file_hash
+        WHERE h.scan_status = 'pending' AND h.status != 'pending'
+        ORDER BY h.timestamp DESC
+        LIMIT 1
+    """)
+
+    if not rows:
+        return False
+
+    event_uuid, status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash = rows[0]
+    scan_status = "done" if file_hash else "skipped"
+
+    # The exact same file doesn't have to be opened, and neither does anything that was scanned before
+    if status == "done" and not is_scanned and not find_scam_image(file_hash) and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE:
+        try:
+            phash, dhash = await _scan_file(file_hash)
+            _failures.pop(file_hash, None)
+        except Exception as e:
+            _failures[file_hash] = _failures.get(file_hash, 0) + 1
+
+            if _failures[file_hash] < 3:
+                raise
+
+            # Give up, as it would be kept in the cache forever
+            _failures.pop(file_hash)
+            scan_status = "failed"
+            Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", str(e) or type(e).__name__, task=True)
+
+    await run_query("UPDATE media_history SET scan_status = %s WHERE event_uuid = %s", (scan_status, event_uuid,))
+
+    if not file_hash:
+        return True
+
+    await media.release_file(file_hash)
+    name = find_scam_image(file_hash, phash, dhash)
+    guild = bot.get_guild(guild_id)
+
+    if name and guild and message_id not in _handled:
+        member = guild.get_member(user_id)
+        username = member.name if member else await fetch_username(bot, user_id)
+
+        # Carry on scanning in the meantime, as cleaning up takes a few seconds
+        response = asyncio.create_task(respond(guild, user_id, username, f"Sent a known scam image ({name}).", {message_id: channel_id}))
+        _responses.add(response)
+        response.add_done_callback(_responses.discard)
+
+    return True
+
+# Scans a file & saves what it looks like, returning nothing for both if it isn't an image that can be opened
+async def _scan_file(file_hash: str) -> tuple:
+    result = await scanner.scan(await media.fetch_file(file_hash))
+    phash = result.get("phash")
+    dhash = result.get("dhash")
+    await run_query("INSERT INTO image_scans (file_hash, phash, dhash, scanned_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE file_hash = file_hash", (file_hash, phash, dhash, utc_now(),))
+
+    return phash, dhash
+
+# Fetch everything someone has sent recently, oldest first
+def _get_recent(guild_id: int, user_id: int) -> list:
+    return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id]
+
+# Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
+def _is_comparable(message: discord.Message) -> bool:
+    return not message.message_snapshots and not message.is_system()
+
+# Fetch how many milliseconds apart two messages were sent, as the bot can receive several at once after a delay
+def _get_gap(message: discord.Message, other: discord.Message) -> int:
+    return round(abs((message.created_at - other.created_at).total_seconds()) * 1000)
+
+# Fetch what makes a message the same as another. Images are compared by their dimensions, as scams save them again each time so the size & name change
+def _get_fingerprint(message: discord.Message) -> tuple:
+    attachments = [(attachment.width, attachment.height) if attachment.width else attachment.filename for attachment in message.attachments]
+
+    return " ".join(message.content.lower().split()), attachments
+
+# Deletes everything an account has sent recently, including anything that arrives whilst doing so
+async def _clean_up(guild: discord.Guild, user_id: int) -> dict:
+    recent = _get_recent(guild.id, user_id)
+    extra = _responding[(guild.id, user_id)]
+    messages = {**{message.id: message.channel.id for message in recent}, **extra}
+    evidence_id = next(iter(extra), None)
+    removed = {}
+
+    # Keep one message with attachments back, so they can be saved before Discord removes them
+    evidence = next((message for message in reversed(recent) if message.attachments), None)
+
+    if evidence:
+        evidence_id = evidence.id
+
+    try:
+        # Anything from before the bot last restarted is only in the database
+        since = utc_now() - datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
+        messages.update(await fetch_recent_messages(guild.id, user_id, since))
+    except Exception as e:
+        Logger.warning(f"Failed to check the database for messages from a compromised account (ID: {user_id}). Only ones sent since the bot started will be deleted. Check log.", str(e))
+
+    tried = set(messages)
+    removed.update(await _delete_messages(guild, {message_id: channel_id for message_id, channel_id in messages.items() if not evidence or message_id != evidence.id}))
+
+    if evidence:
+        try:
+            await media.wait_for_message(evidence, 5)
+        except Exception as e:
+            Logger.warning(f"Failed to check if the attachments from a compromised account (ID: {user_id}) were saved. Check log.", str(e))
+
+        removed.update(await _delete_messages(guild, {evidence.id: evidence.channel.id}))
+
+    # Keep going until nothing new has arrived for 2 seconds
+    while True:
+        await asyncio.sleep(2)
+        messages = {**{message.id: message.channel.id for message in _get_recent(guild.id, user_id)}, **extra}
+        messages = {message_id: channel_id for message_id, channel_id in messages.items() if message_id not in tried}
+
+        if not messages:
+            break
+
+        tried.update(messages)
+        removed.update(await _delete_messages(guild, messages))
+
+    return {
+        "count": len(removed),
+        "failed": len(tried) - len(removed),
+        "channels": sorted(set(removed.values())),
+        "evidence_id": evidence_id if media.is_enabled() else None
+    }
+
+# Deletes messages from every channel at the same time, returning the ones that were removed
+async def _delete_messages(guild: discord.Guild, messages: dict) -> dict:
+    channels = {}
+    _handled.extend(messages)
+
+    try:
+        await media.cancel_messages(list(messages))
+    except Exception as e:
+        Logger.warning("Failed to cancel downloads for messages from a compromised account. Check log.", str(e))
+
+    for message_id, channel_id in messages.items():
+        channels.setdefault(channel_id, []).append(message_id)
+
+    results = await asyncio.gather(*[_delete_from_channel(guild, channel_id, message_ids) for channel_id, message_ids in channels.items()])
+
+    return {message_id: messages[message_id] for message_ids in results for message_id in message_ids}
+
+# Deletes messages from one channel, returning the ones that were removed
+async def _delete_from_channel(guild: discord.Guild, channel_id: int, message_ids: list) -> list:
+    removed = []
+
+    try:
+        channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+
+        # Discord only allows 100 at a time
+        for start in range(0, len(message_ids), 100):
+            batch = message_ids[start:start + 100]
+
+            try:
+                await channel.delete_messages([discord.Object(id=message_id) for message_id in batch], reason="Sent by a compromised account.")
+            except discord.NotFound:
+                # Something else already deleted it
+                pass
+            removed.extend(batch)
+    except Exception as e:
+        Logger.warning(f"Failed to delete messages from a compromised account in channel (ID: {channel_id}). Check log.", str(e))
+
+    return removed

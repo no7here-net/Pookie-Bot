@@ -1,0 +1,124 @@
+// Pookie Bot - Discord bot for GYATatouille
+// Copyright (C) 2026 no7here
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published
+// by the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+// ========================================================================
+
+// Handles opening images, kept away from the rest of the bot as they can be sent by anyone
+// - Locks itself down so it can't open files, use the network or start anything
+// - Reads images from stdin, each one being 4 bytes for its size & then the file itself
+// - Replies to each one with a line of JSON
+
+use std::error::Error;
+use std::io::{Cursor, Read, Write, stdin, stdout};
+
+use image::{ImageFormat, ImageReader, RgbImage};
+use image_hasher::{HashAlg, HasherConfig};
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
+use serde_json::{Value, json};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const MAX_FILE_SIZE: usize = 20 * 1024 * 1024;
+const MAX_PIXELS: u64 = 40_000_000;
+const MAX_MEMORY: u64 = 1024 * 1024 * 1024;
+
+// Everything the scanner is allowed to ask the system for, anything else stops it immediately
+const ALLOWED: [i64; 17] = [
+    libc::SYS_read, libc::SYS_readv, libc::SYS_write, libc::SYS_writev,
+    libc::SYS_mmap, libc::SYS_munmap, libc::SYS_mremap, libc::SYS_mprotect, libc::SYS_madvise, libc::SYS_brk,
+    libc::SYS_futex, libc::SYS_getrandom, libc::SYS_clock_gettime, libc::SYS_sigaltstack, libc::SYS_rt_sigreturn,
+    libc::SYS_exit, libc::SYS_exit_group,
+];
+
+fn main() -> Result<()> {
+    lock_down()?;
+    reply(json!({"ready": true}))?;
+
+    let mut size = [0; 4];
+
+    // Stops by itself once the bot does, as there is nothing left to read from
+    while stdin().read_exact(&mut size).is_ok() {
+        let size = u32::from_be_bytes(size) as usize;
+
+        if size > MAX_FILE_SIZE {
+            return Err("The file is too large.".into());
+        }
+
+        let mut file = vec![0; size];
+        stdin().read_exact(&mut file)?;
+        reply(scan(&file).unwrap_or_else(|error| json!({"error": error.to_string()})))?;
+    }
+
+    Ok(())
+}
+
+// Limits memory & what the system will do for the scanner, which can't be undone
+fn lock_down() -> Result<()> {
+    let limit = libc::rlimit { rlim_cur: MAX_MEMORY, rlim_max: MAX_MEMORY };
+
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+        return Err("Failed to limit memory.".into());
+    }
+
+    let rules = ALLOWED.iter().map(|&call| (call, vec![])).collect();
+    let filter = SeccompFilter::new(rules, SeccompAction::KillProcess, SeccompAction::Allow, std::env::consts::ARCH.try_into()?)?;
+    let program: BpfProgram = filter.try_into()?;
+    seccompiler::apply_filter(&program)?;
+
+    Ok(())
+}
+
+fn reply(value: Value) -> Result<()> {
+    writeln!(stdout(), "{value}")?;
+    stdout().flush()?;
+
+    Ok(())
+}
+
+fn scan(file: &[u8]) -> Result<Value> {
+    let image = open(file)?;
+
+    Ok(json!({
+        "phash": hash(&image, HashAlg::Median, true),
+        "dhash": hash(&image, HashAlg::Gradient, false)
+    }))
+}
+
+// Opens an image based on what's in it rather than what it says it is
+fn open(file: &[u8]) -> Result<RgbImage> {
+    let format = image::guess_format(file)?;
+
+    if !matches!(format, ImageFormat::Gif | ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
+        return Err("The file isn't a supported type of image.".into());
+    }
+
+    // Check the dimensions first, as a tiny file can take up a huge amount of memory once it's opened
+    let (width, height) = ImageReader::with_format(Cursor::new(file), format).into_dimensions()?;
+
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err("The image has too many pixels.".into());
+    }
+
+    Ok(ImageReader::with_format(Cursor::new(file), format).decode()?.into_rgb8())
+}
+
+// Turns what an image looks like into 64 bits, which stay nearly the same if it's resized or saved again
+fn hash(image: &RgbImage, algorithm: HashAlg, simplify: bool) -> String {
+    let config = HasherConfig::new().hash_size(8, 8).hash_alg(algorithm);
+    let config = if simplify { config.preproc_dct() } else { config };
+
+    config.to_hasher().hash_image(image).as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+}

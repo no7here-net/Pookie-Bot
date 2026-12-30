@@ -29,6 +29,19 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -r requirements.txt
       - run: python -c "import index, importlib, pkgutil; [importlib.import_module('modules.' + m.name) for m in pkgutil.iter_modules(['modules'])]"
+
+  scanner:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: scanner
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.93 --profile minimal --component clippy && rustup default 1.93
+      - run: cargo clippy --locked --release -- -D warnings
+      - run: cargo build --locked --release
+      - run: target/release/scanner < /dev/null | grep ready
+
   # test:
   #   runs-on: ubuntu-latest
   #   services:
