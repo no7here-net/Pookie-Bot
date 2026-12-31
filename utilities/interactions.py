@@ -35,7 +35,7 @@ from utilities.config import get_guild_config, get_emoji
 from utilities.helpers import fetch_username, is_admin, is_server_admin
 from utilities.invites import process_verification, process_ban
 from utilities.logs import fetch_message
-from utilities.scams import learn_images
+from utilities.scams import forget_message, learn_images
 from utilities.wrapped import build_page, get_pages
 
 # Messages with a button that's currently being dealt with
@@ -290,14 +290,17 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:
 
         learnt = 0
 
-        if self.answer == "yes":
-            try:
+        try:
+            if self.answer == "yes":
                 learnt = await learn_images(0, 0, self.message_id, "reported through DMs", by_admin=True)
-            except Exception as e:
-                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to mark a report as a scam (Message ID: {self.message_id}) but it failed. Check log.", str(e))
-                embed = Embeds.error("Couldn't mark it as a scam right now. Try again shortly.")
-                await interaction.followup.send(embed=embed, ephemeral=True)
-                return
+            else:
+                # Gemini or the text could still count it as a scam. Known ones are kept, as there could be both in the same message
+                await forget_message(self.message_id, keep_known=True)
+        except Exception as e:
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to say if a report is a scam (Message ID: {self.message_id}) but it failed. Check log.", str(e))
+            embed = Embeds.error("Couldn't save that right now. Try again shortly.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
 
         Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) said a report {"is" if self.answer == "yes" else "isn't"} a scam, and {learnt} image(s) were learnt from it (Message ID: {self.message_id}).")
 
@@ -311,7 +314,7 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:
         elif self.answer == "yes":
             embed = Embeds.warning("Nothing new was learnt, as the images are already known, too plain to recognise or no longer saved.")
         else:
-            embed = Embeds.success("The report has been marked as not being a scam.")
+            embed = Embeds.success("The report has been marked as not being a scam, so new images in it won't count as one.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 # Creates a view asking someone if they're reporting what they forwarded

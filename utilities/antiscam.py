@@ -160,7 +160,7 @@ def check_message(message: discord.Message) -> dict | None:
     duplicate_limit = antiscam.get("duplicate_channels") or 3
 
     # Every screenshot from the same device has the same dimensions & anyone could have a favourite GIF, so these have to be in more channels
-    if not has_text and (not message.attachments or not _is_same_file(duplicates)):
+    if not has_text and (not message.attachments or _is_gif(message) or not _is_same_file(duplicates)):
         duplicate_limit += 1
 
     if len(channels) >= duplicate_limit:
@@ -742,6 +742,14 @@ def _remove_gifs(content: str) -> str:
 def _has_gif(content: str) -> bool:
     return _remove_gifs(content) != content
 
+# Check if everything attached to a message is a GIF
+def _is_gif(message: discord.Message) -> bool:
+    return bool(message.attachments) and all(attachment.filename.lower().endswith(".gif") for attachment in message.attachments)
+
+# Check if a message has anything attached, including to what it's forwarding
+def _has_attachments(message: discord.Message) -> bool:
+    return any(part.attachments for part in [message, *message.message_snapshots])
+
 # Check if a message has enough text in it to mean something
 def _has_text(content: str) -> bool:
     # Leave out GIFs & normal emojis, as anyone could use the same one in several channels
@@ -813,7 +821,7 @@ async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.dateti
     removed = {}
 
     # Keep one message with attachments back, so they can be saved before Discord removes them. Only use one that didn't give the account away if nothing else did
-    evidence = next((message for message in reversed(recent) if message.attachments and (message.id in extra or not extra)), None)
+    evidence = next((message for message in reversed(recent) if _has_attachments(message) and (message.id in extra or not extra)), None)
 
     if evidence:
         evidence_id = evidence.id
@@ -883,6 +891,11 @@ async def _delete_from_channel(guild: discord.Guild, channel_id: int, message_id
 
     try:
         channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
+
+        # The first message in a forum post has the same ID as the post. Its title would be left behind otherwise
+        if isinstance(channel, discord.Thread) and channel_id in message_ids:
+            await channel.delete(reason="Sent by a compromised account.")
+            return message_ids
 
         # Discord only allows 100 at a time, and anything over 14 days old has to be deleted by itself
         cutoff = discord.utils.time_snowflake(discord.utils.utcnow() - datetime.timedelta(days=13, hours=23))
