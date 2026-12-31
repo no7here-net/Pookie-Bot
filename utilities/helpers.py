@@ -32,6 +32,7 @@ import re
 from discord import app_commands
 
 from utilities.config import config, get_guild_config
+from utilities.database import is_quarantined
 from utilities.output import Logger
 
 # ===============
@@ -114,10 +115,20 @@ async def check_host() -> dict:
 # PERMISSION CHECKER
 # ==================
 
+# Check if whoever used something is quarantined, as bot admins & anyone with a permission of their own could otherwise carry on
+async def is_locked_out(interaction: discord.Interaction) -> bool:
+    if not interaction.guild:
+        return False
+
+    return bool(await is_quarantined(interaction.guild.id, interaction.user.id))
+
 # Globally forces all commands to pass all conditions for each interaction
 async def is_verified(interaction: discord.Interaction) -> bool:
-    # Bot admin bypass
-    if interaction.user.id in (config.get("admins") or []):
+    # Bot admins don't need the role, so check if their account is compromised instead
+    if is_admin(interaction.user.id):
+        if await is_locked_out(interaction):
+            raise app_commands.CheckFailure("Quarantined.")
+
         return True
 
     # Match server in config

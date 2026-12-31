@@ -32,7 +32,7 @@ from utilities import antiscam, media, reports
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
-from utilities.helpers import fetch_username, is_admin, is_server_admin
+from utilities.helpers import fetch_username, is_admin, is_locked_out, is_server_admin
 from utilities.invites import process_verification, process_ban
 from utilities.logs import fetch_message
 from utilities.scams import forget_message, learn_images
@@ -59,6 +59,12 @@ def handle_errors(callback):
     @functools.wraps(callback)
     async def wrapper(self, interaction: discord.Interaction):
         try:
+            if await is_locked_out(interaction):
+                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to use the button \"{interaction.data.get("custom_id")}\" but was blocked as they're quarantined.")
+                embed = Embeds.error("You don't have permission to do that.")
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+                return
+
             await callback(self, interaction)
         except Exception as e:
             await report_error(interaction, e)
@@ -118,8 +124,8 @@ class VerificationView(discord.ui.View):
         server_config = get_guild_config(interaction.guild.id)
         verified_role_id = (server_config.get("roles") or {}).get("verified")
 
-        # Block if they aren't verified or a bot admin
-        if not (any(role.id == verified_role_id for role in interaction.user.roles) or is_admin(interaction.user.id)):
+        # Block if they aren't verified or a bot admin, or if they're quarantined
+        if not (any(role.id == verified_role_id for role in interaction.user.roles) or is_admin(interaction.user.id)) or await is_locked_out(interaction):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to verify the member in a message but failed permission checks (Message ID: {interaction.message.id}).")
             embed = Embeds.error("You don't have permission to do that.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -156,8 +162,8 @@ class VerificationView(discord.ui.View):
     )
     @one_at_a_time
     async def ban_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        # Require bot admin / user ban perms to run ban action
-        if not (interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)):
+        # Require bot admin / user ban perms to run ban action, and block anyone quarantined
+        if not (interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)) or await is_locked_out(interaction):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to ban the member in a message but failed permission checks (Message ID: {interaction.message.id}).")
             embed = Embeds.error("You don't have permission to do that.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
