@@ -37,7 +37,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, get_image_confidence, import_scams, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, import_scams, is_forgotten, learn_images, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -383,11 +383,11 @@ async def _scan_next(bot: discord.Client) -> bool:
                 "reason": f"Sent a known scam image ({name}).",
                 "confidence": get_image_confidence(file_hash, phash, dhash)
             }
-        elif phash is not None and scanner.can_read():
+        elif phash is not None and scanner.can_read() and not is_forgotten(file_hash, phash, dhash):
             next_status = "reading"
 
     # Gemini is asked about every image in a message together, so wait until the rest have been scanned too
-    if next_status == "done" and is_image and phash is not None and not find_scam_image(file_hash, phash, dhash) and message_id not in _handled and gemini.is_enabled():
+    if next_status == "done" and is_image and phash is not None and not find_scam_image(file_hash, phash, dhash) and not is_forgotten(file_hash, phash, dhash) and message_id not in _handled and gemini.is_enabled():
         next_status = "checking"
         scam = None
 
@@ -449,17 +449,17 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
 async def _judge_message(message_id: int) -> dict | None:
     scam = await _check_text(message_id)
 
-    # Fetch every image in the message that could be opened
+    # Fetch every image in the message that could be opened, starting with any that have suspicious text in case there are too many to send
     rows = await fetch_rows("""
-        SELECT h.file_hash
+        SELECT h.file_hash, s.phash, s.dhash
         FROM media_history h
         JOIN image_scans s ON s.file_hash = h.file_hash
         WHERE h.reference_id = %s AND h.status = 'done' AND h.scan_status IN ('checking', 'done') AND s.phash IS NOT NULL
-        GROUP BY h.file_hash
-        ORDER BY MIN(h.timestamp)
-        LIMIT 10
+        GROUP BY h.file_hash, s.phash, s.dhash
+        ORDER BY MAX(s.text IS NOT NULL) DESC, MIN(h.timestamp)
     """, (message_id,))
-    result = await gemini.check_images([row[0] for row in rows], bool(scam))
+    file_hashes = [row[0] for row in rows if not is_forgotten(*row)][:10]
+    result = await gemini.check_images(file_hashes, bool(scam))
 
     # They might have had to be downloaded again
     for row in rows:
@@ -589,8 +589,8 @@ async def _read_file(file_hash: str) -> dict:
 
 # Adds up the text from every image in a message, returning why it looks like a scam & how likely that is, or None if it doesn't
 async def _check_text(message_id: int) -> dict | None:
-    rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
-    score, phrases = score_text("\n".join(row[1] for row in rows))
+    rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.phash, s.dhash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
+    score, phrases = score_text("\n".join(text for file_hash, phash, dhash, text in rows if not is_forgotten(file_hash, phash, dhash)))
 
     limit = _get_text_limit()
 

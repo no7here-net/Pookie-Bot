@@ -292,7 +292,7 @@ class ReviewButton(discord.ui.DynamicItem[discord.ui.Button], template=r"review:
 
         if self.answer == "yes":
             try:
-                learnt = await learn_images(0, 0, self.message_id, "reported through DMs")
+                learnt = await learn_images(0, 0, self.message_id, "reported through DMs", by_admin=True)
             except Exception as e:
                 Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to mark a report as a scam (Message ID: {self.message_id}) but it failed. Check log.", str(e))
                 embed = Embeds.error("Couldn't mark it as a scam right now. Try again shortly.")
