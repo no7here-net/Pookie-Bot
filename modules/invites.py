@@ -381,6 +381,10 @@ class Invites(commands.Cog):
 
                 guild = self.bot.get_guild(guild_id)
 
+                # Everyone would look like they've left if Discord hasn't sent the server yet, so try again next time
+                if guild and guild.unavailable:
+                    continue
+
                 # Safely navigate the nested dictionaries
                 server_config = get_guild_config(guild_id)
 
