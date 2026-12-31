@@ -547,6 +547,10 @@ class Logs(commands.Cog):
             changes = {}
             Logger.warning(f"Failed to read what changed in an audit log entry (ID: {entry.id}). Check log.", str(e) or type(e).__name__)
 
+        # Forget invites that were deleted, or they'd look like they had been used
+        if entry.action.name == "invite_delete":
+            self.invites.get(entry.guild.id, {}).pop((changes.get("code") or [None])[0], None)
+
         description = describe_moderation(entry, target_id)
         channel = getattr(entry.extra, "channel", None)
 
@@ -751,12 +755,28 @@ class Logs(commands.Cog):
     # The audit log only has threads that someone archived, not ones that were archived for being inactive
     @commands.Cog.listener()
     async def on_thread_update(self, before: discord.Thread, after: discord.Thread):
-        if before.archived != after.archived and logs.is_logged(after.guild.id) and not logs.is_log_channel(after):
-            await logs.save_event("threads", "archive" if after.archived else "unarchive", after.guild.id, details={"thread_id": after.id})
+        if after.archived and not before.archived and logs.is_logged(after.guild.id) and not logs.is_log_channel(after):
+            await logs.save_event("threads", "archive", after.guild.id, details={"thread_id": after.id})
 
-            embed = Embeds.info(f"The thread <#{after.id}> was {"archived" if after.archived else "reopened"}.")
+            embed = Embeds.info(f"The thread <#{after.id}> was archived.")
             embed.set_footer(text=f"Thread ID: {after.id}")
             post_log("server", embed, after.guild.id)
+
+    # Archived threads aren't kept in memory, so Discord updating one that isn't there means it was reopened
+    @commands.Cog.listener()
+    async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent):
+        if payload.thread or (payload.data.get("thread_metadata") or {}).get("archived"):
+            return
+
+        # Skip threads in log channels
+        if not logs.is_logged(payload.guild_id, payload.thread_id) or not logs.is_logged(payload.guild_id, payload.parent_id):
+            return
+
+        await logs.save_event("threads", "unarchive", payload.guild_id, details={"thread_id": payload.thread_id})
+
+        embed = Embeds.info(f"The thread <#{payload.thread_id}> was reopened.")
+        embed.set_footer(text=f"Thread ID: {payload.thread_id}")
+        post_log("server", embed, payload.guild_id)
 
     # Someone marked themselves as interested in an event
     @commands.Cog.listener()
@@ -1000,8 +1020,11 @@ class Logs(commands.Cog):
 
         await logs.save_event("profiles", action, guild_id, user.id, details={"before": before, "after": after})
 
+        # Someone else can change a nickname, and this doesn't say who did
+        description = f"<@{user.id}>'s nickname was changed." if action == "nickname" else f"<@{user.id}> changed their {action.replace("_", " ")}."
+
         for mutual_guild_id in guild_ids:
-            embed = Embeds.info(f"<@{user.id}> changed their {action.replace("_", " ")}.")
+            embed = Embeds.info(description)
             embed.add_field(name="Before", value=discord.utils.escape_markdown(before or "None"))
             embed.add_field(name="After", value=discord.utils.escape_markdown(after or "None"))
             embed.set_footer(text=f"User ID: {user.id}")
@@ -1045,7 +1068,8 @@ class Logs(commands.Cog):
         return {
             "uses": invite.uses or 0,
             "max_uses": invite.max_uses or 0,
-            "inviter_id": invite.inviter.id if invite.inviter else None
+            "inviter_id": invite.inviter.id if invite.inviter else None,
+            "expires_at": invite.expires_at
         }
 
     # Fetch the invite that has been used since this was last checked, or None if that can't be worked out
@@ -1076,8 +1100,10 @@ class Logs(commands.Cog):
 
             used = [code for code, invite in invites.items() if invite.get("uses") > previous.get(code, {}).get("uses", 0)]
 
-            # Invites disappear once they've been used as many times as they can be
-            used += [code for code, invite in previous.items() if code not in invites and invite.get("max_uses") - invite.get("uses") == 1]
+            # Invites disappear once they've been used as many times as they can be, but also when they expire
+            now = discord.utils.utcnow()
+            gone = {code: invite for code, invite in previous.items() if code not in invites and not (invite.get("expires_at") and invite.get("expires_at") <= now)}
+            used += [code for code, invite in gone.items() if invite.get("max_uses") - invite.get("uses") == 1]
 
             # More than one means someone else joined whilst the bot was checking
             if len(used) != 1:
@@ -1244,7 +1270,6 @@ class Logs(commands.Cog):
             after = discord.Object(id=discord.utils.time_snowflake(discord.utils.snowflake_time(message_id) - datetime.timedelta(minutes=5)))
             started_at = discord.utils.utcnow()
             count = 0
-            failed = False
 
             try:
                 skipped = await logs.fetch_skipped_channels()
@@ -1252,7 +1277,10 @@ class Logs(commands.Cog):
                 skipped = {}
                 Logger.warning("Failed to fetch channels that were skipped before. They will be tried again next time the bot connects. Check log.", str(e))
 
-            for channel in await self._get_channels(after.id, skipped):
+            result = await self._get_channels(after.id, skipped)
+            failed = result.get("failed")
+
+            for channel in result.get("channels"):
                 try:
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
                         # Anything sent since this started is treated as normal
@@ -1290,10 +1318,14 @@ class Logs(commands.Cog):
             if not logs.is_logged(channel.guild.id, current.id):
                 continue
 
-            async for message in current.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
-                # Anything sent since this started is treated as normal
-                if await self._log_message(message, message.created_at < started_at):
-                    count += 1
+            try:
+                async for message in current.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
+                    # Anything sent since this started is treated as normal
+                    if await self._log_message(message, message.created_at < started_at):
+                        count += 1
+            except (discord.Forbidden, discord.NotFound) as e:
+                # Trying again won't help, and would mean starting from the same message forever
+                Logger.warning(f"Skipped catching up on messages in channel (ID: {current.id}), as the bot can't read it. Check log.", str(e))
 
         await logs.clear_state(f"skipped_{channel.id}")
         Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on {count} messages sent since it was first skipped.")
@@ -1343,8 +1375,9 @@ class Logs(commands.Cog):
         return permissions.view_channel and permissions.read_message_history
 
     # Fetch every channel that has messages newer than a certain one, besides any that _check_access() deals with
-    async def _get_channels(self, message_id: int, skipped: dict) -> list:
+    async def _get_channels(self, message_id: int, skipped: dict) -> dict:
         channels = []
+        failed = False
 
         for server_config in config.get("servers") or []:
             guild = self.bot.get_guild(server_config.get("guild_id"))
@@ -1372,16 +1405,24 @@ class Logs(commands.Cog):
 
                 try:
                     channels += [thread for thread in await self._get_archived_threads(channel, message_id) if logs.is_logged(guild.id, thread.id)]
+                except discord.Forbidden as e:
+                    # Trying again won't help
+                    Logger.warning(f"Skipped catching up on archived threads in channel (ID: {channel.id}), as the bot can't read them. Check log.", str(e))
                 except Exception as e:
+                    failed = True
                     Logger.warning(f"Failed to fetch archived threads to catch up on in channel (ID: {channel.id}). Check log.", str(e))
 
         try:
             for channel_id in await logs.fetch_dm_channels():
                 channels.append(self.bot.get_partial_messageable(channel_id, type=discord.ChannelType.private))
         except Exception as e:
+            failed = True
             Logger.warning("Failed to fetch DM channels to catch up on. Check log.", str(e))
 
-        return channels
+        return {
+            "channels": channels,
+            "failed": failed
+        }
 
     # Fetch every thread in a channel that was archived after a certain message, as nothing can be sent in one that's archived
     async def _get_archived_threads(self, channel: discord.TextChannel | discord.ForumChannel, message_id: int) -> list:
