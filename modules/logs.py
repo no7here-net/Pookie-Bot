@@ -823,8 +823,8 @@ class Logs(commands.Cog):
     async def before_session_refresher(self):
         await self.bot.wait_until_ready()
 
-    # Run every day to check for new banners, as Discord doesn't say when they change
-    @tasks.loop(hours=24)
+    # Run every half hour to check for new banners, as Discord doesn't say when they change
+    @tasks.loop(minutes=30)
     async def banner_checker(self):
         try:
             for member in self._get_tracked_members():
