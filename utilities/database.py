@@ -356,6 +356,16 @@ async def init_db():
                         )
                     """)
 
+                    # 20. AI Checks (what Gemini said about the images in a message, named by the hash of all of their hashes so the same ones are only ever checked once)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS ai_checks (
+                            check_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY,
+                            decision TEXT NOT NULL,
+                            thinking TEXT,
+                            checked_at DATETIME(3) NOT NULL
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))

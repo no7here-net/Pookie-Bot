@@ -61,6 +61,11 @@ def _validate_numeric(new_config: dict) -> str | None:
     for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "image_distance", "text_score"):
         checks.append((f"antiscam.{key}", antiscam.get(key)))
 
+    ai = antiscam.get("ai") or {}
+
+    for key in ("scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence", "max_size_mb"):
+        checks.append((f"antiscam.ai.{key}", ai.get(key)))
+
     wrapped = new_config.get("wrapped") or {}
 
     for key in ("first_year", "cache_minutes"):
@@ -89,6 +94,8 @@ def _validate(new_config: dict) -> str | None:
 
     if isinstance(customisation, dict):
         sections.update({key: customisation.get(key) for key in ("emojis", "colours")})
+    if isinstance(new_config.get("antiscam"), dict):
+        sections["antiscam.ai"] = new_config.get("antiscam").get("ai")
     if isinstance(new_config.get("minecraft"), dict):
         servers = new_config.get("minecraft").get("servers")
         sections["minecraft.servers"] = servers
@@ -104,6 +111,12 @@ def _validate(new_config: dict) -> str | None:
 
     if error:
         return error
+
+    ai = (new_config.get("antiscam") or {}).get("ai") or {}
+
+    for key in ("url", "decision_model", "thinking_model"):
+        if ai.get("enabled") and (not ai.get(key) or not isinstance(ai.get(key), str)):
+            return f"\"antiscam.ai.{key}\" must be text, but was {ai.get(key)!r}"
 
     for name in ("success", "warning", "error", "info"):
         emoji = (customisation.get("emojis") or {}).get(name)
