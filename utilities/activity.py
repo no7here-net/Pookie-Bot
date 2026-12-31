@@ -162,6 +162,10 @@ async def sync_sessions(members: list):
     global _is_synced
 
     async with _lock:
+        # The database would be missing some if there are any waiting, so try again in a minute
+        if count_unsaved():
+            return
+
         try:
             statuses = await fetch_open_statuses()
             activities = await fetch_open_activities()

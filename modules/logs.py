@@ -250,6 +250,11 @@ class Logs(commands.Cog):
             self.disconnected_at = discord.utils.utcnow()
             Logger.warning("Lost connection to Discord. Reconnecting.")
 
+    # Only runs for a new connection rather than one that's resumed, so changes could have been missed. Nothing is compared until on_ready()
+    @commands.Cog.listener()
+    async def on_connect(self):
+        activity.pause_tracking()
+
     # Discord sends everything that was missed when resuming, so there is nothing to catch up on
     @commands.Cog.listener()
     async def on_resumed(self):
@@ -696,7 +701,7 @@ class Logs(commands.Cog):
     # Someone's status or what they're doing changed
     @commands.Cog.listener()
     async def on_presence_update(self, before: discord.Member, after: discord.Member):
-        if self.disconnected_at or not self._is_tracked(after):
+        if not self._is_tracked(after):
             return
 
         lines = await activity.save_changes(after)
