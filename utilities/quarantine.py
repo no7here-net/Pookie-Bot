@@ -41,18 +41,30 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
     # Roles from boosting & other apps can't be removed by anyone
     roles = [role for role in member.roles if role.is_assignable()] if member else []
 
+    # That includes the one Discord makes for each bot, so its permissions are taken away instead
+    own_role = _get_own_role(member) if member else None
+    permissions = own_role.permissions.value if own_role else None
+
     # Every step is tried even if the one before it failed, starting with whatever stops them the fastest
     is_timed_out = await _time_out(member, reason) if member else True
 
     try:
-        rows = await fetch_rows("SELECT roles FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
+        rows = await fetch_rows("SELECT roles, permissions FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
         is_new = not rows
 
         # They could've been given more since they were first quarantined, so keep both
         role_ids = {role.id for role in roles} | set(json.loads(rows[0][0] or "[]") if rows else [])
 
+        # They've already been taken away if they were saved before, so keep what they were to begin with
+        if rows and rows[0][1]:
+            permissions = rows[0][1]
+
         # Saved before they're removed, or there would be no way of knowing what to give back
-        await run_query("INSERT INTO quarantine (user_id, guild_id, added_by_id, reason, roles) VALUES (%s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE roles = VALUES(roles)", (user_id, guild.id, added_by_id, reason, json.dumps(sorted(role_ids)),))
+        await run_query("""
+            INSERT INTO quarantine (user_id, guild_id, added_by_id, reason, roles, permissions)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE roles = VALUES(roles), permissions = VALUES(permissions)
+        """, (user_id, guild.id, added_by_id, reason, json.dumps(sorted(role_ids)), permissions,))
         await log_action(guild.id, user_id, added_by_id, "quarantine", reason)
 
         # Fetch their join message before it's forgotten, it's updated once they're locked out
@@ -73,11 +85,19 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
             failed.append("remove their roles")
             Logger.warning(f"\"{username}\" (ID: {user_id}) could not have their roles removed whilst being quarantined. Check log.", str(e))
 
+    if own_role and own_role.permissions.value:
+        try:
+            await own_role.edit(permissions=discord.Permissions.none(), reason=reason)
+            Logger.info(f"\"{username}\" (ID: {user_id}) had the permissions on its own role taken away: {_list_permissions(permissions)}.")
+        except Exception as e:
+            failed.append("take away the permissions on its own role")
+            Logger.warning(f"\"{username}\" (ID: {user_id}) could not have the permissions on its own role taken away whilst being quarantined. Check log.", str(e))
+
     # Discord doesn't let the bot change anyone's roles that are above its own
     if member and any(not role.is_default() and not role.managed and not role.is_assignable() for role in member.roles):
         failed.append("remove any roles above my own")
 
-    # Admins can only be timed out once the role that makes them one is gone
+    # Admins can only be timed out once whatever makes them one is gone
     if not is_timed_out and not await _time_out(member, reason):
         failed.append("time them out")
 
@@ -94,8 +114,9 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
 # Lets an account back into the server, which includes verifying it & giving back every role that quarantining took away
 async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int, is_mistake: bool = False) -> dict:
     try:
-        rows = await fetch_rows("SELECT roles, UNIX_TIMESTAMP(timestamp) FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
+        rows = await fetch_rows("SELECT roles, UNIX_TIMESTAMP(timestamp), permissions FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
         role_ids = json.loads(rows[0][0] or "[]") if rows else []
+        permissions = rows[0][2] if rows else None
         quarantined_at = datetime.datetime.fromtimestamp(int(rows[0][1]), datetime.UTC).replace(tzinfo=None) if rows else None
 
         # A rowcount of 0 means there was nothing to delete
@@ -129,6 +150,9 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
 
         if not await _restore_roles(member, role_ids):
             failed.append("give all of their roles back")
+
+        if permissions and not await _restore_permissions(member, permissions):
+            failed.append("give its own role's permissions back")
 
         # Bots don't go through verification, so they only get the role back if they had it
         if not member.bot and _get_verified_role(guild) not in member.roles and not await verify_member(member):
@@ -213,6 +237,34 @@ async def _restore_roles(member: discord.Member, role_ids: list) -> bool:
         Logger.warning(f"\"{member.name}\" (ID: {member.id}) was released from quarantine without all of their roles, so the rest will have to be given back by hand (IDs: {", ".join(str(role_id) for role_id in missing)}).")
 
     return not missing
+
+# Gives back the permissions that were taken away from a bot's own role, returning whether it worked
+async def _restore_permissions(member: discord.Member, permissions: int) -> bool:
+    own_role = _get_own_role(member)
+
+    # Someone has already changed them or it was added to the server again, so leave them how they are
+    if not own_role or own_role.permissions.value:
+        return True
+
+    try:
+        await own_role.edit(permissions=discord.Permissions(permissions), reason="Released from quarantine.")
+        return True
+    except Exception as e:
+        # Discord doesn't let the bot give anyone permissions that it doesn't have itself
+        Logger.warning(f"\"{member.name}\" (ID: {member.id}) was released from quarantine but its own role's permissions will have to be given back by hand: {_list_permissions(permissions)}. Check log.", str(e))
+        return False
+
+# Fetch the role that Discord made for a bot when it was added, or None if it isn't a bot or doesn't have one
+def _get_own_role(member: discord.Member) -> discord.Role | None:
+    for role in member.roles:
+        if role.is_bot_managed() and role.tags.bot_id == member.id:
+            return role
+
+    return None
+
+# Lists the names of permissions, so they can be given back by hand if needed
+def _list_permissions(permissions: int) -> str:
+    return ", ".join(name for name, allowed in discord.Permissions(permissions) if allowed)
 
 # Fetch the verified role, or None if it's missing from the config or server
 def _get_verified_role(guild: discord.Guild) -> discord.Role | None:
