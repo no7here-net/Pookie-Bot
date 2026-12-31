@@ -67,7 +67,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 
     # Server pages
     else:
-        if not server.get("messages") and not server.get("words") and not server.get("voice"):
+        if not (server.get("messages") or server.get("words") or server.get("voice") or server.get("reactions") or server.get("commands")):
             return None
 
         embed = Embeds.info(f"**{discord.utils.escape_markdown(guild.name)}'s {year} Wrapped - {page.capitalize()}**")
@@ -97,15 +97,16 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 
 # Adds totals, along with their top channels, emojis & commands
 def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.Guild, server: dict, users: dict, person: dict, year: int):
+    lines = []
+
     if person.get("messages"):
         rank = sum(other.get("messages") > person.get("messages") for other in users.values()) + 1
-        lines = [f"{_count(person.get("messages"), "message")} (#{rank} in the server)"]
-
-        if person.get("words"):
-            lines.append(_count(person.get("words").total(), "word"))
-        if person.get("files"):
-            lines.append(_count(person.get("files"), "file"))
-        _add_field(embed, "Messages", lines)
+        lines.append(f"{_count(person.get("messages"), "message")} (#{rank} in the server)")
+    if person.get("words"):
+        lines.append(_count(person.get("words").total(), "word"))
+    if person.get("files"):
+        lines.append(_count(person.get("files"), "file"))
+    _add_field(embed, "Messages", lines)
 
     if person.get("voice"):
         rank = sum(other.get("voice") > person.get("voice") for other in users.values()) + 1
@@ -237,7 +238,7 @@ def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict
     _add_field(embed, "Totals", lines)
 
     active = sum(1 for person in users.values() if person.get("messages") or person.get("voice"))
-    lines = [f"**{active:,}** active"]
+    lines = [f"**{active:,}** active"] if active else []
 
     if server.get("member_changes"):
         lines += [f"**{server.get("member_changes")["join"]:,}** joined", f"**{server.get("member_changes")["leave"]:,}** left"]
@@ -284,7 +285,7 @@ def _add_awards(embed: discord.Embed, users: dict):
     _add_award(embed, "Most deleted messages", {user_id: person.get("deleted") for user_id, person in users.items()}, "of their own")
     _add_award(embed, "Most edited messages", {user_id: person.get("edited") for user_id, person in users.items()}, "edited")
     _add_award(embed, "Most replies", {user_id: person.get("replied_to").total() for user_id, person in users.items()}, "replies")
-    _add_award(embed, "Most reactions given", {user_id: person.get("reacted_to").total() for user_id, person in users.items()}, "reactions")
+    _add_award(embed, "Most reactions given", {user_id: person.get("reactions") for user_id, person in users.items()}, "reactions")
     _add_award(embed, "Most reactions received", {user_id: person.get("reacted_by").total() for user_id, person in users.items()}, "reactions")
     _add_award(embed, "Most times muted", {user_id: person.get("voice_actions")["self_mute"] for user_id, person in users.items()}, "times")
     _add_award(embed, "Most streams", {user_id: person.get("voice_actions")["stream_start"] for user_id, person in users.items()}, "streams")
