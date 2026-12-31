@@ -399,11 +399,12 @@ async def fetch_deleted_users() -> dict:
 
 # Fetch the ID & channel of every message someone has sent or edited since a certain time, besides any that were already deleted. Can also stop at a certain time
 async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.datetime, until: datetime.datetime = None) -> tuple:
+    # Bots edit theirs all the time, so only go by when those were sent
     return await fetch_rows("""
         SELECT DISTINCT m.message_id, m.channel_id
         FROM message_logs m
         LEFT JOIN message_logs d ON d.message_id = m.message_id AND d.action = 'delete'
-        WHERE m.guild_id = %s AND m.user_id = %s AND m.action IN ('create', 'edit') AND m.timestamp >= %s AND m.timestamp <= COALESCE(%s, m.timestamp) AND d.message_id IS NULL
+        WHERE m.guild_id = %s AND m.user_id = %s AND (m.action = 'create' OR (m.action = 'edit' AND m.is_bot = FALSE)) AND m.timestamp >= %s AND m.timestamp <= COALESCE(%s, m.timestamp) AND d.message_id IS NULL
     """, (guild_id, user_id, since, until,))
 
 # Updates how many messages each moderator deletion was for, as Discord only sends the first & adds the rest to it afterwards
