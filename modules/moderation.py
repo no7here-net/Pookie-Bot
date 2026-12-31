@@ -347,6 +347,7 @@ class Moderation(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return None
 
+        # Only images from messages that were logged can be checked
         if not result.get("images"):
             embed = Embeds.error("There are no saved images for that message.")
             await interaction.followup.send(embed=embed, ephemeral=True)

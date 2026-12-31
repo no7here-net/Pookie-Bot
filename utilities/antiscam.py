@@ -447,6 +447,8 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
 # Decides if the images in a message are a scam using Gemini, or only their text if it can't be asked
 async def _judge_message(message_id: int) -> dict | None:
     scam = await _check_text(message_id)
+
+    # Fetch every image in the message that could be opened
     rows = await fetch_rows("""
         SELECT h.file_hash
         FROM media_history h
@@ -462,9 +464,11 @@ async def _judge_message(message_id: int) -> dict | None:
     for row in rows:
         await media.release_file(row[0])
 
+    # Gemini couldn't be used, so go by the text
     if not result:
         return scam
 
+    # Gemini has the final say
     if not result.get("is_scam"):
         if scam:
             Logger.info(f"Images with text from known scams were left alone, as Gemini doesn't think they're one (Message ID: {message_id}). {result.get("description")}", task=True)

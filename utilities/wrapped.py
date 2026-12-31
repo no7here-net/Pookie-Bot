@@ -40,9 +40,11 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
     server = result.get("server")
     users = result.get("users")
 
+    # Personal pages
     if user_id:
         person = users.get(user_id)
 
+        # Nothing to show if they haven't done anything
         if not person or not (person.get("messages") or person.get("voice") or person.get("reactions") or person.get("commands")):
             return None
 
@@ -62,6 +64,8 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
             _add_people(embed, person)
         else:
             _add_habits(embed, guild, person)
+
+    # Server pages
     else:
         if not server.get("messages") and not server.get("voice"):
             return None
@@ -154,6 +158,7 @@ def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
     if person.get("messages"):
         _add_activity(embed, person)
 
+        # Hours start at midnight
         night = sum(person.get("hours")[hour] for hour in range(5))
         morning = sum(person.get("hours")[hour] for hour in range(5, 9))
         _add_field(embed, "Time of day", [f"**{night / person.get("messages"):.0%}** sent between midnight & 5am", f"**{morning / person.get("messages"):.0%}** sent between 5am & 9am"])
@@ -171,6 +176,7 @@ def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
 
         _add_field(embed, "Consistency", [f"Active on {_count(len(person.get("days")), "day")}", f"Longest streak: {_count(longest_streak, "day")}", f"Longest break: {_count(longest_break, "day")}"])
 
+    # Changes they made, leaving out any they didn't
     lines = []
 
     if person.get("deleted"):
@@ -181,6 +187,7 @@ def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
         lines.append(f"Changed profile {_count(person.get("profile_changes").total(), "time")}")
     _add_field(embed, "Changes", lines)
 
+    # What they do in voice channels
     actions = person.get("voice_actions")
     lines = []
 

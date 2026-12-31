@@ -296,13 +296,17 @@ def get_top_words(words: Counter, amount: int) -> list:
 
 # Creates empty stats for a person or the server
 def _create_stats() -> dict:
+    # Counters start at 0 for anything that isn't in them yet
     return {
+        # Messages
         "messages": 0,
         "days": Counter(),
         "weekdays": Counter(),
         "hours": Counter(),
         "months": Counter(),
         "channels": Counter(),
+
+        # What was said
         "words": Counter(),
         "emojis": Counter(),
         "emoji_names": {},
@@ -311,24 +315,36 @@ def _create_stats() -> dict:
         "questions": 0,
         "laughs": 0,
         "shouts": 0,
+
+        # What happened to them
         "edited": 0,
         "deleted": 0,
         "files": 0,
+
+        # Messages that stand out
         "longest_message": None,
         "first_message": None,
         "top_message": None,
+
+        # Replies & reactions
         "replied_to": Counter(),
         "replied_by": Counter(),
         "reactions": 0,
         "reacted_to": Counter(),
         "reacted_by": Counter(),
+
+        # Voice
         "voice": 0,
         "voice_channels": Counter(),
         "voice_with": Counter(),
         "voice_actions": Counter(),
         "longest_call": 0,
+
+        # Everything else
         "commands": Counter(),
         "profile_changes": Counter(),
+
+        # Only used for the server
         "member_changes": Counter(),
         "reply_pairs": Counter(),
         "voice_pairs": Counter()

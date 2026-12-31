@@ -44,10 +44,13 @@ def describe_moderation(entry: discord.AuditLogEntry, target_id: int | None) -> 
     action = entry.action.name
     actor = f"<@{entry.user_id}>"
     target = f"<@{target_id}>"
+
+    # Only some actions have these
     count = getattr(entry.extra, "count", 0)
     channel = getattr(entry.extra, "channel", None)
     channel = f"<#{channel.id}>" if channel else "an unknown channel"
 
+    # Members
     if action == "kick":
         return f"{actor} kicked {target}."
     elif action == "ban":
@@ -66,6 +69,7 @@ def describe_moderation(entry: discord.AuditLogEntry, target_id: int | None) -> 
         return f"{actor} disconnected {count} member(s) from voice."
     elif action == "bot_add":
         return f"{actor} added the bot {target}."
+    # Messages
     elif action == "message_delete":
         return f"{actor} deleted {count} message(s) from {target} in {channel}."
     elif action == "message_bulk_delete":
@@ -74,6 +78,7 @@ def describe_moderation(entry: discord.AuditLogEntry, target_id: int | None) -> 
         return f"{actor} pinned a message from {target} in {channel}."
     elif action == "message_unpin":
         return f"{actor} unpinned a message from {target} in {channel}."
+    # AutoMod does these by itself, so there's no actor
     elif action == "automod_block_message":
         return f"AutoMod blocked a message from {target} in {channel}."
     elif action == "automod_flag_message":

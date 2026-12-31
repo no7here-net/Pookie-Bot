@@ -89,6 +89,7 @@ def _validate(new_config: dict) -> str | None:
     if not isinstance(new_config, dict):
         return "config.json has to be an object"
 
+    # Find every section, including the ones inside others
     customisation = new_config.get("customisation") or {}
     sections = {key: new_config.get(key) for key in ("auth", "modules", "minecraft", "media", "quarantine", "antiscam", "wrapped", "customisation")}
 
@@ -103,6 +104,7 @@ def _validate(new_config: dict) -> str | None:
         if isinstance(servers, dict):
             sections.update({f"minecraft.servers.{name}": server for name, server in servers.items()})
 
+    # Missing sections are fine, but anything else has to be an object
     for key, value in sections.items():
         if value is not None and not isinstance(value, dict):
             return f"\"{key}\" must be an object, but was {value!r}"
@@ -112,12 +114,14 @@ def _validate(new_config: dict) -> str | None:
     if error:
         return error
 
+    # These are only needed if Gemini is turned on
     ai = (new_config.get("antiscam") or {}).get("ai") or {}
 
     for key in ("url", "decision_model", "thinking_model"):
         if ai.get("enabled") and (not ai.get(key) or not isinstance(ai.get(key), str)):
             return f"\"antiscam.ai.{key}\" must be text, but was {ai.get(key)!r}"
 
+    # Every embed uses one of these
     for name in ("success", "warning", "error", "info"):
         emoji = (customisation.get("emojis") or {}).get(name)
 

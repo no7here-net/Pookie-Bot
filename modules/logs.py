@@ -295,6 +295,7 @@ class Logs(commands.Cog):
         if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
+        # Discord only gives the ID, so what it said comes from what was saved
         message = await self._log_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
         place = f"<#{payload.channel_id}>" if payload.guild_id else "a DM"
         view = None
@@ -303,6 +304,7 @@ class Logs(commands.Cog):
             embed = Embeds.warning(f"A message from <@{message.get("user_id")}> was deleted in {place}.\n\n{shorten(self._describe_message(message), 3500)}")
             embed.set_footer(text=f"User ID: {message.get("user_id")} | Message ID: {payload.message_id}")
 
+            # Add a button to view files if there were any
             if self._has_media(message):
                 view = create_media_view("message", payload.message_id)
         else:
@@ -825,16 +827,19 @@ class Logs(commands.Cog):
         if not logs.is_logged(interaction.guild_id):
             return
 
+        # Work out how long it took from when it was first seen
         name, options = self._get_command(interaction)
         duration = int((time.monotonic() - interaction.extras.get("started_at", time.monotonic())) * 1000)
         await logs.save_command(interaction, name, options, status, error, duration)
 
         description = f"<@{interaction.user.id}> used `/{name}` in <#{interaction.channel_id}>."
 
+        # Add what they entered
         if options:
             entered = "\n".join(f"**{option}:** {discord.utils.escape_markdown(str(value))}" for option, value in options.items())
             description += f"\n\n{shorten(entered, 2000)}"
 
+        # Colour depends on how it went
         if status == "completed":
             embed = Embeds.success(description)
         elif status == "failed":
@@ -916,6 +921,7 @@ class Logs(commands.Cog):
         if not logs.is_logged(guild.id):
             return
 
+        # Only one at a time, or the same messages could be caught up on twice
         async with self.catch_up_lock:
             try:
                 skipped = await logs.fetch_skipped_channels()
@@ -924,10 +930,12 @@ class Logs(commands.Cog):
                 return
 
             for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.forums]:
+                # Skip it if nothing has changed
                 if not logs.is_logged(guild.id, channel.id) or self._is_readable(channel) == (channel.id not in skipped):
                     continue
 
                 try:
+                    # It can be read now, so catch up on it
                     if channel.id in skipped:
                         await self._catch_up_skipped(channel, skipped.get(channel.id))
                     else:

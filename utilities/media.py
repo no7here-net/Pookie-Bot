@@ -241,6 +241,7 @@ async def cancel_messages(message_ids: list):
 
 # Fetch all media from a message, or every saved profile picture for a user
 async def fetch_media(kind: str, reference_id: int) -> list:
+    # Emojis are left out, as they aren't really part of a message
     contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar'"
 
     rows = await fetch_rows(f"""
