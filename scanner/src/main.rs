@@ -19,14 +19,18 @@
 // Handles opening images, kept away from the rest of the bot as they can be sent by anyone
 // - Loads the models for reading text, if it's given the path to both of them
 // - Locks itself down so it can't open files, use the network or start other programs
-// - Reads images from stdin, each one being "l" to look at it or "t" to read its text, then 4 bytes for its size & the file itself
+// - Reads images from stdin, each one being "l" to look at it, "t" to read its text or "s" to shrink it, then 4 bytes for its size & the file itself
+// - Shrinking also has 4 bytes before the file for how small it has to be
 // - Replies to each one with a line of JSON
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::io::{Cursor, Read, Write, stdin, stdout};
+use std::time::{Duration, Instant};
 
-use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{self, FilterType};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use image_hasher::{HashAlg, HasherConfig};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use rten::Model;
@@ -35,13 +39,26 @@ use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const MAX_FILE_SIZE: usize = 20 * 1024 * 1024;
+const MAX_FILE_SIZE: usize = 50 * 1024 * 1024;
 const MAX_PIXELS: u64 = 70_000_000;
 const MAX_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 
-// Text is still readable at this size, and anything larger only takes longer
-const MAX_TEXT_DIMENSION: u32 = 2000;
+// Text is still sharp at this quality
+const JPEG_QUALITY: u8 = 90;
+
+// Everything is read at this size first, as anything larger only takes longer
+const MAX_TEXT_DIMENSION: f64 = 2000.0;
 const MAX_TEXT_LENGTH: usize = 20_000;
+
+// Small text gets lost in anything larger than this, as the model makes every image the same size
+const MAX_WHOLE_WIDTH: u32 = 1600;
+const MAX_WHOLE_HEIGHT: u32 = 3500;
+
+// Those are read again in pieces of this size, such as 8 of them for a 4K screenshot
+const PIECE_WIDTH: u32 = 1200;
+const PIECE_HEIGHT: u32 = 1600;
+const MAX_PIECES_PIXELS: f64 = 8_500_000.0;
+const MAX_PIECES_TIME: Duration = Duration::from_secs(20);
 
 // Everything the scanner is allowed to ask the system for, anything else is refused
 const ALLOWED: [i64; 19] = [
@@ -68,7 +85,8 @@ fn main() -> Result<()> {
         let [action, size @ ..] = request;
         let size = u32::from_be_bytes(size) as usize;
 
-        if size > MAX_FILE_SIZE {
+        // Shrinking has an extra 4 bytes
+        if size > MAX_FILE_SIZE + 4 {
             return Err("The file is too large.".into());
         }
 
@@ -77,6 +95,7 @@ fn main() -> Result<()> {
 
         let result = match action {
             b't' => read(&file, reader.as_ref()),
+            b's' => shrink(&file),
             _ => look(&file),
         };
         reply(result.unwrap_or_else(|error| json!({"error": error.to_string()})))?;
@@ -121,16 +140,76 @@ fn look(file: &[u8]) -> Result<Value> {
 // Reads the text in an image
 fn read(file: &[u8], reader: Option<&OcrEngine>) -> Result<Value> {
     let reader = reader.ok_or("There are no models for reading text.")?;
-    let mut image = open(file)?;
+    let started_at = Instant::now();
+    let image = open(file)?;
+    let (width, height) = image.dimensions();
+    let mut text = read_piece(&resize(&image, MAX_TEXT_DIMENSION / f64::from(width.max(height))), reader)?;
 
-    if image.width().max(image.height()) > MAX_TEXT_DIMENSION {
-        image = DynamicImage::from(image).resize(MAX_TEXT_DIMENSION, MAX_TEXT_DIMENSION, FilterType::Triangle).into_rgb8();
+    // Go over it again in pieces if any small text could have been missed
+    if width > MAX_WHOLE_WIDTH || height > MAX_WHOLE_HEIGHT {
+        let image = resize(&image, (MAX_PIECES_PIXELS / (f64::from(width) * f64::from(height))).sqrt());
+
+        for y in split(image.height(), PIECE_HEIGHT) {
+            for x in split(image.width(), PIECE_WIDTH) {
+                // Stop if there's enough already or it's taking too long, as other images could be waiting
+                if text.len() > MAX_TEXT_LENGTH || started_at.elapsed() > MAX_PIECES_TIME {
+                    break;
+                }
+
+                let piece = imageops::crop_imm(&*image, x, y, PIECE_WIDTH, PIECE_HEIGHT).to_image();
+                text.push('\n');
+                text.push_str(&read_piece(&piece, reader)?);
+            }
+        }
     }
 
-    let input = reader.prepare_input(ImageSource::from_bytes(image.as_raw(), image.dimensions())?)?;
-    let text: String = reader.get_text(&input)?.chars().take(MAX_TEXT_LENGTH).collect();
+    let text: String = text.chars().take(MAX_TEXT_LENGTH).collect();
 
     Ok(json!({"text": text}))
+}
+
+fn read_piece(image: &RgbImage, reader: &OcrEngine) -> Result<String> {
+    let input = reader.prepare_input(ImageSource::from_bytes(image.as_raw(), image.dimensions())?)?;
+
+    Ok(reader.get_text(&input)?)
+}
+
+// Works out where each piece starts. They overlap by at least a quarter, so anything cut off in one is whole in the next
+fn split(length: u32, piece: u32) -> Vec<u32> {
+    let last = length.saturating_sub(piece);
+    let count = last.div_ceil(piece * 3 / 4);
+
+    (0..=count).map(|index| last * index / count.max(1)).collect()
+}
+
+// Turns an image into a JPEG that's no larger than it's allowed to be, using the first frame if it's animated
+fn shrink(request: &[u8]) -> Result<Value> {
+    let (limit, file) = request.split_first_chunk().ok_or("There's nothing to shrink.")?;
+    let limit = u32::from_be_bytes(*limit) as usize;
+    let mut image = open(file)?;
+
+    loop {
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY).encode_image(&image)?;
+
+        if jpeg.len() <= limit {
+            return Ok(json!({"jpeg": to_hex(&jpeg)}));
+        }
+
+        // Only lose as much detail as it has to, trying again if that wasn't quite enough
+        image = resize(&image, (limit as f64 / jpeg.len() as f64).sqrt().min(0.98)).into_owned();
+    }
+}
+
+// Makes an image smaller, or leaves it alone if it already is
+fn resize(image: &RgbImage, scale: f64) -> Cow<'_, RgbImage> {
+    if scale >= 1.0 {
+        return Cow::Borrowed(image);
+    }
+
+    let [width, height] = [image.width(), image.height()].map(|length| ((f64::from(length) * scale) as u32).max(1));
+
+    Cow::Owned(imageops::resize(image, width, height, FilterType::Triangle))
 }
 
 fn load_reader(detection: &str, recognition: &str) -> Result<OcrEngine> {
@@ -162,7 +241,13 @@ fn open(file: &[u8]) -> Result<RgbImage> {
         return Err("The image has too many pixels.".into());
     }
 
-    Ok(ImageReader::with_format(Cursor::new(file), format).decode()?.into_rgb8())
+    // Phones save photos sideways with a note of which way up they go
+    let mut decoder = ImageReader::with_format(Cursor::new(file), format).into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+
+    Ok(image.into_rgb8())
 }
 
 // Turns what an image looks like into 64 bits, which stay nearly the same if it's resized or saved again
@@ -170,5 +255,9 @@ fn hash(image: &RgbImage, algorithm: HashAlg, simplify: bool) -> String {
     let config = HasherConfig::new().hash_size(8, 8).hash_alg(algorithm);
     let config = if simplify { config.preproc_dct() } else { config };
 
-    config.to_hasher().hash_image(image).as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+    to_hex(config.to_hasher().hash_image(image).as_bytes())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]).filter_map(|digit| char::from_digit(digit.into(), 16)).collect()
 }

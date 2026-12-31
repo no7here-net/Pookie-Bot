@@ -90,7 +90,7 @@
             "unsure_confidence": 35,
             "joke_confidence": 40,
             "thinking_confidence": 80,
-            "max_size_mb": 60
+            "max_size_mb": 14
         }
     },
     "wrapped": {

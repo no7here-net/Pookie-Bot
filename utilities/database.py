@@ -499,6 +499,9 @@ async def _upgrade_tables(cur):
                 ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE AFTER text
         """)
 
+        # Images - why one couldn't be opened, so it can be logged each time it's sent
+        await cur.execute("ALTER TABLE image_scans ADD COLUMN IF NOT EXISTS error VARCHAR(200) CHARACTER SET utf8mb4 AFTER dhash")
+
         # Scam images - forgotten ones are kept, or anything from known_scams.json would be added again
         await cur.execute("ALTER TABLE scam_images ADD COLUMN IF NOT EXISTS is_forgotten BOOLEAN NOT NULL DEFAULT FALSE")
     finally:
