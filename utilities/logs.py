@@ -407,16 +407,19 @@ async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.dat
         WHERE m.guild_id = %s AND m.user_id = %s AND (m.action = 'create' OR (m.action = 'edit' AND m.is_bot = FALSE)) AND m.timestamp >= %s AND m.timestamp <= COALESCE(%s, m.timestamp) AND d.message_id IS NULL
     """, (guild_id, user_id, since, until,))
 
-# Updates how many messages each moderator deletion was for, as Discord only sends the first & adds the rest to it afterwards
-async def update_deletion_counts(guild: discord.Guild, days: int = 1):
+# Updates how many messages each moderator deletion was for, as Discord only sends the first & adds the rest to it afterwards. Returns whether it worked
+async def update_deletion_counts(guild: discord.Guild, days: int = 1) -> bool:
     after = discord.utils.utcnow() - datetime.timedelta(days=days)
 
     try:
         async for entry in guild.audit_logs(limit=None, after=after, oldest_first=True, action=discord.AuditLogAction.message_delete):
             # Anything that isn't saved happened whilst the bot was offline, so it doesn't have the deletions either
             await run_query("UPDATE event_logs SET details = JSON_SET(details, '$.count', %s) WHERE event_uuid = %s", (entry.extra.count, str(entry.id),))
+
+        return True
     except Exception as e:
         Logger.warning(f"Failed to update how many messages moderators deleted in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e), task=True)
+        return False
 
 # Permanently deletes everything saved about someone, besides moderation logs
 async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int:

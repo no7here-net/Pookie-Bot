@@ -365,7 +365,13 @@ async def fetch_status() -> dict:
 # ========
 
 # Permanently removes every file in a message & anywhere else they were posted, refusing them if they're posted again
-async def purge_message(message_id: int, purged_by_id: int) -> int:
+async def purge_message(message_id: int, purged_by_id: int) -> dict:
+    # Files are refused by what's in them, so give anything that was only just posted up to 15 seconds to finish downloading
+    for _ in range(60):
+        if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND status = 'pending' AND attempts = 0 LIMIT 1", (message_id,)):
+            break
+        await asyncio.sleep(0.25)
+
     async with _finish_lock:
         rows = await fetch_rows("SELECT file_hash FROM media_history WHERE reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed')", (message_id,))
         file_hashes = {row[0] for row in rows if row[0]}
@@ -380,7 +386,10 @@ async def purge_message(message_id: int, purged_by_id: int) -> int:
     await save_event("moderation", "media_purge", actor_id=purged_by_id, details={"message_id": message_id, "files": sorted(file_hashes)})
     _wake_workers()
 
-    return len(rows)
+    return {
+        "files": len(rows),
+        "missed": sum(row[0] is None for row in rows)
+    }
 
 # Permanently removes everything someone posted, besides files that someone else has posted too
 async def delete_user_media(user_id: int) -> int:
