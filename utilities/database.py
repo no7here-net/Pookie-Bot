@@ -616,6 +616,10 @@ async def fetch_expired_pending() -> tuple:
             """)
             return await cur.fetchall()
 
+# Moves back when everyone in a guild has to be verified by, returning how many there were. Can't be any longer than 24 hours from now
+async def extend_pending(guild_id: int, seconds: int) -> int:
+    return await run_query("UPDATE pending_verifications SET join_time = LEAST(FROM_UNIXTIME(UNIX_TIMESTAMP(join_time) + %s), NOW()) WHERE guild_id = %s", (seconds, guild_id,))
+
 # Fetch every Discord account with a linked Minecraft account, for the whitelist sweeper
 async def fetch_linked_users() -> tuple:
     async with conn_pool.acquire() as conn:

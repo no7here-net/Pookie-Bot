@@ -34,7 +34,7 @@ from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.helpers import fetch_username, is_admin
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending, get_joins_channel, retire_join_message
-from utilities.database import is_quarantined, clear_pending, clear_verification_state, fetch_preverified_users, fetch_expired_pending
+from utilities.database import is_quarantined, clear_pending, clear_verification_state, extend_pending, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
 from utilities.logs import fetch_state, save_state
 
@@ -359,8 +359,9 @@ class Invites(commands.Cog):
                 # PHASE 2: MISSED JOINS
                 # =====================
 
-                # Has to be before the ban sweep, as anyone who rejoined gets another 24 hours
+                # Both have to be before the ban sweep, as they give people more time
                 try:
+                    await self._extend_timers(guild)
                     await self._catch_up_joins(guild, server_config)
                 except Exception as e:
                     Logger.warning(f"Failed to check for anyone who joined \"{guild.name}\" (ID: {guild.id}) whilst the bot was offline. It will be tried again next time. Check log.", str(e) or type(e).__name__, task=True)
@@ -569,6 +570,22 @@ class Invites(commands.Cog):
                 Logger.warning(f"\"{member.name}\" (ID: {member.id}) rejoined but their previous join message could not be updated (Message ID: {old_message_id}).")
 
         Logger.info(f"\"{member.name}\" (ID: {member.id}) joined \"{member.guild.name}\" (ID: {member.guild.id}) and is pending verification.")
+
+    # Gives everyone who is waiting to be verified more time if the bot was offline, as nobody could have verified them
+    async def _extend_timers(self, guild: discord.Guild):
+        state_name = f"sweeper_{guild.id}"
+        checked_at = int(time.time())
+        last_checked_at = int(await fetch_state(state_name) or checked_at)
+        seconds = checked_at - last_checked_at
+
+        # This normally runs every hour, so any longer means it was offline
+        if seconds > 4000:
+            count = await extend_pending(guild.id, seconds)
+
+            if count:
+                Logger.info(f"The bot was offline, so {count} member(s) waiting to be verified in \"{guild.name}\" (ID: {guild.id}) were given more time.", task=True)
+
+        await save_state(state_name, str(checked_at))
 
     # Puts anyone who joined whilst the bot was offline through the gatekeeper, as Discord only says who joined whilst it's connected
     async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
