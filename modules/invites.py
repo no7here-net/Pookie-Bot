@@ -36,7 +36,7 @@ from utilities.helpers import fetch_username, is_admin
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending, get_joins_channel, retire_join_message
 from utilities.database import is_quarantined, clear_pending, clear_verification_state, extend_pending, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
-from utilities.logs import fetch_state, save_state
+from utilities.logs import fetch_state, save_missed_join, save_state
 
 # Check if a use of the verify command counts towards its limit. Listing & removing don't let anyone in, and neither does forgetting to pick a user
 def is_verify_limited(interaction: discord.Interaction) -> bool:
@@ -684,6 +684,10 @@ class Invites(commands.Cog):
                 continue
 
             Logger.info(f"\"{member.name}\" (ID: {member.id}) was found to have joined whilst the bot was offline.", task=True)
+
+            if (config.get("modules") or {}).get("logs"):
+                await save_missed_join(member)
+
             await self.on_member_join(member)
 
         await save_state(state_name, str(started_at))
