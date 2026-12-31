@@ -91,6 +91,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 # PERSONAL PAGES
 # ==============
 
+# Adds totals, along with their top channels, emojis & commands
 def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.Guild, server: dict, users: dict, person: dict, year: int):
     if person.get("messages"):
         rank = sum(other.get("messages") > person.get("messages") for other in users.values()) + 1
@@ -124,6 +125,7 @@ def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.G
     _add_field(embed, "Top emojis", _rank([(_format_emoji(client, emoji, server.get("emoji_names")), count) for emoji, count in person.get("emojis").most_common(5)]))
     _add_field(embed, "Top commands", _rank([(f"`/{command}`", count) for command, count in person.get("commands").most_common(3)]))
 
+# Adds what they say & how they say it
 def _add_words(embed: discord.Embed, guild: discord.Guild, server: dict, person: dict):
     _add_top_words(embed, person)
 
@@ -139,6 +141,7 @@ def _add_words(embed: discord.Embed, guild: discord.Guild, server: dict, person:
     _add_text_counts(embed, person)
     _add_highlights(embed, guild, person, False)
 
+# Adds who they talk to & react to the most
 def _add_people(embed: discord.Embed, person: dict):
     _add_field(embed, "Most time in voice with", _rank([(f"<@{user_id}>", format_duration(seconds)) for user_id, seconds in person.get("voice_with").most_common(3)]))
     _add_field(embed, "Replies to the most", _rank([(f"<@{user_id}>", count) for user_id, count in person.get("replied_to").most_common(3)]))
@@ -146,6 +149,7 @@ def _add_people(embed: discord.Embed, person: dict):
     _add_field(embed, "Reacts to the most", _rank([(f"<@{user_id}>", count) for user_id, count in person.get("reacted_to").most_common(3)]))
     _add_field(embed, "Gets the most reactions from", _rank([(f"<@{user_id}>", count) for user_id, count in person.get("reacted_by").most_common(3)]))
 
+# Adds when they're active & what they do
 def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
     if person.get("messages"):
         _add_activity(embed, person)
@@ -198,6 +202,7 @@ def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
 # SERVER PAGES
 # ============
 
+# Adds totals for the server, along with when it's active
 def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict, server: dict, year: int):
     lines = [_count(server.get("messages"), "message"), _count(server.get("words").total(), "word"), _count(server.get("reactions"), "reaction"), _count(server.get("commands").total(), "command")]
 
@@ -227,12 +232,14 @@ def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict
 
     _add_first_message(embed, guild, server, True)
 
+# Adds what everyone says & how they say it
 def _add_server_words(embed: discord.Embed, client: discord.Client, guild: discord.Guild, server: dict):
     _add_top_words(embed, server)
     _add_field(embed, "Top emojis", _rank([(_format_emoji(client, emoji, server.get("emoji_names")), count) for emoji, count in server.get("emojis").most_common(5)]))
     _add_text_counts(embed, server)
     _add_highlights(embed, guild, server, True)
 
+# Adds who & what is used the most
 def _add_leaderboards(embed: discord.Embed, users: dict, server: dict):
     messages = Counter({user_id: person.get("messages") for user_id, person in users.items() if person.get("messages")})
     voice = Counter({user_id: person.get("voice") for user_id, person in users.items() if person.get("voice")})
@@ -244,6 +251,7 @@ def _add_leaderboards(embed: discord.Embed, users: dict, server: dict):
     _add_field(embed, "Most replies to each other", _rank([(f"<@{first_id}> & <@{second_id}>", count) for (first_id, second_id), count in server.get("reply_pairs").most_common(3)]))
     _add_field(embed, "Top voice channels", _rank([(f"<#{channel_id}>", format_duration(seconds)) for channel_id, seconds in server.get("voice_channels").most_common(3)]))
 
+# Adds an award for whoever does something the most
 def _add_awards(embed: discord.Embed, users: dict):
     _add_award(embed, "Most deleted messages", {user_id: person.get("deleted") for user_id, person in users.items()}, "of their own")
     _add_award(embed, "Most edited messages", {user_id: person.get("edited") for user_id, person in users.items()}, "edited")
@@ -284,6 +292,7 @@ def _add_award(embed: discord.Embed, name: str, scores: dict, description: str, 
     score = f"{scores[user_id]:.0%}" if is_percentage else f"{scores[user_id]:,.0f}"
     _add_field(embed, name, [f"<@{user_id}>", f"**{score}** {description}"])
 
+# Adds the most active day, weekday & hour
 def _add_activity(embed: discord.Embed, stats: dict):
     day, count = stats.get("days").most_common(1)[0]
     weekday = stats.get("weekdays").most_common(1)[0][0]
@@ -291,6 +300,7 @@ def _add_activity(embed: discord.Embed, stats: dict):
 
     _add_field(embed, "Most active", [f"**{day.day} {day:%B}** ({_count(count, "message")})", f"**{weekday}s**", f"**{hour:02}:00 - {(hour + 1) % 24:02}:00**"])
 
+# Adds the most said words, with a field for the top one
 def _add_top_words(embed: discord.Embed, stats: dict):
     words = [(discord.utils.escape_markdown(word[:50]), count) for word, count in get_top_words(stats.get("words"), 6)]
 
@@ -298,6 +308,7 @@ def _add_top_words(embed: discord.Embed, stats: dict):
         _add_field(embed, "Most said word", [f"**{words[0][0]}**", _count(words[0][1], "time")])
         _add_field(embed, "Other top words", _rank(words[1:], 2))
 
+# Adds how many questions, laughs & so on there were
 def _add_text_counts(embed: discord.Embed, stats: dict):
     lines = []
 
@@ -321,6 +332,7 @@ def _add_highlights(embed: discord.Embed, guild: discord.Guild, stats: dict, sho
         message = stats.get("longest_message")
         _add_field(embed, "Longest message", [f"[This one]({_get_link(guild, message)}){f" by <@{message.get("user_id")}>" if show_author else ""} ({_count(message.get("words"), "word")})"])
 
+# Adds a link to the first message, along with who sent it for the server
 def _add_first_message(embed: discord.Embed, guild: discord.Guild, stats: dict, show_author: bool):
     if stats.get("first_message"):
         message = stats.get("first_message")
@@ -334,6 +346,7 @@ def _rank(entries: list, start: int = 1) -> list:
 def _count(amount: int, name: str) -> str:
     return f"**{amount:,}** {name}{"s" if amount != 1 else ""}"
 
+# Fetch the link to a message
 def _get_link(guild: discord.Guild, message: dict) -> str:
     return f"https://discord.com/channels/{guild.id}/{message.get("channel_id")}/{message.get("message_id")}"
 

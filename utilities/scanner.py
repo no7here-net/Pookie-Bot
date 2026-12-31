@@ -54,13 +54,19 @@ _MODELS = {
     "text-recognition.onnx": "86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5"
 }
 
+# Scanner that's currently running
 _process = None
 
-# What the scanner last said went wrong & the task reading it
+# Last few things the scanner said went wrong
 _errors = deque(maxlen=5)
+
+# Task reading what the scanner says went wrong
 _error_reader = None
 
+# Whether images can be scanned
 _is_enabled = False
+
+# Whether the scanner has what it needs for reading text
 _can_read = False
 
 # The scanner does one image at a time
@@ -96,6 +102,7 @@ async def start() -> bool:
 
     return _is_enabled
 
+# Stops the scanner for good
 async def stop():
     global _is_enabled
 
@@ -227,11 +234,13 @@ async def _download_models() -> bool:
 
         return False
 
+# Check if a model is already downloaded & is the right file
 def _is_model(name: str, file_hash: str) -> bool:
     path = f"{_MODELS_FOLDER}/{name}"
 
     return os.path.exists(path) and hashlib.sha256(_read(path)).hexdigest() == file_hash
 
+# Saves a model, returning False if it isn't the right file
 def _save_model(name: str, file_hash: str, file: bytes) -> bool:
     if hashlib.sha256(file).hexdigest() != file_hash:
         return False
@@ -268,6 +277,7 @@ async def _launch():
         await _kill()
         raise
 
+# Stops the scanner if it's running, a new one is started next time it's needed
 async def _kill():
     global _process, _error_reader
 
@@ -287,10 +297,12 @@ async def _kill():
         await asyncio.gather(error_reader, return_exceptions=True)
     _errors.clear()
 
+# Reads a file, run in a thread to avoid freezing the bot
 def _read(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
 
+# Fetch the scanner's reply, which is one line of JSON
 async def _read_reply() -> dict:
     line = await _process.stdout.readline()
 
@@ -320,6 +332,7 @@ async def _read_error() -> str:
 
     return "".join(_errors).strip()
 
+# Converts a hash from the scanner into a number, making sure it is one first
 def _parse_hash(value: str) -> int:
     if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value):
         raise ScannerError("The scanner's reply couldn't be read.")

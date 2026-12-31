@@ -102,6 +102,7 @@ class VerificationView(discord.ui.View):
             elif child.custom_id == "persistent_view:ban":
                 child.emoji = discord.PartialEmoji.from_str(get_emoji("error"))
 
+    # Pass errors on, as discord.py would hide them
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
         await report_error(interaction, error)
 

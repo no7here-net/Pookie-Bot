@@ -16,6 +16,11 @@
 
 # ========================================================================
 
+# Handles Minecraft
+# - Whitelist & blacklist commands
+# - Removing members from the whitelist when they leave
+# - Announcing when a server goes offline or comes back & updating the status channel
+
 import discord
 import asyncio
 import time

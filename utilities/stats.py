@@ -39,6 +39,7 @@ from utilities.config import config, get_guild_config
 
 # Stats that were worked out recently by server & year, as doing it again for every page would take too long
 _cache = {}
+# Prevents several people asking at once from doing the same work
 _cache_lock = asyncio.Lock()
 
 # Words too common to be interesting

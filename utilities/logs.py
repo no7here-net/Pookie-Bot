@@ -159,6 +159,7 @@ async def save_deletion(message_id: int, guild_id: int | None, channel_id: int, 
         ON DUPLICATE KEY UPDATE event_id = event_id
     """, (message_id, user_id, guild_id, channel_id, is_bot, utc_now(),))
 
+# Saves someone joining, leaving or doing something in a voice channel
 async def save_voice(guild_id: int, user_id: int, channel_id: int, action: str, timestamp: datetime.datetime):
     await save("""
         INSERT INTO vc_logs (user_id, guild_id, channel_id, action, timestamp)
@@ -197,6 +198,7 @@ async def save_reaction(message_id: int, guild_id: int | None, channel_id: int, 
         ON DUPLICATE KEY UPDATE event_id = event_id
     """, (message_id, user_id, guild_id, channel_id, emoji, emoji_id, is_super, action, utc_now(),))
 
+# Saves a poll vote being added or removed
 async def save_vote(message_id: int, guild_id: int | None, channel_id: int, user_id: int, answer_id: int, action: str):
     await save("""
         INSERT INTO poll_logs (message_id, user_id, guild_id, channel_id, answer_id, action, timestamp)
@@ -236,6 +238,7 @@ async def save_event(category: str, action: str, guild_id: int = None, user_id: 
 async def save_state(name: str, value: str):
     await save("INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)", (name, value,))
 
+# Removes a saved value once it's no longer needed
 async def clear_state(name: str):
     await save("DELETE FROM log_state WHERE name = %s", (name,))
 
@@ -347,6 +350,7 @@ async def fetch_dm_channels() -> list:
 async def fetch_open_sessions(guild_id: int) -> tuple:
     return await fetch_rows("SELECT user_id, channel_id, last_seen_at FROM vc_sessions WHERE guild_id = %s AND ended_at IS NULL ORDER BY started_at", (guild_id,))
 
+# Fetch a saved value, or None if it isn't there
 async def fetch_state(name: str) -> str | None:
     rows = await fetch_rows("SELECT value FROM log_state WHERE name = %s", (name,))
 
@@ -424,6 +428,7 @@ def _write_text(name: str, line: str):
         f.flush()
         os.fsync(f.fileno())
 
+# Fetch every line in the local file
 def _read_unsaved() -> list:
     if not os.path.exists("logs/unsaved_events.jsonl"):
         return []

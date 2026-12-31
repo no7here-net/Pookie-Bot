@@ -823,6 +823,7 @@ class Logs(commands.Cog):
 
         return name, {option.get("name"): option.get("value") for option in options}
 
+    # Saves & posts the result of a command once it has finished
     async def _log_command_result(self, interaction: discord.Interaction, status: str, error: str = None):
         if not logs.is_logged(interaction.guild_id):
             return

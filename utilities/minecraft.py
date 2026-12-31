@@ -17,7 +17,7 @@
 # ========================================================================
 
 # Minecraft functions
-# Handles RCON check, whitelist, blacklist (when done) and RCON commands
+# Handles RCON check, whitelist and blacklist
 
 import discord
 import asyncio
@@ -62,6 +62,7 @@ class ThreadSafeMCRcon(MCRcon):
         # 0 disables the signal.alarm() calls in the inherited _read()
         self.timeout = 0
 
+    # Connects & logs in, with a timeout that also works off the main thread
     def connect(self):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 

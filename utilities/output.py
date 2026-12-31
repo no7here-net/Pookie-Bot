@@ -22,6 +22,7 @@
 # S = success
 # I = info
 # O = output (actual error output)
+# Also passes everything on to be posted to Discord
 
 import collections
 import threading

@@ -50,13 +50,22 @@ from utilities.database import fetch_rows, run_query
 from utilities.logs import get_guild_id, save, save_event, utc_now
 from utilities.output import Logger
 
+# Used to fetch messages again once the link to an attachment stops working
 _bot = None
+
+# Shared HTTP session for all downloads
 _http_session = None
+
+# Backblaze bucket, set after logging in the first time
 _b2_bucket = None
 
-# Workers for downloading & uploading, along with an event for each that wakes it up when there is something to do
+# Workers for downloading & uploading
 _workers = []
+
+# Events that wake something up when there is a new file, including ones from other modules
 _wake_events = []
+
+# Events that belong to the workers above
 _worker_events = []
 
 # Downloads & uploads currently being worked on, so two workers can't pick the same one
@@ -408,6 +417,7 @@ def _is_discord_url(url: str) -> bool:
 
     return parts.scheme == "https" and (host == "cdn.discordapp.com" or host.endswith(".discordapp.net"))
 
+# Queues a single profile picture
 async def _queue_avatar(context: str, user_id: int, avatar: discord.Asset, guild_id: int = None):
     extension = "gif" if avatar.is_animated() else "png"
     url = avatar.replace(size=4096, format=extension).url
@@ -450,6 +460,7 @@ async def _queue(context: str, reference_id: int, user_id: int, source: str, url
 # WORKERS
 # =======
 
+# Wakes up everything that's waiting for a new file
 def _wake_workers():
     for event in _wake_events:
         event.set()
@@ -815,6 +826,7 @@ def _reserve_space(name: str, size: int):
 
     _cache_sizes[name] = size
 
+# Removes a file from the cache if it's there
 def _remove_from_cache(name: str):
     _cache_sizes.pop(name, None)
 

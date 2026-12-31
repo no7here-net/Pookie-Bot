@@ -41,6 +41,7 @@ from utilities.output import Logger
 # Global connection pool so other modules can access it
 conn_pool = None
 
+# Connects to the database, creating it & any missing tables
 async def init_db():
     global conn_pool
 

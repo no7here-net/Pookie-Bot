@@ -17,9 +17,9 @@
 # ========================================================================
 
 # Handles spotting compromised accounts & cleaning up after them
-# - Comparing messages to what else someone has just sent
+# - Comparing messages to what else someone has just sent or edited
 # - Scanning images, comparing them to known scams, reading the text in them & asking Gemini about the rest
-# - Quarantining the account & deleting what it sent
+# - Quarantining the account, deleting what it sent & telling everyone
 
 import asyncio
 import datetime
@@ -53,9 +53,13 @@ _asked = deque(maxlen=1000)
 # Messages that have been dealt with, as each one can have several scam images in it
 _handled = deque(maxlen=1000)
 
-# Task that scans images & what wakes it up, along with any responses it has started
+# Task that scans images
 _worker = None
+
+# Wakes the task up when there is something to scan
 _wake_event = asyncio.Event()
+
+# Responses to scams that are still running
 _responses = set()
 
 # Messages that Gemini is being asked about, along with the task for each one
