@@ -62,9 +62,9 @@ async def check_report(bot: discord.Client, user: discord.User, message: discord
     try:
         result = await antiscam.review_message(message.id)
 
-        # Anyone could report a normal image by accident, so only trust bot admins unless something else says it's a scam
-        if result.get("images") and (result.get("is_scam") or is_admin(user.id)):
-            learnt = await learn_images(0, 0, message.id, f"reported by {user.name}", by_admin=is_admin(user.id))
+        # Anyone could report a normal image along with a scam, and learning it would quarantine the next person to send it. Only bot admins are trusted with new ones
+        if result.get("images") and is_admin(user.id):
+            learnt = await learn_images(0, 0, message.id, f"reported by {user.name}", by_admin=True)
     except Exception as e:
         Logger.warning(f"\"{user.name}\" (ID: {user.id}) reported a message through DMs but it could not be checked (Message ID: {message.id}). Check log.", str(e) or type(e).__name__)
         result = {}
@@ -74,13 +74,17 @@ async def check_report(bot: discord.Client, user: discord.User, message: discord
     if learnt:
         log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs. {learnt} new image(s) will be recognised from now on.")
         embed = Embeds.success("Your report has been logged. This scam will be recognised from now on.")
-    elif result.get("is_scam"):
+    elif result.get("images") and result.get("known") == result.get("images"):
         log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs that was already known.")
         embed = Embeds.success("Your report has been logged. This scam is already recognised.")
     elif result.get("images") and is_admin(user.id):
         # There's no reason to ask bot admins about their own report
         log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs, but the images are too plain to recognise.")
         embed = Embeds.warning("Your report has been logged. The images in it are too plain to recognise, as they'd match others by accident.")
+    elif result.get("is_scam"):
+        log_embed = Embeds.warning(f"<@{user.id}> reported what looks like a scam through DMs, but some of the images haven't been seen before. Are all of them part of it?")
+        view = interactions.create_review_view(message.id)
+        embed = Embeds.success("Your report has been logged. It looks like a scam, but it needs to be checked by a bot admin before the new images are recognised.")
     elif result.get("images"):
         log_embed = Embeds.warning(f"<@{user.id}> reported a message through DMs, but it doesn't match any known scams. Is it a scam?")
         view = interactions.create_review_view(message.id)

@@ -260,7 +260,7 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
             embed = Embeds.warning(f"Messages from an app or webhook (ID: {user_id}) were deleted, as they look like a scam. It couldn't be quarantined, as it isn't in the server.")
 
-        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "image": scam.get("image"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
+        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "message_id": evidence_id, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "image": scam.get("image"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
 
         embed.add_field(name="Reason", value=reason, inline=False)
 

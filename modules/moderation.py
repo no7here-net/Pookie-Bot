@@ -95,7 +95,7 @@ class Moderation(commands.Cog):
         return
 
     @app_commands.command(name="quarantine", description="Lock a compromised account out of the server or let it back in.")
-    @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also forgets any scam images learnt from it.")
+    @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also stops the images that caused it from counting.")
     @app_commands.check(is_any_admin)
     async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = "No reason given.", mistake: bool = False):
         # Add & remove target a specific user, so one must be provided
@@ -144,10 +144,15 @@ class Moderation(commands.Cog):
 
             Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) released \"{user.name}\" (ID: {user.id}) from quarantine{" as it was a mistake" if mistake else ""}.")
 
+            description = f"<@{user.id}> has been released from quarantine."
+
+            if mistake:
+                description += f" {result.get("forgotten")} image(s) won't be counted as a scam again."
+
             if result.get("failed"):
-                embed = Embeds.warning(f"<@{user.id}> has been released from quarantine. Couldn't {" or ".join(result.get("failed"))}.")
+                embed = Embeds.warning(f"{description} Couldn't {" or ".join(result.get("failed"))}.")
             else:
-                embed = Embeds.success(f"<@{user.id}> has been released from quarantine.")
+                embed = Embeds.success(description)
             await interaction.followup.send(embed=embed, ephemeral=True)
 
         else:
@@ -212,10 +217,10 @@ class Moderation(commands.Cog):
         forgotten = await forget_message(result.get("message_id"))
 
         if forgotten:
-            Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) removed {forgotten} known scam image(s) using a message (Message ID: {result.get("message_id")}).")
-            embed = Embeds.success(f"{forgotten} known scam image(s) have been forgotten. Anyone who was quarantined for sending them still has to be released.")
+            Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) stopped {forgotten} image(s) from counting as a scam using a message (Message ID: {result.get("message_id")}).")
+            embed = Embeds.success(f"{forgotten} image(s) won't be counted as a scam from now on. Anyone who was quarantined for sending them still has to be released.")
         else:
-            embed = Embeds.error("None of the images in that message are known scams.")
+            embed = Embeds.error("None of the images in that message could be opened.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @scam_group.command(name="list", description="Show the scams that Pookie Bot recognises.")

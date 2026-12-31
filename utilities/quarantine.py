@@ -29,7 +29,7 @@ from utilities.database import clear_verification_state, fetch_rows, log_action,
 from utilities.embeds import Embeds
 from utilities.invites import fetch_join_state, retire_join_message, verify_member
 from utilities.output import Logger
-from utilities.scams import forget_images
+from utilities.scams import forget_images, forget_message
 
 # Locks an account out of the server until it's released, returning anything that couldn't be done & whether they weren't already quarantined
 async def quarantine_user(guild: discord.Guild, user_id: int, username: str, added_by_id: int, reason: str) -> dict:
@@ -137,10 +137,19 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         failed.append("give their roles back, as they aren't in the server")
         Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but isn't in the server, so their roles will have to be given back by hand (IDs: {", ".join(str(role_id) for role_id in role_ids)}).")
 
+    forgotten = 0
+
     # What they sent is still a scam if they've just got their account back, so only forget it if there never was one
     try:
         if is_mistake:
-            await forget_images(guild.id, user_id, quarantined_at)
+            forgotten = await forget_images(guild.id, user_id, quarantined_at)
+
+            # The image that caused it could have been learnt from someone else, or not at all
+            rows = await fetch_rows("SELECT JSON_VALUE(details, '$.message_id') FROM event_logs WHERE guild_id = %s AND user_id = %s AND category = 'moderation' AND action = 'scam' AND timestamp >= %s", (guild.id, user_id, quarantined_at,))
+            message_ids = {int(row[0]) for row in rows if row[0]}
+
+            for message_id in message_ids:
+                forgotten = max(forgotten, await forget_message(message_id))
     except Exception as e:
         failed.append("forget the images learnt from them")
         Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but the scam images learnt from them could not be removed. Check log.", str(e))
@@ -148,7 +157,8 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
     return {
         "success": True,
         "error": None,
-        "failed": failed
+        "failed": failed,
+        "forgotten": forgotten
     }
 
 # Fetch everyone who is quarantined in a guild, oldest first

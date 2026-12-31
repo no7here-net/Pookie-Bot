@@ -83,7 +83,15 @@ def is_forgotten(file_hash: str, phash: int = None, dhash: int = None) -> bool:
     if find_scam_image(file_hash, phash, dhash):
         return False
 
-    return any(_is_match(file_hash, phash, dhash, *forgotten) for forgotten in _forgotten)
+    for forgotten_file_hash, forgotten_phash, forgotten_dhash in _forgotten:
+        if file_hash == forgotten_file_hash:
+            return True
+
+        # Plain images all look the same as each other, so those have to be the exact same file
+        if not _is_plain(forgotten_dhash) and _is_match(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash):
+            return True
+
+    return False
 
 # Works out how close an image is to a known scam as a percentage, which is 100 for the exact same file & 70 if it only just counts
 def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -> int:
@@ -131,8 +139,8 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
     count = 0
 
     for file_hash, phash, dhash in rows:
-        # Plain images all look the same as each other, so learning one would match every other one. They're nearly all 0s or all 1s depending on which way they fade
-        if min(dhash.bit_count(), 64 - dhash.bit_count()) < 8 or find_scam_image(file_hash, phash, dhash):
+        # Plain images all look the same as each other, so learning one would match every other one
+        if _is_plain(dhash) or find_scam_image(file_hash, phash, dhash):
             continue
 
         # It was a mistake last time, so only a bot admin can bring it back
@@ -163,16 +171,30 @@ async def forget_images(guild_id: int, user_id: int, quarantined_at: datetime.da
 
     return count
 
-# Forgets every known scam that matches an image in a message, returning how many there were
+# Forgets every image in a message, along with any known scams that match them. Returns how many images there were
 async def forget_message(message_id: int) -> int:
     rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.file_hash IS NOT NULL", (message_id,))
     count = 0
 
-    # Keep the entry, or anything from known_scams.json would come back the next time the bot starts
-    for known_file_hash, known_phash, known_dhash, _ in list(_images):
-        if any(_is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash) for file_hash, phash, dhash in rows):
-            await run_query("UPDATE scam_images SET is_forgotten = TRUE WHERE file_hash = %s", (known_file_hash,))
-            count += 1
+    for file_hash, phash, dhash in rows:
+        # Skip anything that isn't an image
+        if phash is None and not find_scam_image(file_hash):
+            continue
+
+        # Keep the entry, or anything from known_scams.json would come back the next time the bot starts
+        for known_file_hash, known_phash, known_dhash, _ in _images:
+            if _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
+                await run_query("UPDATE scam_images SET is_forgotten = TRUE WHERE file_hash = %s", (known_file_hash,))
+
+        # It might not have been learnt to begin with, but its text or Gemini could still count it as a scam
+        if phash is not None:
+            await run_query("""
+                INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at, is_forgotten)
+                VALUES (%s, 0, 0, %s, %s, 'forgotten', %s, TRUE)
+                ON DUPLICATE KEY UPDATE is_forgotten = TRUE
+            """, (file_hash, phash, dhash, utc_now(),))
+
+        count += 1
 
     if count:
         await load_scams()
@@ -190,6 +212,10 @@ def count_phrases() -> int:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Check if there's hardly anything in an image. The hash is nearly all 0s or all 1s depending on which way it fades
+def _is_plain(dhash: int) -> bool:
+    return min(dhash.bit_count(), 64 - dhash.bit_count()) < 8
 
 # Check if an image is the same file as a known scam, or looks like it
 def _is_match(file_hash: str, phash: int | None, dhash: int | None, known_file_hash: str, known_phash: int, known_dhash: int) -> bool:
