@@ -28,6 +28,8 @@ import discord
 
 from collections import deque
 
+from emoji import replace_emoji
+
 from utilities import gemini, interactions, media, scanner
 from utilities.config import config, get_guild_config
 from utilities.database import fetch_rows, run_query
@@ -694,7 +696,18 @@ def _get_recent(guild_id: int, user_id: int) -> list:
 
 # Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
 def _is_comparable(message: discord.Message) -> bool:
-    return not message.message_snapshots and not message.is_system() and not _is_triggered(message)
+    return not message.message_snapshots and not message.is_system() and not _is_triggered(message) and not _is_comment(message)
+
+# Check if a message was added when forwarding something, as Discord sends it separately to every channel it was forwarded to
+def _is_comment(message: discord.Message) -> bool:
+    for other in _recent:
+        if not other.message_snapshots or other.author.id != message.author.id or other.channel.id != message.channel.id:
+            continue
+
+        if 0 <= (message.created_at - other.created_at).total_seconds() <= 5:
+            return True
+
+    return False
 
 # Check if a bot only sent a message because of someone else, as several people could use the same command at once
 def _is_triggered(message: discord.Message) -> bool:
@@ -708,14 +721,21 @@ def _is_triggered(message: discord.Message) -> bool:
     # Anything else could be an answer to what someone has just said in the same channel
     return any(other.channel.id == message.channel.id and not other.author.bot and 0 <= (message.created_at - other.created_at).total_seconds() <= 10 for other in _recent)
 
-# Check if a message has a GIF from Discord's GIF picker in it
+# Removes links to GIFs, including ones from Discord's GIF picker
+def _remove_gifs(content: str) -> str:
+    return re.sub(r"https?://(\w+\.)?(tenor|giphy|klipy)\.com/\S+|https?://\S+\.gif\S*", "", content)
+
+# Check if a message has a GIF in it
 def _has_gif(content: str) -> bool:
-    return bool(re.search(r"https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/", content))
+    return _remove_gifs(content) != content
 
 # Check if a message has enough text in it to mean something
 def _has_text(content: str) -> bool:
-    # Leave out emojis, mentions of one person & GIFs, as anyone could use the same one in several channels
-    content = re.sub(r"<a?:\w+:\d+>|<@!?\d+>|https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/\S+", "", content)
+    # Leave out GIFs & normal emojis, as anyone could use the same one in several channels
+    content = replace_emoji(_remove_gifs(content), "")
+
+    # Do the same for custom emojis, timestamps & mentions of a person, channel or command
+    content = re.sub(r"<(a?:\w+:|@!?|#|t:|/[^:>]+:)\d+(:\w)?>", "", content)
     content = " ".join(content.split())
 
     # Mentions of everyone, here & roles still count, as scams use them a lot
