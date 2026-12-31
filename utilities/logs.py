@@ -230,12 +230,23 @@ async def save_command(interaction: discord.Interaction, name: str, options: dic
     ))
 
 # Saves an event that doesn't have its own table, using Discord's ID for it if there is one so it can't be saved twice
-async def save_event(category: str, action: str, guild_id: int = None, user_id: int = None, actor_id: int = None, details: dict = None, event_id: int = None) -> bool:
+async def save_event(category: str, action: str, guild_id: int = None, user_id: int = None, actor_id: int = None, details: dict = None, event_id: int = None, timestamp: datetime.datetime = None) -> bool:
     return await save("""
         INSERT INTO event_logs (event_uuid, guild_id, user_id, actor_id, category, action, details, timestamp)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE event_uuid = event_uuid
-    """, (str(event_id or uuid.uuid4()), guild_id, user_id, actor_id, category, action, json.dumps(details or {}, ensure_ascii=False, default=str), utc_now(),))
+    """, (str(event_id or uuid.uuid4()), guild_id, user_id, actor_id, category, action, json.dumps(details or {}, ensure_ascii=False, default=str), timestamp or utc_now(),))
+
+# Saves someone joining whilst the bot was offline, unless it was already saved
+async def save_missed_join(member: discord.Member):
+    joined_at = member.joined_at.astimezone(datetime.UTC).replace(tzinfo=None)
+    rows = await fetch_rows("SELECT 1 FROM event_logs WHERE guild_id = %s AND user_id = %s AND category = 'members' AND action = 'join' AND timestamp >= %s - INTERVAL 1 MINUTE LIMIT 1", (member.guild.id, member.id, joined_at,))
+
+    if rows:
+        return
+
+    details = {"username": member.name, "created_at": member.created_at, "is_bot": member.bot, "invite": None}
+    await save_event("members", "join", member.guild.id, member.id, details=details, timestamp=joined_at)
 
 # Saves a small value that has to survive a restart
 async def save_state(name: str, value: str):

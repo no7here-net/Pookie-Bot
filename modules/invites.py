@@ -36,7 +36,7 @@ from utilities.helpers import fetch_username, is_admin
 from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending, get_joins_channel, retire_join_message
 from utilities.database import is_quarantined, clear_pending, clear_verification_state, extend_pending, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
-from utilities.logs import fetch_state, save_state
+from utilities.logs import fetch_state, save_missed_join, save_state
 
 # Check if a use of the verify command counts towards its limit. Listing & removing don't let anyone in, and neither does forgetting to pick a user
 def is_verify_limited(interaction: discord.Interaction) -> bool:
@@ -53,11 +53,19 @@ class Invites(commands.Cog):
         # Members currently going through the gatekeeper, so nobody is put through it twice at once
         self.joining = set()
 
+        # Whether the bot is connected to Discord, as nobody can be verified & nobody who joins is seen until it is
+        self.is_connected = True
+        self.connection_lock = asyncio.Lock()
+
         # Starts auto-sweeper when cog starts
         self.verify_sweeper.start()
 
+        # Starts remembering when the bot was last connected when cog starts
+        self.connection_checker.start()
+
     def cog_unload(self):
         self.verify_sweeper.cancel()
+        self.connection_checker.cancel()
 
     @app_commands.checks.dynamic_cooldown(get_verify_cooldown, key=lambda interaction: (interaction.user.id, is_verify_limited(interaction)))
     @app_commands.command(name="verify", description="Manually verify a user or manage automatic member verification on member join.")
@@ -297,9 +305,48 @@ class Invites(commands.Cog):
         await asyncio.sleep(5)
         await self._clear_banned(guild, server_config, user.id, user.name)
 
+    @commands.Cog.listener()
+    async def on_disconnect(self):
+        self.is_connected = False
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self.is_connected = True
+
+    @commands.Cog.listener()
+    async def on_resumed(self):
+        self.is_connected = True
+
+    # Run every minute to remember when the bot was last connected
+    @tasks.loop(minutes=1)
+    async def connection_checker(self):
+        if not self.is_connected:
+            return
+
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if not guild or guild.unavailable:
+                continue
+
+            try:
+                await self._extend_timers(guild)
+            except Exception:
+                # The database is down, so this is counted as being offline & they're given more time once it's back
+                pass
+
+    # Ensure bot & cache is ready first before task starts
+    @connection_checker.before_loop
+    async def before_connection_checker(self):
+        await self.bot.wait_until_ready()
+
     # Run every hour to catch users who didn't get verified in 24h
     @tasks.loop(hours=1)
     async def verify_sweeper(self):
+        # Everything the bot remembers is out of date, so try again next time
+        if not self.is_connected:
+            return
+
         try:
             # =============================
             # PHASE 1: PRE-VERIFY CATCH-UP
@@ -309,13 +356,15 @@ class Invites(commands.Cog):
                 guild_id = server_config.get("guild_id")
                 guild = self.bot.get_guild(guild_id) if guild_id else None
 
-                if not guild:
+                # Discord can take longer to send the server if it's having problems
+                if not guild or guild.unavailable:
                     continue
 
                 # Make sure the member cache is complete, otherwise present members could be missed this run
                 if not guild.chunked:
                     try:
-                        await guild.chunk()
+                        # Timeout if Discord never answers, or this would be stuck forever
+                        await asyncio.wait_for(guild.chunk(), timeout=60)
                     except Exception:
                         Logger.warning(f"Failed to fetch the full member list for \"{guild.name}\" (ID: {guild.id}). Pre-verification catch-up may be incomplete this run.", task=True)
 
@@ -573,19 +622,22 @@ class Invites(commands.Cog):
 
     # Gives everyone who is waiting to be verified more time if the bot was offline, as nobody could have verified them
     async def _extend_timers(self, guild: discord.Guild):
-        state_name = f"sweeper_{guild.id}"
-        checked_at = int(time.time())
-        last_checked_at = int(await fetch_state(state_name) or checked_at)
-        seconds = checked_at - last_checked_at
+        state_name = f"connected_{guild.id}"
 
-        # This normally runs every hour, so any longer means it was offline
-        if seconds > 4000:
-            count = await extend_pending(guild.id, seconds)
+        # Only one at a time, or they could be given it twice
+        async with self.connection_lock:
+            checked_at = int(time.time())
+            last_connected_at = int(await fetch_state(state_name) or checked_at)
+            seconds = checked_at - last_connected_at
 
-            if count:
-                Logger.info(f"The bot was offline, so {count} member(s) waiting to be verified in \"{guild.name}\" (ID: {guild.id}) were given more time.", task=True)
+            # This normally runs every minute, so any longer means it was offline
+            if seconds > 180:
+                count = await extend_pending(guild.id, seconds)
 
-        await save_state(state_name, str(checked_at))
+                if count:
+                    Logger.info(f"The bot was offline, so {count} member(s) waiting to be verified in \"{guild.name}\" (ID: {guild.id}) were given more time.", task=True)
+
+            await save_state(state_name, str(checked_at))
 
     # Puts anyone who joined whilst the bot was offline through the gatekeeper, as Discord only says who joined whilst it's connected
     async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
@@ -632,6 +684,10 @@ class Invites(commands.Cog):
                 continue
 
             Logger.info(f"\"{member.name}\" (ID: {member.id}) was found to have joined whilst the bot was offline.", task=True)
+
+            if (config.get("modules") or {}).get("logs"):
+                await save_missed_join(member)
+
             await self.on_member_join(member)
 
         await save_state(state_name, str(started_at))
