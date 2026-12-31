@@ -260,7 +260,7 @@ async def retry_unsaved():
         for line in _read_unsaved():
             try:
                 query, params = json.loads(line)
-                params = tuple(datetime.datetime.fromisoformat(param["utc"]) if isinstance(param, dict) else param for param in params)
+                params = tuple(datetime.datetime.fromisoformat(param.get("utc")) if isinstance(param, dict) else param for param in params)
                 await asyncio.wait_for(run_query(query, params), timeout=15)
             except Exception as e:
                 if _is_database_down(e):

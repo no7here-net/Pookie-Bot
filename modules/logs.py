@@ -28,7 +28,6 @@
 import asyncio
 import datetime
 import io
-import re
 import time
 import discord
 
@@ -39,7 +38,7 @@ from utilities import logs, media
 from utilities.audit import create_moderation_embed, create_server_embed, describe_moderation, get_changes
 from utilities.config import config
 from utilities.embeds import Embeds
-from utilities.helpers import is_admin
+from utilities.helpers import get_message_id, is_admin
 from utilities.interactions import MediaButton, create_media_view, send_media
 from utilities.output import Logger
 from utilities.posts import post_log, shorten, start_posting
@@ -125,15 +124,14 @@ class Logs(commands.Cog):
         # Prevent Discord timing out
         await interaction.response.defer(ephemeral=True)
 
-        # Both a link & an ID end with the message ID
-        match = re.search(r"(\d{15,20})$", message.strip())
+        message_id = get_message_id(message)
 
-        if not match:
+        if not message_id:
             embed = Embeds.error("That isn't a valid message link or ID.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        await send_media(interaction, "message", int(match[1]))
+        await send_media(interaction, "message", message_id)
 
     @logs_group.command(name="purge", description="Permanently remove all saved media from a message & refuse it if it's posted again.")
     @app_commands.describe(message="Link to or ID of the message.", confirm="This can't be undone, and applies to every message the same files were posted in.")
@@ -141,10 +139,9 @@ class Logs(commands.Cog):
         # Prevent Discord timing out
         await interaction.response.defer(ephemeral=True)
 
-        # Both a link & an ID end with the message ID
-        match = re.search(r"(\d{15,20})$", message.strip())
+        message_id = get_message_id(message)
 
-        if not match:
+        if not message_id:
             embed = Embeds.error("That isn't a valid message link or ID.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
@@ -154,14 +151,14 @@ class Logs(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        count = await media.purge_message(int(match[1]), interaction.user.id)
+        count = await media.purge_message(message_id, interaction.user.id)
 
         if not count:
             embed = Embeds.error("There is no saved media for that message.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) purged {count} file(s) from a message (Message ID: {match[1]}).")
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) purged {count} file(s) from a message (Message ID: {message_id}).")
         embed = Embeds.success(f"{count} file(s) are being removed from Backblaze, and will be refused if they're posted again. The message itself hasn't been deleted from Discord.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -264,8 +261,8 @@ class Logs(commands.Cog):
         new = logs.get_message_data(message)
 
         if old:
-            old_attachments = [attachment["id"] for attachment in old.get("extras").get("attachments") or []]
-            new_attachments = [attachment["id"] for attachment in new.get("extras").get("attachments") or []]
+            old_attachments = [attachment.get("id") for attachment in old.get("extras").get("attachments") or []]
+            new_attachments = [attachment.get("id") for attachment in new.get("extras").get("attachments") or []]
             is_edited = old.get("content") != new.get("content") or old_attachments != new_attachments
 
             # Only bots can edit an embed, for anyone else it's just a link preview
@@ -736,11 +733,11 @@ class Logs(commands.Cog):
         lines = [message.get("content")] if message.get("content") else []
 
         for attachment in extras.get("attachments") or []:
-            lines.append(f"Attachment: {attachment["filename"]}")
+            lines.append(f"Attachment: {attachment.get("filename")}")
         for sticker in extras.get("stickers") or []:
-            lines.append(f"Sticker: {sticker["name"]}")
+            lines.append(f"Sticker: {sticker.get("name")}")
         if extras.get("poll"):
-            lines.append(f"Poll: {extras["poll"]["question"]}")
+            lines.append(f"Poll: {extras.get("poll").get("question")}")
 
         # Messages from bots are often nothing but an embed
         if not lines:

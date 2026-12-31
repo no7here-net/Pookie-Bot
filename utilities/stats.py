@@ -406,9 +406,9 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
             stats["laughs"] += is_laugh
             stats["shouts"] += is_shout
 
-            if not stats["longest_message"] or len(words) > stats["longest_message"]["words"]:
+            if not stats.get("longest_message") or len(words) > stats.get("longest_message").get("words"):
                 stats["longest_message"] = message
-            if not stats["first_message"] or sent_at < stats["first_message"]["sent_at"]:
+            if not stats.get("first_message") or sent_at < stats.get("first_message").get("sent_at"):
                 stats["first_message"] = message
 
 # Adds reactions to the stats
@@ -443,8 +443,8 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, bots:
 
     # Find the message with the most reactions
     for message in messages.values():
-        for stats in (server, users[message["user_id"]]):
-            if not stats["top_message"] or message["reactions"] > stats["top_message"]["reactions"]:
+        for stats in (server, users[message.get("user_id")]):
+            if not stats.get("top_message") or message.get("reactions") > stats.get("top_message").get("reactions"):
                 stats["top_message"] = message
 
 # Adds voice sessions to the stats, which have to be in the order they started

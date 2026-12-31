@@ -108,7 +108,7 @@ async def finish_responding():
 # Compares a message to what else the same person has just sent, returning why it looks like a scam or None if it doesn't
 def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
-    cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
+    cutoff = discord.utils.utcnow() - _get_clean_up_time()
 
     while _recent and _get_sent_at(_recent[0]) < cutoff:
         _recent.popleft()
@@ -498,7 +498,7 @@ def _start_response(coroutine):
 # Asks what to do about a scam that was sent whilst the bot was offline
 async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, channel_id: int, message_id: int, scam: dict):
     sent_at = discord.utils.snowflake_time(message_id)
-    window = datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
+    window = _get_clean_up_time()
 
     # Quarantining them deletes everything else they sent around the same time, so once is enough
     if any(other_id == (guild.id, user_id) and abs(sent_at - other_sent_at) <= window for other_id, other_sent_at in _asked):
@@ -568,6 +568,10 @@ async def _check_text(message_id: int) -> dict | None:
         "confidence": min(round(70 + 25 * (score - limit) / limit), 95),
         "phrases": phrases
     }
+
+# Fetch how far back messages are deleted from
+def _get_clean_up_time() -> datetime.timedelta:
+    return datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
 
 # Fetch how many points text needs to count as a scam
 def _get_text_limit() -> int:
@@ -701,7 +705,7 @@ async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.dateti
 
     try:
         # Anything from before the bot last restarted is only in the database
-        window = datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
+        window = _get_clean_up_time()
         messages.update(await fetch_recent_messages(guild.id, user_id, utc_now() - window))
 
         if sent_at:

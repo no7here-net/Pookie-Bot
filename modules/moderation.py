@@ -23,7 +23,6 @@
 # - Anti-scam, which checks messages as they are sent & edited, AutoMod rules that count as a scam & reports through DMs
 
 import datetime
-import re
 import discord
 
 from typing import Literal
@@ -34,7 +33,7 @@ from utilities.antiscam import check_edit, check_message, respond, review_messag
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
-from utilities.helpers import fetch_username, is_admin
+from utilities.helpers import fetch_username, get_message_id, is_admin, is_server_admin
 from utilities.interactions import OfflineButton, ReportButton, ReviewButton
 from utilities.logs import fetch_original, get_guild_id, get_message_data, is_log_channel
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
@@ -67,7 +66,7 @@ class Moderation(commands.Cog):
     @app_commands.rename(enable_embed="embed")
     async def echo(self, interaction: discord.Interaction, message: str, channel: discord.TextChannel, enable_embed: bool = True):
         # Require bot admin / server admin perms to run echo command
-        if not (interaction.user.guild_permissions.administrator or is_admin(interaction.user.id)):
+        if not is_server_admin(interaction.user):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to send an echo but was blocked as they do not have permission.")
             embed = Embeds.error("You don't have permission to do that.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -101,7 +100,7 @@ class Moderation(commands.Cog):
     @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also forgets any scam images learnt from them.")
     async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = "No reason given.", mistake: bool = False):
         # Require bot admin / server admin perms to manage quarantines
-        if not (interaction.user.guild_permissions.administrator or is_admin(interaction.user.id)):
+        if not is_server_admin(interaction.user):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to {action} a quarantine but was blocked as they do not have permission.")
             embed = Embeds.error("You don't have permission to do that.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
@@ -333,18 +332,17 @@ class Moderation(commands.Cog):
 
     # Scans the images in a message someone entered, or tells them why that isn't possible & returns None
     async def _review_images(self, interaction: discord.Interaction, message: str) -> dict | None:
-        # Both a link & an ID end with the message ID
-        match = re.search(r"(\d{15,20})$", message.strip())
+        message_id = get_message_id(message)
 
-        if not match:
+        if not message_id:
             embed = Embeds.error("That isn't a valid message link or ID.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return None
 
         try:
-            result = await review_message(int(match[1]))
+            result = await review_message(message_id)
         except Exception as e:
-            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to check the images in a message (Message ID: {match[1]}) but it failed. Check log.", str(e))
+            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to check the images in a message (Message ID: {message_id}) but it failed. Check log.", str(e))
             embed = Embeds.error("Couldn't check the images in that message right now. Try again shortly.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return None
@@ -354,7 +352,7 @@ class Moderation(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return None
 
-        return {**result, "message_id": int(match[1])}
+        return {**result, "message_id": message_id}
 
     # Warns about anything that would stop the bot from dealing with a compromised account, as it would be too late to find out then
     def _check_permissions(self, guild: discord.Guild):
