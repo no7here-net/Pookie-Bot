@@ -182,30 +182,35 @@ async def _build() -> dict:
     # Only pass on what it needs, so the packages it's built with can't see the bot's tokens
     env = {key: os.environ.get(key) for key in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME") if os.environ.get(key)}
 
-    # Run with nice so it doesn't slow down everything else on the server
-    process = await asyncio.create_subprocess_exec(
-        "nice", cargo, "build", "--locked", "--release",
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
-        cwd="scanner",
-        env=env,
-        start_new_session=True
-    )
+    process = None
 
     try:
+        # Run with nice so it doesn't slow down everything else on the server
+        process = await asyncio.create_subprocess_exec(
+            "nice", cargo, "build", "--locked", "--release",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            cwd="scanner",
+            env=env,
+            start_new_session=True
+        )
+
         # Timeout if it takes longer than 30 minutes
         _, output = await asyncio.wait_for(process.communicate(), timeout=1800)
+        success = process.returncode == 0
+        output = output.decode(errors="replace")
+    except Exception as e:
+        success = False
+        output = str(e) or type(e).__name__
     finally:
         # Still running if it timed out or the bot is shutting down
-        if process.returncode is None:
+        if process and process.returncode is None:
             # Cargo starts other programs, so stop all of them
             os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
 
-    if process.returncode != 0:
-        output = output.decode(errors="replace")
-
+    if not success:
         if not built:
             return {
                 "success": False,
@@ -265,14 +270,14 @@ async def _download_models() -> list:
 async def _launch() -> dict:
     global _process, _error_task
 
-    # Environment is almost empty, as the bot's tokens are in there. Threads are limited so reading text doesn't use the entire CPU
+    # Environment is almost empty, as the bot's tokens are in there. Threads are limited as each one reading text needs its own memory
     _process = await asyncio.create_subprocess_exec(
         "nice", _get_scanner_path(), *_models,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd="/",
-        env={"RTEN_NUM_THREADS": "4", "RAYON_NUM_THREADS": "4"},
+        env={"RTEN_NUM_THREADS": "2", "RAYON_NUM_THREADS": "4"},
         limit=1024 * 1024
     )
     _error_task = asyncio.create_task(_read_errors(_process))

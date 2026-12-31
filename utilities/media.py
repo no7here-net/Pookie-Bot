@@ -162,7 +162,7 @@ async def queue_message(message: discord.Message, is_backlog: bool = False, is_o
         for sticker in part.stickers:
             await _queue("sticker", message.id, message.author.id, f"sticker:{sticker.id}", sticker.url, f"{sticker.name}.{sticker.format.file_extension}", guild_id, message.channel.id, sticker.id)
 
-        for animated, name, emoji_id in re.findall(r"<(a?):(\w+):(\d+)>", part.content):
+        for animated, name, emoji_id in re.findall(r"<(a?):(\w+):(\d{17,20})>", part.content):
             await queue_emoji(int(emoji_id), name, bool(animated))
 
         # Skip the bot's own embeds, they only have what it put there
@@ -300,8 +300,8 @@ async def fetch_file(file_hash: str) -> dict:
             "error": "This file isn't saved any more."
         }
 
-    # Use a different name until it has finished, so half a file is never used
-    name = f"{file_hash}.part"
+    # Use a different name until it has finished, so half a file is never used. Something else could be downloading the same one
+    name = f"{file_hash}.{uuid.uuid4()}.part"
     result = _reserve_space(name, rows[0][0])
 
     if not result.get("success"):
@@ -823,7 +823,9 @@ async def _upload(file_hash: str, size: int, content_type: str):
 
             await run_query("UPDATE media_history SET status = 'pending', file_hash = NULL, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
             await run_query("DELETE FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,))
+            _cache_sizes.pop(file_hash, None)
 
+        _wake_workers()
         Logger.warning(f"A file is missing from the media cache (Hash: {file_hash}). It will be downloaded again.", task=True)
         return
 

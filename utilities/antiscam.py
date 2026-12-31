@@ -380,9 +380,9 @@ async def _scan_next(bot: discord.Client) -> bool:
                 Logger.warning(f"Failed to scan an image from a message (ID: {message_id}). It will be tried again. Check log.", result.get("error"), task=True)
             return False
 
-        # Give up, as it would be kept in the cache forever
+        # Give up, as it would be kept in the cache forever. Gemini can still check it if only the text couldn't be read
         _failures.pop(file_hash)
-        next_status = "failed"
+        next_status = "done" if scan_status == "reading" else "failed"
         Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
     if next_status == "done" and scan_status == "reading":

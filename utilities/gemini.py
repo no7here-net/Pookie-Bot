@@ -344,7 +344,7 @@ async def _load_images(file_hashes: list) -> dict:
         total_size += len(file)
         images.append({
             "type": image_type,
-            "data": base64.b64encode(file).decode()
+            "data": (await asyncio.to_thread(base64.b64encode, file)).decode()
         })
 
     if not images:

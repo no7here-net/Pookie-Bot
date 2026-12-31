@@ -36,7 +36,7 @@ use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MAX_FILE_SIZE: usize = 20 * 1024 * 1024;
-const MAX_PIXELS: u64 = 40_000_000;
+const MAX_PIXELS: u64 = 70_000_000;
 const MAX_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 
 // Text is still readable at this size, and anything larger only takes longer
@@ -44,10 +44,10 @@ const MAX_TEXT_DIMENSION: u32 = 2000;
 const MAX_TEXT_LENGTH: usize = 20_000;
 
 // Everything the scanner is allowed to ask the system for, anything else is refused
-const ALLOWED: [i64; 18] = [
+const ALLOWED: [i64; 19] = [
     libc::SYS_read, libc::SYS_readv, libc::SYS_write, libc::SYS_writev,
     libc::SYS_mmap, libc::SYS_munmap, libc::SYS_mremap, libc::SYS_mprotect, libc::SYS_madvise, libc::SYS_brk,
-    libc::SYS_futex, libc::SYS_sched_yield, libc::SYS_getrandom, libc::SYS_clock_gettime, libc::SYS_sigaltstack, libc::SYS_rt_sigreturn,
+    libc::SYS_futex, libc::SYS_sched_yield, libc::SYS_getrandom, libc::SYS_clock_gettime, libc::SYS_sigaltstack, libc::SYS_rt_sigreturn, libc::SYS_rt_sigaction,
     libc::SYS_exit, libc::SYS_exit_group,
 ];
 
