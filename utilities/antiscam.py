@@ -298,7 +298,7 @@ async def _run_worker(bot: discord.Client):
 
             if not _error_logged:
                 _error_logged = True
-                Logger.warning("Failed to scan an image. It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+                Logger.warning("Failed to check for images to scan. It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
 
         if not found:
             try:
@@ -334,31 +334,43 @@ async def _scan_next(bot: discord.Client) -> bool:
         return False
 
     event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot, is_offline = rows[0]
-    is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
+    is_image = status == "done" and (content_type or "").startswith("image/") and scanner.can_scan(size)
     next_status = "done" if file_hash else "skipped"
     scam = None
+    result = { "success": True }
 
     try:
         if scan_status == "reading":
             # There's no need to read the rest of a message once it has been dealt with
             if is_image and not is_read and scanner.can_read() and message_id not in _handled:
-                await _read_file(file_hash)
+                result = await _read_file(file_hash)
 
         # The exact same file doesn't have to be opened, and neither does anything that was scanned before
         elif is_image and not is_scanned and not find_scam_image(file_hash):
-            phash, dhash = await _scan_file(file_hash)
-
-        _failures.pop(file_hash, None)
+            result = await _scan_file(file_hash)
+            phash = result.get("phash")
+            dhash = result.get("dhash")
     except Exception as e:
+        result = {
+            "success": False,
+            "error": str(e) or type(e).__name__
+        }
+
+    if result.get("success"):
+        _failures.pop(file_hash, None)
+    else:
         _failures[file_hash] = _failures.get(file_hash, 0) + 1
 
-        if _failures[file_hash] < 3:
-            raise
+        # Try again in a moment, only logging the first time
+        if _failures.get(file_hash) < 3:
+            if _failures.get(file_hash) == 1:
+                Logger.warning(f"Failed to scan an image from a message (ID: {message_id}). It will be tried again. Check log.", result.get("error"), task=True)
+            return False
 
         # Give up, as it would be kept in the cache forever
         _failures.pop(file_hash)
         next_status = "failed"
-        Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", str(e) or type(e).__name__, task=True)
+        Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
     if next_status == "done" and scan_status == "reading":
         scam = await _check_text(message_id)
@@ -537,20 +549,28 @@ async def _learn_backlog(message_id: int):
     if learnt:
         Logger.info(f"Learnt {learnt} new scam image(s) from an older message (Message ID: {message_id}).", task=True)
 
-# Scans a file & saves what it looks like, returning nothing for both if it isn't an image that can be opened
-async def _scan_file(file_hash: str) -> tuple:
+# Scans a file & saves what it looks like. Both hashes are empty if it isn't an image that can be opened
+async def _scan_file(file_hash: str) -> dict:
     result = await scanner.scan(await media.fetch_file(file_hash))
-    phash = result.get("phash")
-    dhash = result.get("dhash")
-    await run_query("INSERT INTO image_scans (file_hash, phash, dhash, scanned_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE file_hash = file_hash", (file_hash, phash, dhash, utc_now(),))
 
-    return phash, dhash
+    if not result.get("success"):
+        return result
+
+    await run_query("INSERT INTO image_scans (file_hash, phash, dhash, scanned_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE file_hash = file_hash", (file_hash, result.get("phash"), result.get("dhash"), utc_now(),))
+
+    return result
 
 # Reads the text in a file, only saving it if there's something suspicious in it
-async def _read_file(file_hash: str):
-    text = await scanner.read_text(await media.fetch_file(file_hash))
-    score, _ = score_text(text)
-    await run_query("UPDATE image_scans SET text = %s, is_read = TRUE WHERE file_hash = %s", (text if score else None, file_hash,))
+async def _read_file(file_hash: str) -> dict:
+    result = await scanner.read_text(await media.fetch_file(file_hash))
+
+    if not result.get("success"):
+        return result
+
+    score, _ = score_text(result.get("text"))
+    await run_query("UPDATE image_scans SET text = %s, is_read = TRUE WHERE file_hash = %s", (result.get("text") if score else None, file_hash,))
+
+    return result
 
 # Adds up the text from every image in a message, returning why it looks like a scam & how likely that is, or None if it doesn't
 async def _check_text(message_id: int) -> dict | None:

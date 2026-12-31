@@ -430,7 +430,7 @@ async def _queue(context: str, reference_id: int, user_id: int, source: str, url
         return
 
     # The type & size of anything embedded isn't known until it's downloaded, so those are checked again before scanning
-    is_scanned = is_scanned and (content_type or "image/").startswith("image/") and (size or 0) <= scanner.MAX_FILE_SIZE
+    is_scanned = is_scanned and (content_type or "image/").startswith("image/") and scanner.can_scan(size or 0)
 
     await save("""
         INSERT INTO media_history (event_uuid, user_id, guild_id, channel_id, context, reference_id, source_key, source_id, source_url, original_filename, size, content_type, status, scan_status, is_backlog, is_offline, timestamp)
