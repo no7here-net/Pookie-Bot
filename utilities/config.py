@@ -87,6 +87,7 @@ def _validate_numeric(new_config: dict) -> str | None:
 # Checks every ID, as one in quotes never matches anything & looks fine until something needs it
 def _validate_ids(new_config: dict) -> str | None:
     checks = [("admins", user_id) for user_id in new_config.get("admins") or []]
+    checks += [("antiscam.automod_rules", rule_id) for rule_id in (new_config.get("antiscam") or {}).get("automod_rules") or []]
 
     for server in new_config.get("servers") or []:
         if not isinstance(server, dict):
@@ -110,8 +111,14 @@ def _validate_ids(new_config: dict) -> str | None:
             checks.append((f"roles.{name}", role_id))
 
         for name, channel_id in channels.items():
-            if name != "logs":
-                checks.append((f"channels.{name}", channel_id))
+            if name == "logs":
+                continue
+
+            checks.append((f"channels.{name}", channel_id))
+
+            # Nothing in a log channel is logged or checked for scams
+            if channel_id and channel_id in log_channels.values():
+                return f"\"channels.{name}\" can't be the same as a log channel"
 
         for name, channel_id in log_channels.items():
             checks.append((f"channels.logs.{name}", channel_id))
