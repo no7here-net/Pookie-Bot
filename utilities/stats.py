@@ -71,8 +71,10 @@ def get_year_start(year: int) -> datetime.datetime:
     return datetime.datetime(year, 1, 1, tzinfo=get_timezone())
 
 # Forget everything that was worked out recently
-def clear_cache():
-    _cache.clear()
+async def clear_cache():
+    # Wait for anything that's still being worked out, or it would be saved again straight after
+    async with _cache_lock:
+        _cache.clear()
 
 # Works out stats for the whole server & everyone in it
 async def fetch_stats(guild: discord.Guild, year: int) -> dict:
@@ -104,6 +106,14 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
 
         async with db.conn_pool.acquire() as conn:
             async with conn.cursor() as cur:
+                # Bots that have left aren't in the server any more, so check for any that were seen before
+                await cur.execute("""
+                    SELECT user_id FROM message_logs WHERE guild_id = %s AND is_bot = TRUE
+                    UNION
+                    SELECT user_id FROM event_logs WHERE guild_id = %s AND category = 'members' AND action = 'join' AND JSON_VALUE(details, '$.is_bot') = 1
+                """, (guild.id, guild.id,))
+                bots.update(row[0] for row in await cur.fetchall())
+
                 last_id = 0
 
                 # Read messages a few thousand at a time, as a whole year could fill the memory. Uses what each one says now, in case something was edited out
@@ -129,17 +139,22 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         break
                     last_id = rows[-1][0]
 
-                # Fetch reactions that weren't removed again, along with who wrote the message
+                # Fetch reactions that weren't removed again or cleared, along with who wrote the message. Emojis can be renamed, so custom ones go by their ID
                 await cur.execute("""
-                    SELECT r.message_id, r.channel_id, r.user_id, r.emoji, r.emoji_id, m.user_id,
+                    SELECT r.message_id, r.channel_id, r.user_id, MAX(r.emoji), r.emoji_id, m.user_id,
                         EXISTS (SELECT 1 FROM message_logs deleted WHERE deleted.message_id = r.message_id AND deleted.action = 'delete')
                     FROM reaction_logs r
                     LEFT JOIN message_logs m ON m.message_id = r.message_id AND m.action = 'create' AND m.is_bot = FALSE
                     WHERE r.guild_id = %s AND r.timestamp >= %s AND r.timestamp < %s AND r.action IN ('add', 'remove')
-                    GROUP BY r.message_id, r.channel_id, r.user_id, r.emoji, r.emoji_id, m.user_id
-                    HAVING SUM(IF(r.action = 'add', 1, -1)) > 0
+                    AND NOT EXISTS (
+                        SELECT 1 FROM reaction_logs cleared
+                        WHERE cleared.message_id = r.message_id AND cleared.timestamp >= r.timestamp
+                        AND (cleared.action = 'clear' OR (cleared.action = 'clear_emoji' AND COALESCE(cleared.emoji_id, cleared.emoji) = COALESCE(r.emoji_id, r.emoji)))
+                    )
+                    GROUP BY r.message_id, r.channel_id, r.user_id, r.emoji_id, COALESCE(r.emoji_id, r.emoji), r.is_super, m.user_id
+                    HAVING MAX(IF(r.action = 'add', r.timestamp, NULL)) > COALESCE(MAX(IF(r.action = 'remove', r.timestamp, NULL)), TIMESTAMP'1970-01-01 00:00:00')
                 """, (guild.id, start, end,))
-                await asyncio.to_thread(_count_reactions, await cur.fetchall(), server, users, visible, bots)
+                await asyncio.to_thread(_count_reactions, await cur.fetchall(), server, users, visible, hidden, bots)
 
                 # Fetch voice sessions, counting up to now for anyone who is still in there
                 await cur.execute("""
@@ -168,9 +183,9 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     if user_id not in bots and channel_id not in hidden:
                         users[user_id]["voice_actions"][action] += count
 
-                # Fetch how many messages people edited
+                # Fetch how many messages people edited, as each one can be edited several times
                 await cur.execute("""
-                    SELECT user_id, channel_id, COUNT(*)
+                    SELECT user_id, channel_id, COUNT(DISTINCT message_id)
                     FROM message_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND action = 'edit' AND is_bot = FALSE
                     GROUP BY user_id, channel_id
@@ -189,7 +204,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                 """, (guild.id, start, end,))
                 moderated = {(user_id, channel_id): count for user_id, channel_id, count in await cur.fetchall()}
 
-                # Fetch every message that was deleted, besides bulk deletions & ones removed by a ban
+                # Fetch every message that was deleted, besides bulk deletions & ones removed by a ban or anti-scam
                 await cur.execute("""
                     SELECT d.user_id, d.channel_id, COUNT(*)
                     FROM message_logs d
@@ -204,6 +219,11 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'ban' AND e.user_id = d.user_id
                         AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
                     )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM event_logs e
+                        WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'scam' AND e.user_id = d.user_id
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 5 MINUTE
+                    )
                     GROUP BY d.user_id, d.channel_id
                 """, (guild.id, start, end,))
 
@@ -212,11 +232,12 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     if channel_id not in hidden:
                         users[user_id]["deleted"] += max(count - moderated.get((user_id, channel_id), 0), 0)
 
-                # Fetch commands, besides the admin ones for logs
+                # Fetch commands, besides the ones for admins
                 await cur.execute("""
                     SELECT user_id, channel_id, command, COUNT(*)
                     FROM command_logs
-                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND type = 'application_command' AND command NOT LIKE 'logs %%'
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND type = 'application_command' AND status = 'completed'
+                    AND command NOT REGEXP '^(logs |scam |echo$|quarantine$|blacklist$)'
                     GROUP BY user_id, channel_id, command
                 """, (guild.id, start, end,))
 
@@ -225,13 +246,13 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         server["commands"][command] += count
                         users[user_id]["commands"][command] += count
 
-                # Fetch how many files people sent
+                # Fetch how many files people sent. The message ID is used for when, as the timestamp is when it was queued
                 await cur.execute("""
                     SELECT user_id, channel_id, COUNT(*)
                     FROM media_history
-                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND context = 'attachment'
+                    WHERE guild_id = %s AND reference_id >= %s AND reference_id < %s AND context = 'attachment'
                     GROUP BY user_id, channel_id
-                """, (guild.id, start, end,))
+                """, (guild.id, discord.utils.time_snowflake(get_year_start(year)), discord.utils.time_snowflake(get_year_start(year + 1)),))
 
                 for user_id, channel_id, count in await cur.fetchall():
                     if user_id not in bots and channel_id not in hidden:
@@ -247,9 +268,12 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                 """, (guild.id, start, end,))
 
                 for user_id, category, action, count in await cur.fetchall():
+                    if user_id in bots:
+                        continue
+
                     if category == "members":
                         server["member_changes"][action] += count
-                    elif user_id not in bots:
+                    else:
                         users[user_id]["profile_changes"][action] += count
 
         # Empty anything that's turned off, as wrapped leaves out whatever is empty
@@ -435,7 +459,9 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
             continue
 
         links = re.findall(r"https?://\S+", content)
-        gifs = [link for link in links if re.match(r"https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/", link)]
+
+        # Leaves out anything that isn't part of the link, such as a bracket after it
+        gifs = re.findall(r"https?://(?:www\.)?(?:tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/[\w.%-]+", content)
 
         # Custom emojis are counted by ID as they can be renamed, but keep the latest name as the bot might not be able to use them
         custom_emojis = {int(emoji_id): name for name, emoji_id in re.findall(r"<a?:(\w+):(\d+)>", content)}
@@ -473,17 +499,25 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
             stats["laughs"] += is_laugh
             stats["shouts"] += is_shout
 
-            if not stats.get("longest_message") or len(words) > stats.get("longest_message").get("words"):
+            if len(words) > (stats.get("longest_message") or {}).get("words", 0):
                 stats["longest_message"] = message
             if not stats.get("first_message") or sent_at < stats.get("first_message").get("sent_at"):
                 stats["first_message"] = message
 
 # Adds reactions to the stats
-def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, bots: set):
+def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, hidden: set, bots: set):
+    include = (config.get("wrapped") or {}).get("include") or {}
     messages = {}
 
     for message_id, channel_id, user_id, emoji, emoji_id, author_id, is_deleted in rows:
-        if user_id in bots or channel_id not in visible:
+        if user_id in bots or channel_id in hidden:
+            continue
+
+        for stats in (server, users[user_id]):
+            stats["reactions"] += 1
+
+        # Same as messages, archived threads & deleted channels only count towards the totals
+        if channel_id not in visible:
             continue
 
         # Some normal emojis have an invisible character on the end that isn't always sent
@@ -493,9 +527,10 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, bots:
         else:
             emoji = emoji.replace("\uFE0F", "")
 
-        for stats in (server, users[user_id]):
-            stats["reactions"] += 1
-            stats["emojis"][emoji] += 1
+        # These are part of the top emojis, so leave them out if reactions are turned off
+        if include.get("reactions", True):
+            for stats in (server, users[user_id]):
+                stats["emojis"][emoji] += 1
 
         # Skip messages from bots, and people reacting to themselves
         if not author_id or author_id == user_id:
@@ -532,7 +567,8 @@ def _count_voice(sessions: list, server: dict, users: dict, visible: set):
         active[channel_id] = [session for session in active[channel_id] if session[1] > started_at]
 
         for other_id, other_ended_at in active[channel_id]:
-            if other_id != user_id:
+            # Don't show who was in a channel that might have been private
+            if other_id != user_id and channel_id in visible:
                 together = (min(ended_at, other_ended_at) - started_at).total_seconds()
                 users[user_id]["voice_with"][other_id] += together
                 users[other_id]["voice_with"][user_id] += together
