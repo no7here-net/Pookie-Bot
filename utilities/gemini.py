@@ -28,7 +28,7 @@ import hashlib
 import json
 import os
 
-from utilities import media
+from utilities import media, scanner
 from utilities.config import config
 from utilities.database import fetch_rows, run_query
 from utilities.logs import utc_now
@@ -313,7 +313,7 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
 
 # Loads images from the cache & converts them to what Gemini accepts
 async def _load_images(file_hashes: list) -> dict:
-    max_size = ((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 60
+    max_size = ((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 14
     total_size = 0
     images = []
 
@@ -325,13 +325,18 @@ async def _load_images(file_hashes: list) -> dict:
 
         file = await asyncio.to_thread(_sync_read_file, result.get("path"))
 
+        # Gemini doesn't accept GIFs & has a limit for everything together, so shrink those along with anything over 2 MB
+        if file.startswith(b"GIF8") or len(file) > 2 * 1024 * 1024:
+            result = await scanner.shrink(result.get("path"))
+
+            if result.get("success"):
+                file = result.get("image")
+
         # Check what it actually is, as Discord can get this wrong
         if file.startswith(b"\x89PNG"):
             image_type = "image/png"
         elif file.startswith(b"\xff\xd8\xff"):
             image_type = "image/jpeg"
-        elif file.startswith(b"GIF8"):
-            image_type = "image/gif"
         elif file.startswith(b"RIFF") and file[8:12] == b"WEBP":
             image_type = "image/webp"
         else:

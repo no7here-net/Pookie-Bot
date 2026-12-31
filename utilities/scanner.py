@@ -147,6 +147,27 @@ async def read_text(path: str) -> dict:
         "text": str(result.get("reply").get("text") or "")
     }
 
+# Makes an image smaller, using the first frame if it's animated. Always returns a JPEG
+async def shrink(path: str) -> dict:
+    # "s" means shrink
+    result = await _send_image(b"s", path, 30)
+
+    if not result.get("success"):
+        return result
+
+    reply = result.get("reply")
+
+    if not reply.get("jpeg"):
+        return {
+            "success": False,
+            "error": str(reply.get("error"))
+        }
+
+    return {
+        "success": True,
+        "image": bytes.fromhex(reply.get("jpeg"))
+    }
+
 # ================
 # INTERNAL HELPERS
 # ================
@@ -279,7 +300,7 @@ async def _launch() -> dict:
         stderr=asyncio.subprocess.PIPE,
         cwd="/",
         env={"RTEN_NUM_THREADS": "2", "RAYON_NUM_THREADS": "4"},
-        limit=1024 * 1024
+        limit=16 * 1024 * 1024
     )
     _error_task = asyncio.create_task(_read_errors(_process))
 

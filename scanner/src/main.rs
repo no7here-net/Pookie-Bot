@@ -19,14 +19,15 @@
 // Handles opening images, kept away from the rest of the bot as they can be sent by anyone
 // - Loads the models for reading text, if it's given the path to both of them
 // - Locks itself down so it can't open files, use the network or start other programs
-// - Reads images from stdin, each one being "l" to look at it or "t" to read its text, then 4 bytes for its size & the file itself
+// - Reads images from stdin, each one being "l" to look at it, "t" to read its text or "s" to shrink it, then 4 bytes for its size & the file itself
 // - Replies to each one with a line of JSON
 
 use std::error::Error;
 use std::io::{Cursor, Read, Write, stdin, stdout};
 
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, RgbImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use image_hasher::{HashAlg, HasherConfig};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use rten::Model;
@@ -41,6 +42,7 @@ const MAX_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 
 // Text is still readable at this size, and anything larger only takes longer
 const MAX_TEXT_DIMENSION: u32 = 2000;
+const JPEG_QUALITY: u8 = 80;
 const MAX_TEXT_LENGTH: usize = 20_000;
 
 // Everything the scanner is allowed to ask the system for, anything else is refused
@@ -77,6 +79,7 @@ fn main() -> Result<()> {
 
         let result = match action {
             b't' => read(&file, reader.as_ref()),
+            b's' => shrink(&file),
             _ => look(&file),
         };
         reply(result.unwrap_or_else(|error| json!({"error": error.to_string()})))?;
@@ -121,16 +124,28 @@ fn look(file: &[u8]) -> Result<Value> {
 // Reads the text in an image
 fn read(file: &[u8], reader: Option<&OcrEngine>) -> Result<Value> {
     let reader = reader.ok_or("There are no models for reading text.")?;
-    let mut image = open(file)?;
-
-    if image.width().max(image.height()) > MAX_TEXT_DIMENSION {
-        image = DynamicImage::from(image).resize(MAX_TEXT_DIMENSION, MAX_TEXT_DIMENSION, FilterType::Triangle).into_rgb8();
-    }
-
+    let image = resize(open(file)?);
     let input = reader.prepare_input(ImageSource::from_bytes(image.as_raw(), image.dimensions())?)?;
     let text: String = reader.get_text(&input)?.chars().take(MAX_TEXT_LENGTH).collect();
 
     Ok(json!({"text": text}))
+}
+
+// Turns an image into a smaller JPEG, or the first frame if it's animated
+fn shrink(file: &[u8]) -> Result<Value> {
+    let image = resize(open(file)?);
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY).encode_image(&image)?;
+
+    Ok(json!({"jpeg": to_hex(&jpeg)}))
+}
+
+fn resize(image: RgbImage) -> RgbImage {
+    if image.width().max(image.height()) <= MAX_TEXT_DIMENSION {
+        return image;
+    }
+
+    DynamicImage::from(image).resize(MAX_TEXT_DIMENSION, MAX_TEXT_DIMENSION, FilterType::Triangle).into_rgb8()
 }
 
 fn load_reader(detection: &str, recognition: &str) -> Result<OcrEngine> {
@@ -162,7 +177,13 @@ fn open(file: &[u8]) -> Result<RgbImage> {
         return Err("The image has too many pixels.".into());
     }
 
-    Ok(ImageReader::with_format(Cursor::new(file), format).decode()?.into_rgb8())
+    // Phones save photos sideways with a note of which way up they go
+    let mut decoder = ImageReader::with_format(Cursor::new(file), format).into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+
+    Ok(image.into_rgb8())
 }
 
 // Turns what an image looks like into 64 bits, which stay nearly the same if it's resized or saved again
@@ -170,5 +191,9 @@ fn hash(image: &RgbImage, algorithm: HashAlg, simplify: bool) -> String {
     let config = HasherConfig::new().hash_size(8, 8).hash_alg(algorithm);
     let config = if simplify { config.preproc_dct() } else { config };
 
-    config.to_hasher().hash_image(image).as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+    to_hex(config.to_hasher().hash_image(image).as_bytes())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
