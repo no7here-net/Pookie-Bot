@@ -37,18 +37,20 @@ import time
 
 from collections import deque
 
+from utilities.config import config
 from utilities.helpers import format_duration
 from utilities.output import Logger
 
-# The largest file the scanner accepts
+# The largest file the scanner accepts, which has to match the one in scanner/src/main.rs
 MAX_FILE_SIZE = 20 * 1024 * 1024
 
 # Where it ends up once it's built
 _PROGRAM = os.path.abspath("scanner/target/release/scanner")
 
-# What it needs for reading text, along with the SHA-256 hash of each one so nothing else can be used in their place
+# Where the models for reading text are saved
 _MODELS_FOLDER = os.path.abspath("scanner/target/models")
-_MODELS_URL = "https://ocrs-models.s3-accelerate.amazonaws.com"
+
+# Models for reading text, along with the SHA-256 hash of each one so nothing else can be used in their place
 _MODELS = {
     "text-detection.onnx": "a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe",
     "text-recognition.onnx": "86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5"
@@ -216,12 +218,14 @@ def _find_cargo() -> str | None:
 
 # Downloads anything that's missing for reading text, returning whether it's all there. Images can still be recognised without it
 async def _download_models() -> bool:
+    models_url = (config.get("antiscam") or {}).get("models_url")
+
     try:
         for name, file_hash in _MODELS.items():
             if await asyncio.to_thread(_is_model, name, file_hash):
                 continue
 
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600)) as session, session.get(f"{_MODELS_URL}/{name}") as response:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600)) as session, session.get(f"{models_url}/{name}") as response:
                 response.raise_for_status()
                 file = await response.read()
 
