@@ -314,6 +314,18 @@ async def fetch_message(message_id: int) -> dict | None:
         "extras": json.loads(rows[0][3] or "{}")
     }
 
+# Fetch what a message said when it was first sent, or None if that wasn't saved
+async def fetch_original(message_id: int) -> dict | None:
+    rows = await fetch_rows("SELECT content, extras FROM message_logs WHERE message_id = %s AND action = 'create'", (message_id,))
+
+    if not rows:
+        return None
+
+    return {
+        "content": rows[0][0],
+        "extras": json.loads(rows[0][1] or "{}")
+    }
+
 # Fetch the last message that was saved, or where it was up to if it was interrupted whilst catching up
 async def fetch_catch_up_point() -> int | None:
     unfinished = await fetch_state("catch_up")
@@ -346,13 +358,13 @@ async def fetch_skipped_channels() -> dict:
 
     return {int(name.removeprefix("skipped_")): int(message_id) for name, message_id in rows}
 
-# Fetch the ID & channel of every message someone has sent since a certain time, besides any that were already deleted. Can also stop at a certain time
+# Fetch the ID & channel of every message someone has sent or edited since a certain time, besides any that were already deleted. Can also stop at a certain time
 async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.datetime, until: datetime.datetime = None) -> tuple:
     return await fetch_rows("""
-        SELECT m.message_id, m.channel_id
+        SELECT DISTINCT m.message_id, m.channel_id
         FROM message_logs m
         LEFT JOIN message_logs d ON d.message_id = m.message_id AND d.action = 'delete'
-        WHERE m.guild_id = %s AND m.user_id = %s AND m.action = 'create' AND m.timestamp >= %s AND m.timestamp <= COALESCE(%s, m.timestamp) AND d.message_id IS NULL
+        WHERE m.guild_id = %s AND m.user_id = %s AND m.action IN ('create', 'edit') AND m.timestamp >= %s AND m.timestamp <= COALESCE(%s, m.timestamp) AND d.message_id IS NULL
     """, (guild_id, user_id, since, until,))
 
 # Permanently deletes everything saved about someone, besides moderation logs

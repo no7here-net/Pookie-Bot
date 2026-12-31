@@ -41,6 +41,9 @@ from utilities.scams import find_scam_image, get_image_confidence, import_scams,
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
 
+# Messages that were too short to mean anything until they were edited
+_filled_in = deque(maxlen=1000)
+
 # Accounts currently being dealt with & any extra messages to delete, so several messages at once don't all do the same thing
 _responding = {}
 
@@ -96,7 +99,7 @@ def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
     cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
 
-    while _recent and _recent[0].created_at < cutoff:
+    while _recent and _get_sent_at(_recent[0]) < cutoff:
         _recent.popleft()
 
     _recent.append(message)
@@ -108,34 +111,34 @@ def check_message(message: discord.Message) -> dict | None:
 
     burst_limit = antiscam.get("burst_channels") or 2
     fingerprint = _get_fingerprint(message)
-
-    # Short messages without anything attached could easily be the same by accident
-    has_text = "@" in message.content or len(message.content) >= 10
-    is_short = not message.attachments and not has_text
+    has_text = _has_text(message.content)
 
     # Nobody can switch channel & send something this quickly, and bots shouldn't unless someone asked them to
     burst = [other for other in messages if _get_gap(message, other) <= (antiscam.get("burst_ms") or 1000)]
-    matching = [other for other in burst if _get_fingerprint(other) == fingerprint]
+    found = _find_spread(message, burst, burst_limit)
 
-    confidence = 80
-
-    # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
-    if is_short or (not has_text and not _is_same_file(matching)) or len({other.channel.id for other in matching}) < burst_limit:
-        matching = burst
-        burst_limit += 1
-        confidence = 70
-
-    channels = {other.channel.id for other in matching}
-
-    if len(channels) >= burst_limit:
+    if found:
         return {
-            "reason": f"Sent messages in {len(channels)} channels within {max(_get_gap(message, other) for other in matching)}ms.",
-            "confidence": min(confidence + 5 * (len(channels) - burst_limit), 95),
-            "messages": {other.id: other.channel.id for other in matching if other.attachments}
+            "reason": f"Sent messages in {found.get("channels")} channels within {max(_get_gap(message, other) for other in found.get("matching"))}ms.",
+            "confidence": found.get("confidence"),
+            "messages": found.get("messages")
         }
 
-    if is_short:
+    # Short messages without anything attached could easily be the same by accident
+    if not message.attachments and not has_text:
         return None
+
+    # There's no reason to send something short to several channels & edit all of them to say the same thing, so this only has to be quick if they're different
+    if message.id in _filled_in:
+        filled_in = [other for other in messages if other.id in _filled_in]
+        found = _find_spread(message, filled_in, burst_limit, needs_same=True) or _find_spread(message, [other for other in filled_in if _get_gap(message, other) <= (antiscam.get("duplicate_seconds") or 15) * 1000], burst_limit)
+
+        if found:
+            return {
+                "reason": f"Sent short messages in {found.get("channels")} channels, then edited them to say something else.",
+                "confidence": found.get("confidence"),
+                "messages": found.get("messages")
+            }
 
     duplicates = [other for other in messages if _get_gap(message, other) <= (antiscam.get("duplicate_seconds") or 15) * 1000 and _get_fingerprint(other) == fingerprint]
     channels = {other.channel.id for other in duplicates}
@@ -154,6 +157,16 @@ def check_message(message: discord.Message) -> dict | None:
         }
 
     return None
+
+# Compares a message to what else the same person has sent after it was edited, the same as if it had only just been sent. The original is what it said to begin with
+def check_edit(message: discord.Message, original: dict | None) -> dict | None:
+    for other in [other for other in _recent if other.id == message.id]:
+        _recent.remove(other)
+
+    if original and message.id not in _filled_in and not original.get("extras").get("attachments") and not _has_text(original.get("content")):
+        _filled_in.append(message.id)
+
+    return check_message(message)
 
 # Scans every image saved from a message without doing anything to whoever sent it, returning what was found
 async def review_message(message_id: int) -> dict:
@@ -520,9 +533,45 @@ def _is_triggered(message: discord.Message) -> bool:
     # Anything else could be an answer to what someone has just said in the same channel
     return any(other.channel.id == message.channel.id and not other.author.bot and 0 <= (message.created_at - other.created_at).total_seconds() <= 10 for other in _recent)
 
+# Check if a message has enough text in it to mean something
+def _has_text(content: str) -> bool:
+    return "@" in content or len(content) >= 10
+
+# Fetch when a message last changed, as an edited one is treated as if it had only just been sent
+def _get_sent_at(message: discord.Message) -> datetime.datetime:
+    return message.edited_at or message.created_at
+
 # Fetch how many milliseconds apart two messages were sent, as the bot can receive several at once after a delay
 def _get_gap(message: discord.Message, other: discord.Message) -> int:
-    return round(abs((message.created_at - other.created_at).total_seconds()) * 1000)
+    return round(abs((_get_sent_at(message) - _get_sent_at(other)).total_seconds()) * 1000)
+
+# Checks if messages were sent to enough channels to look like a scam, returning which ones or None if they weren't
+def _find_spread(message: discord.Message, messages: list, limit: int, needs_same: bool = False) -> dict | None:
+    fingerprint = _get_fingerprint(message)
+    has_text = _has_text(message.content)
+    matching = [other for other in messages if _get_fingerprint(other) == fingerprint]
+    confidence = 80
+
+    # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
+    if (not has_text and (not message.attachments or not _is_same_file(matching))) or len({other.channel.id for other in matching}) < limit:
+        if needs_same:
+            return None
+
+        matching = messages
+        limit += 1
+        confidence = 70
+
+    channels = {other.channel.id for other in matching}
+
+    if len(channels) < limit:
+        return None
+
+    return {
+        "matching": matching,
+        "channels": len(channels),
+        "confidence": min(confidence + 5 * (len(channels) - limit), 95),
+        "messages": {other.id: other.channel.id for other in matching if other.attachments}
+    }
 
 # Fetch what makes a message the same as another. Images are compared by their dimensions, as scams save them again each time so the size & name change
 def _get_fingerprint(message: discord.Message) -> tuple:

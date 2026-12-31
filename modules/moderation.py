@@ -20,7 +20,7 @@
 # - Echo command
 # - Quarantine command
 # - Commands for managing known scams
-# - Anti-scam, which checks messages as they are sent, AutoMod rules that count as a scam & reports through DMs
+# - Anti-scam, which checks messages as they are sent & edited, AutoMod rules that count as a scam & reports through DMs
 
 import datetime
 import re
@@ -30,13 +30,13 @@ from typing import Literal
 from discord import app_commands
 from discord.ext import commands
 
-from utilities.antiscam import check_message, respond, review_message, start, stop
+from utilities.antiscam import check_edit, check_message, respond, review_message, start, stop
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, is_admin
 from utilities.interactions import OfflineButton, ReportButton, ReviewButton
-from utilities.logs import get_guild_id, is_log_channel
+from utilities.logs import fetch_original, get_guild_id, get_message_data, is_log_channel
 from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.database import is_quarantined
@@ -278,12 +278,31 @@ class Moderation(commands.Cog):
         if not message.guild or not get_guild_config(message.guild.id) or is_log_channel(message.channel):
             return
 
-        result = check_message(message)
+        await self._respond_to_message(message, check_message(message))
 
-        if result:
-            # Webhooks & some apps aren't in the server
-            can_quarantine = not message.author.bot or bool(message.guild.get_member(message.author.id))
-            await respond(message.guild, message.author.id, message.author.name, result, can_quarantine)
+    # Scams can be hidden by sending something harmless & editing it afterwards. The raw event is used as the normal one only works for messages the bot still has in memory
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        message = payload.message
+        cached = payload.cached_message
+
+        # Bots edit their own messages constantly, often in several channels at once. Images added to them are still scanned
+        if message.author.bot or not message.guild or not get_guild_config(message.guild.id) or is_log_channel(message.channel):
+            return
+
+        # Pinning a message & link previews also count as an edit to Discord
+        if not message.edited_at or (discord.utils.utcnow() - message.edited_at).total_seconds() > 60:
+            return
+        if cached and cached.content == message.content and [attachment.id for attachment in cached.attachments] == [attachment.id for attachment in message.attachments]:
+            return
+
+        try:
+            original = await fetch_original(message.id)
+        except Exception as e:
+            original = None
+            Logger.warning(f"Failed to fetch what an edited message used to say (Message ID: {message.id}). Check log.", str(e))
+
+        await self._respond_to_message(message, check_edit(message, original or (get_message_data(cached) if cached else None)))
 
     # Runs once for everything a rule does, so blocking a message & timing someone out are two separate events
     @commands.Cog.listener()
@@ -302,6 +321,15 @@ class Moderation(commands.Cog):
     # ================
     # INTERNAL HELPERS
     # ================
+
+    # Deals with whoever sent a message if it looks like a scam
+    async def _respond_to_message(self, message: discord.Message, scam: dict | None):
+        if not scam:
+            return
+
+        # Webhooks & some apps aren't in the server
+        can_quarantine = not message.author.bot or bool(message.guild.get_member(message.author.id))
+        await respond(message.guild, message.author.id, message.author.name, scam, can_quarantine)
 
     # Scans the images in a message someone entered, or tells them why that isn't possible & returns None
     async def _review_images(self, interaction: discord.Interaction, message: str) -> dict | None:
