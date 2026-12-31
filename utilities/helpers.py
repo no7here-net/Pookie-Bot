@@ -66,7 +66,7 @@ def is_server_admin(member: discord.Member) -> bool:
 # Fetch the ID of a message from a link to it or the ID itself, or None if it isn't either
 def get_message_id(text: str) -> int | None:
     # Both of them end with the message ID
-    match = re.search(r"(\d{15,20})$", text.strip())
+    match = re.search(r"(?<!\d)(\d{15,20})/?$", text.strip())
     return int(match[1]) if match else None
 
 # Fetch username by using their Discord ID (useful for when someone has left server for example)
