@@ -23,6 +23,7 @@
 
 import asyncio
 import datetime
+import re
 import discord
 
 from collections import deque
@@ -36,7 +37,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, get_image_confidence, import_scams, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, import_scams, is_forgotten, learn_images, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -238,6 +239,16 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             except Exception as e:
                 Logger.warning(f"Failed to learn the images sent by a compromised account (ID: {user_id}). Check log.", str(e))
 
+        # Anything else that arrived since the clean up finished
+        late = {**{message.id: message.channel.id for message in _get_recent(guild.id, user_id)}, **_responding[(guild.id, user_id)]}
+        late = {message_id: channel_id for message_id, channel_id in late.items() if message_id not in removed.get("tried")}
+
+        if late:
+            deleted = await _delete_messages(guild, late)
+            removed["count"] += len(deleted)
+            removed["failed"] += len(late) - len(deleted)
+            removed["channels"] = sorted({*removed.get("channels"), *deleted.values()})
+
         if can_quarantine:
             Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
             embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
@@ -245,10 +256,12 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
             embed = Embeds.warning(f"Messages from an app or webhook (ID: {user_id}) were deleted, as they look like a scam. It couldn't be quarantined, as it isn't in the server.")
 
-        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
+        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "image": scam.get("image"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
 
         embed.add_field(name="Reason", value=reason, inline=False)
 
+        if scam.get("image"):
+            embed.add_field(name="Image", value=scam.get("image"), inline=False)
         if scam.get("phrases"):
             embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
         if scam.get("ai"):
@@ -321,14 +334,14 @@ async def _skip_images():
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
         SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
-            EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), h.is_offline
+            EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), h.is_offline OR h.timestamp < %s
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         LEFT JOIN image_scans s ON s.file_hash = h.file_hash
         WHERE h.scan_status IN ('pending', 'reading') AND h.status != 'pending'
         ORDER BY h.scan_status = 'pending' DESC, h.timestamp DESC
         LIMIT 1
-    """)
+    """, (utc_now() - _get_clean_up_time(),))
 
     if not rows:
         return False
@@ -378,15 +391,17 @@ async def _scan_next(bot: discord.Client) -> bool:
         name = find_scam_image(file_hash, phash, dhash)
 
         if name:
+            # Kept apart from the reason, as it can say who reported it
             scam = {
-                "reason": f"Sent a known scam image ({name}).",
+                "reason": "Sent a known scam image.",
+                "image": name,
                 "confidence": get_image_confidence(file_hash, phash, dhash)
             }
-        elif phash is not None and scanner.can_read():
+        elif phash is not None and scanner.can_read() and not is_forgotten(file_hash, phash, dhash):
             next_status = "reading"
 
     # Gemini is asked about every image in a message together, so wait until the rest have been scanned too
-    if next_status == "done" and is_image and phash is not None and not find_scam_image(file_hash, phash, dhash) and message_id not in _handled and gemini.is_enabled():
+    if next_status == "done" and is_image and phash is not None and not find_scam_image(file_hash, phash, dhash) and not is_forgotten(file_hash, phash, dhash) and message_id not in _handled and gemini.is_enabled():
         next_status = "checking"
         scam = None
 
@@ -408,7 +423,7 @@ async def _check_waiting(bot: discord.Client):
     # Images that couldn't be downloaded the first time are left out, as it could be over an hour until they are
     rows = await fetch_rows("""
         SELECT h.reference_id, h.guild_id, h.channel_id, h.user_id, MAX(h.is_review), MAX(h.is_backlog),
-            EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), MAX(h.is_offline)
+            EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), MAX(h.is_offline OR h.timestamp < %s)
         FROM media_history h
         WHERE h.scan_status = 'checking' AND NOT EXISTS (
             SELECT 1 FROM media_history other
@@ -417,7 +432,7 @@ async def _check_waiting(bot: discord.Client):
         GROUP BY h.reference_id, h.guild_id, h.channel_id, h.user_id
         ORDER BY MAX(h.timestamp) DESC
         LIMIT 10
-    """)
+    """, (utc_now() - _get_clean_up_time(),))
 
     for message_id, guild_id, channel_id, user_id, is_review, is_backlog, is_bot, is_offline in rows:
         if message_id not in _checking and len(_checking) < 4:
@@ -448,17 +463,17 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
 async def _judge_message(message_id: int) -> dict | None:
     scam = await _check_text(message_id)
 
-    # Fetch every image in the message that could be opened
+    # Fetch every image in the message that could be opened, starting with any that have suspicious text in case there are too many to send
     rows = await fetch_rows("""
-        SELECT h.file_hash
+        SELECT h.file_hash, s.phash, s.dhash
         FROM media_history h
         JOIN image_scans s ON s.file_hash = h.file_hash
         WHERE h.reference_id = %s AND h.status = 'done' AND h.scan_status IN ('checking', 'done') AND s.phash IS NOT NULL
-        GROUP BY h.file_hash
-        ORDER BY MIN(h.timestamp)
-        LIMIT 10
+        GROUP BY h.file_hash, s.phash, s.dhash
+        ORDER BY MAX(s.text IS NOT NULL) DESC, MIN(h.timestamp)
     """, (message_id,))
-    result = await gemini.check_images([row[0] for row in rows], bool(scam))
+    file_hashes = [row[0] for row in rows if not is_forgotten(*row)][:10]
+    result = await gemini.check_images(file_hashes, bool(scam))
 
     # They might have had to be downloaded again
     for row in rows:
@@ -496,7 +511,7 @@ async def _act(bot: discord.Client, scam: dict, guild_id: int, channel_id: int, 
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
 
-        # It could've already been dealt with or been sent a while ago, so ask first
+        # It could've already been dealt with if it was sent a while ago, so ask first
         if is_offline:
             _handled.append(message_id)
             _start_response(_ask_about_offline(guild, user_id, username, channel_id, message_id, scam))
@@ -509,9 +524,16 @@ async def _act(bot: discord.Client, scam: dict, guild_id: int, channel_id: int, 
 def _start_response(coroutine):
     response = asyncio.create_task(coroutine)
     _responses.add(response)
-    response.add_done_callback(_responses.discard)
+    response.add_done_callback(_finish_response)
 
-# Asks what to do about a scam that was sent whilst the bot was offline
+# Lets go of a response once it's done, logging anything that went wrong as nothing else would
+def _finish_response(response: asyncio.Task):
+    _responses.discard(response)
+
+    if not response.cancelled() and response.exception():
+        Logger.error("An unexpected error occurred whilst dealing with a scam, so it might not be finished. Check log.", str(response.exception()) or type(response.exception()).__name__)
+
+# Asks what to do about a scam that couldn't be checked at the time, such as if the bot was offline
 async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, channel_id: int, message_id: int, scam: dict):
     sent_at = discord.utils.snowflake_time(message_id)
     window = _get_clean_up_time()
@@ -523,9 +545,11 @@ async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, 
     _asked.append(((guild.id, user_id), sent_at))
     await save_event("moderation", "offline_scam", guild.id, user_id, guild.me.id, {**scam, "message_id": message_id, "channel_id": channel_id})
 
-    embed = Embeds.warning(f"<@{user_id}> sent what looks like a scam in <#{channel_id}> whilst the bot was offline. Nothing has been done about it yet.")
+    embed = Embeds.warning(f"<@{user_id}> sent what looks like a scam in <#{channel_id}>, but it couldn't be checked at the time. Nothing has been done about it yet.")
     embed.add_field(name="Reason", value=scam.get("reason"), inline=False)
 
+    if scam.get("image"):
+        embed.add_field(name="Image", value=scam.get("image"), inline=False)
     if scam.get("phrases"):
         embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
     if scam.get("ai"):
@@ -588,8 +612,8 @@ async def _read_file(file_hash: str) -> dict:
 
 # Adds up the text from every image in a message, returning why it looks like a scam & how likely that is, or None if it doesn't
 async def _check_text(message_id: int) -> dict | None:
-    rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
-    score, phrases = score_text("\n".join(row[1] for row in rows))
+    rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.phash, s.dhash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
+    score, phrases = score_text("\n".join(text for file_hash, phash, dhash, text in rows if not is_forgotten(file_hash, phash, dhash)))
 
     limit = _get_text_limit()
 
@@ -675,11 +699,15 @@ def _is_triggered(message: discord.Message) -> bool:
 
 # Check if a message has enough text in it to mean something
 def _has_text(content: str) -> bool:
+    # Anyone could use the same emoji, mention or GIF in several channels
+    content = re.sub(r"<a?:\w+:\d+>|<@!?\d+>|https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/\S+", "", content)
+    content = " ".join(content.split())
+
     return "@" in content or len(content) >= 10
 
-# Fetch when a message last changed, as an edited one is treated as if it had only just been sent
+# Fetch when a message last changed, as an edited one is treated as if it had only just been sent. Bots edit theirs all the time, so that doesn't count
 def _get_sent_at(message: discord.Message) -> datetime.datetime:
-    return message.edited_at or message.created_at
+    return message.created_at if message.author.bot else message.edited_at or message.created_at
 
 # Fetch how many milliseconds apart two messages were sent, as the bot can receive several at once after a delay
 def _get_gap(message: discord.Message, other: discord.Message) -> int:
@@ -773,6 +801,7 @@ async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.dateti
 
     return {
         "count": len(removed),
+        "tried": tried,
         "failed": len(tried) - len(removed),
         "channels": sorted(set(removed.values())),
         "evidence_id": evidence_id if media.is_enabled() else None

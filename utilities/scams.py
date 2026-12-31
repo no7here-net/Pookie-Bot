@@ -23,6 +23,7 @@
 # - Learning new ones & forgetting any that were a mistake
 
 import asyncio
+import datetime
 import json
 import os
 import re
@@ -37,6 +38,9 @@ from utilities.output import Logger
 
 # Every known scam image, along with what it looks like
 _images = []
+
+# Images that were a mistake, so nothing else counts them as a scam either
+_forgotten = []
 
 # Phrases that scams use, along with how many points each one is worth
 _phrases = []
@@ -61,6 +65,7 @@ async def import_scams():
 async def load_scams():
     try:
         _images[:] = await fetch_rows("SELECT DISTINCT file_hash, phash, dhash, name FROM scam_images WHERE is_forgotten = FALSE")
+        _forgotten[:] = await fetch_rows("SELECT DISTINCT file_hash, phash, dhash FROM scam_images WHERE is_forgotten = TRUE")
         _phrases[:] = await fetch_rows("SELECT phrase, points FROM scam_phrases ORDER BY points DESC, phrase")
     except Exception as e:
         Logger.warning("Failed to load known scams from the database. Check log.", str(e))
@@ -72,6 +77,13 @@ def find_scam_image(file_hash: str, phash: int = None, dhash: int = None) -> str
             return name
 
     return None
+
+# Check if an image was forgotten, unless it also matches a known scam
+def is_forgotten(file_hash: str, phash: int = None, dhash: int = None) -> bool:
+    if find_scam_image(file_hash, phash, dhash):
+        return False
+
+    return any(_is_match(file_hash, phash, dhash, *forgotten) for forgotten in _forgotten)
 
 # Works out how close an image is to a known scam as a percentage, which is 100 for the exact same file & 70 if it only just counts
 def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -> int:
@@ -102,8 +114,8 @@ def score_text(text: str) -> tuple:
 
     return sum(points for _, points in found), [phrase for phrase, _ in found]
 
-# Remembers the images in a message as scams once they've been scanned, returning how many were new. Both IDs are 0 if they didn't come from a compromised account
-async def learn_images(guild_id: int, user_id: int, message_id: int, name: str = "learnt from another compromised account") -> int:
+# Remembers the images in a message as scams once they've been scanned, returning how many were new. Both IDs are 0 if they didn't come from a compromised account, and only a bot admin can bring back one that was forgotten
+async def learn_images(guild_id: int, user_id: int, message_id: int, name: str = "learnt from another compromised account", by_admin: bool = False) -> int:
     # They're usually already done by now, but the text in someone else's image might have to be read first
     for _ in range(60):
         if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading', 'checking') AND status IN ('pending', 'done') LIMIT 1", (message_id,)):
@@ -114,7 +126,7 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         SELECT DISTINCT s.file_hash, s.phash, s.dhash
         FROM media_history h
         JOIN image_scans s ON s.file_hash = h.file_hash
-        WHERE h.reference_id = %s AND h.scan_status = 'done' AND s.phash IS NOT NULL
+        WHERE h.reference_id = %s AND h.scan_status IN ('reading', 'checking', 'done') AND s.phash IS NOT NULL
     """, (message_id,))
     count = 0
 
@@ -123,7 +135,10 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         if min(dhash.bit_count(), 64 - dhash.bit_count()) < 8 or find_scam_image(file_hash, phash, dhash):
             continue
 
-        # It might have been forgotten before
+        # It was a mistake last time
+        if not by_admin and is_forgotten(file_hash, phash, dhash):
+            continue
+
         await run_query("""
             INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -139,9 +154,9 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
 
     return count
 
-# Forgets every image learnt from someone, returning how many there were
-async def forget_images(guild_id: int, user_id: int) -> int:
-    count = await run_query("DELETE FROM scam_images WHERE guild_id = %s AND user_id = %s", (guild_id, user_id,))
+# Forgets every image learnt from someone since they were quarantined, returning how many there were
+async def forget_images(guild_id: int, user_id: int, quarantined_at: datetime.datetime) -> int:
+    count = await run_query("UPDATE scam_images SET is_forgotten = TRUE WHERE guild_id = %s AND user_id = %s AND added_at >= %s", (guild_id, user_id, quarantined_at,))
 
     if count:
         await load_scams()

@@ -80,8 +80,9 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
 # Lets an account back into the server, which includes verifying it & giving back every role that quarantining took away
 async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int, is_mistake: bool = False) -> dict:
     try:
-        rows = await fetch_rows("SELECT roles FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
+        rows = await fetch_rows("SELECT roles, UNIX_TIMESTAMP(timestamp) FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
         role_ids = json.loads(rows[0][0] or "[]") if rows else []
+        quarantined_at = datetime.datetime.fromtimestamp(int(rows[0][1]), datetime.UTC).replace(tzinfo=None) if rows else None
 
         # A rowcount of 0 means there was nothing to delete
         if await run_query("DELETE FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,)) == 0:
@@ -125,7 +126,7 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
     # What they sent is still a scam if they've just got their account back, so only forget it if there never was one
     try:
         if is_mistake:
-            await forget_images(guild.id, user_id)
+            await forget_images(guild.id, user_id, quarantined_at)
     except Exception as e:
         failed.append("forget the images learnt from them")
         Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but the scam images learnt from them could not be removed. Check log.", str(e))

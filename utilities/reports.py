@@ -64,7 +64,7 @@ async def check_report(bot: discord.Client, user: discord.User, message: discord
 
         # Anyone could report a normal image by accident, so only trust bot admins unless something else says it's a scam
         if result.get("images") and (result.get("is_scam") or is_admin(user.id)):
-            learnt = await learn_images(0, 0, message.id, f"reported by {user.name}")
+            learnt = await learn_images(0, 0, message.id, f"reported by {user.name}", by_admin=is_admin(user.id))
     except Exception as e:
         Logger.warning(f"\"{user.name}\" (ID: {user.id}) reported a message through DMs but it could not be checked (Message ID: {message.id}). Check log.", str(e) or type(e).__name__)
         result = {}
@@ -77,6 +77,10 @@ async def check_report(bot: discord.Client, user: discord.User, message: discord
     elif result.get("is_scam"):
         log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs that was already known.")
         embed = Embeds.success("Your report has been logged. This scam is already recognised.")
+    elif result.get("images") and is_admin(user.id):
+        # There's no reason to ask bot admins about their own report
+        log_embed = Embeds.info(f"<@{user.id}> reported a scam through DMs, but the images are too plain to recognise.")
+        embed = Embeds.warning("Your report has been logged. The images in it are too plain to recognise, as they'd match others by accident.")
     elif result.get("images"):
         log_embed = Embeds.warning(f"<@{user.id}> reported a message through DMs, but it doesn't match any known scams. Is it a scam?")
         view = interactions.create_review_view(message.id)
