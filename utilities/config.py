@@ -84,6 +84,54 @@ def _validate_numeric(new_config: dict) -> str | None:
 
     return None
 
+# Checks every ID, as one in quotes never matches anything & looks fine until something needs it
+def _validate_ids(new_config: dict) -> str | None:
+    checks = [("admins", user_id) for user_id in new_config.get("admins") or []]
+
+    for server in new_config.get("servers") or []:
+        if not isinstance(server, dict):
+            return f"everything in \"servers\" must be an object, but one was {server!r}"
+
+        roles = server.get("roles") or {}
+        channels = server.get("channels") or {}
+
+        if not isinstance(roles, dict) or not isinstance(channels, dict):
+            return "\"roles\" & \"channels\" must be objects"
+
+        log_channels = channels.get("logs") or {}
+
+        # This used to be a single channel
+        if not isinstance(log_channels, dict):
+            return f"\"channels.logs\" must have a channel for each type of log, but was {log_channels!r}"
+
+        checks.append(("guild_id", server.get("guild_id") or 0))
+
+        for name, role_id in roles.items():
+            checks.append((f"roles.{name}", role_id))
+
+        for name, channel_id in channels.items():
+            if name != "logs":
+                checks.append((f"channels.{name}", channel_id))
+
+        for name, channel_id in log_channels.items():
+            checks.append((f"channels.logs.{name}", channel_id))
+
+        # Each type needs its own, or they'd all be mixed together
+        channel_ids = [channel_id for channel_id in log_channels.values() if channel_id]
+
+        if len(set(channel_ids)) != len(channel_ids):
+            return "two types of log in \"channels.logs\" have the same channel"
+
+    for key, value in checks:
+        # Anything besides the server can be left empty
+        if value is None:
+            continue
+
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            return f"\"{key}\" must be an ID without quotes, but was {value!r}"
+
+    return None
+
 # Checks everything that would otherwise only fail once something tried to use it, returning what's wrong or None if it's fine
 def _validate(new_config: dict) -> str | None:
     if not isinstance(new_config, dict):
@@ -125,6 +173,11 @@ def _validate(new_config: dict) -> str | None:
     for key, value in lists.items():
         if value is not None and not isinstance(value, list):
             return f"\"{key}\" must be a list, but was {value!r}"
+
+    error = _validate_ids(new_config)
+
+    if error:
+        return error
 
     error = _validate_numeric(new_config)
 

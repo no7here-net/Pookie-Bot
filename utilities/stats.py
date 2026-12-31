@@ -268,12 +268,14 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         server["commands"][command] += count
                         users[user_id]["commands"][command] += count
 
-                # Fetch how many files people sent. The message ID is used for when, as the timestamp is when it was queued
+                # Fetch how many files people sent. The message ID is used for when, as the timestamp is when it was queued. IDs start with how many milliseconds it's been since 2015
+                sent_at = "'2015-01-01' + INTERVAL (reference_id >> 22) * 1000 MICROSECOND"
+
                 await cur.execute(f"""
                     SELECT user_id, channel_id, COUNT(*)
                     FROM media_history
                     WHERE guild_id = %s AND reference_id >= %s AND reference_id < %s AND context = 'attachment'
-                    AND {_filter_archived(archived, "channel_id", "timestamp")}
+                    AND {_filter_archived(archived, "channel_id", sent_at)}
                     GROUP BY user_id, channel_id
                 """, (guild.id, discord.utils.time_snowflake(get_year_start(year)), discord.utils.time_snowflake(get_year_start(year + 1)),))
 
@@ -283,11 +285,17 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         users[user_id]["files"] += count
 
                 # Fetch profile changes, along with how many people joined & left. Usernames & normal profile pictures don't belong to a server
+                # Leaves out nicknames that someone else changed, as those are in the audit log
                 await cur.execute("""
-                    SELECT user_id, category, action, COUNT(*)
-                    FROM event_logs
-                    WHERE (guild_id = %s OR guild_id IS NULL) AND timestamp >= %s AND timestamp < %s AND category IN ('members', 'profiles')
-                    GROUP BY user_id, category, action
+                    SELECT e.user_id, e.category, e.action, COUNT(*)
+                    FROM event_logs e
+                    WHERE (e.guild_id = %s OR e.guild_id IS NULL) AND e.timestamp >= %s AND e.timestamp < %s AND e.category IN ('members', 'profiles')
+                    AND NOT (e.action = 'nickname' AND EXISTS (
+                        SELECT 1 FROM event_logs m
+                        WHERE m.guild_id = e.guild_id AND m.category = 'moderation' AND m.action = 'member_update' AND m.user_id = e.user_id
+                        AND JSON_EXISTS(m.details, '$.changes.nick') AND m.timestamp BETWEEN e.timestamp - INTERVAL 10 SECOND AND e.timestamp + INTERVAL 10 SECOND
+                    ))
+                    GROUP BY e.user_id, e.category, e.action
                 """, (guild.id, start, end,))
 
                 for user_id, category, action, count in await cur.fetchall():

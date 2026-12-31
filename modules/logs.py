@@ -71,6 +71,9 @@ class Logs(commands.Cog):
         # Servers where the open voice sessions match who is actually there
         self.voice_synced = set()
 
+        # Whether every moderator deletion that Discord still has was checked since starting
+        self.deletions_checked = False
+
         # How many times each invite has been used, for working out which one someone joined with
         self.invites = {}
         self.invite_lock = asyncio.Lock()
@@ -174,7 +177,8 @@ class Logs(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        count = await media.purge_message(message_id, interaction.user.id)
+        result = await media.purge_message(message_id, interaction.user.id)
+        count = result.get("files")
 
         if not count:
             embed = Embeds.error("There is no saved media for that message.")
@@ -182,7 +186,11 @@ class Logs(commands.Cog):
             return
 
         Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) purged {count} file(s) from a message (Message ID: {message_id}).")
-        embed = Embeds.success(f"{count} file(s) are being removed from Backblaze, and will be refused if they're posted again. The message itself hasn't been deleted from Discord.")
+
+        if result.get("missed"):
+            embed = Embeds.warning(f"{count} file(s) are being removed, but {result.get("missed")} of them hadn't been saved yet so they won't be refused if they're posted again. The message itself hasn't been deleted from Discord.")
+        else:
+            embed = Embeds.success(f"{count} file(s) are being removed from Backblaze, and will be refused if they're posted again. The message itself hasn't been deleted from Discord.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @logs_group.command(name="delete_user", description="Permanently delete everything logged about someone, besides moderation & server logs.")
@@ -212,7 +220,7 @@ class Logs(commands.Cog):
         await clear_cache()
 
         Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) deleted all data logged about \"{user.name}\" (ID: {user.id}).")
-        embed = Embeds.success(f"Deleted {deleted} entries about <@{user.id}>. Anything already posted to a log channel has to be deleted by hand.")
+        embed = Embeds.success(f"Deleted {deleted} entries about <@{user.id}>. Anything already posted to a log channel has to be deleted by hand, along with the files in logs/ on the server.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     # ==========
@@ -939,12 +947,18 @@ class Logs(commands.Cog):
     @tasks.loop(minutes=30)
     async def deletion_counter(self):
         try:
+            # Check everything until it has worked once in case the bot was offline, which is 45 days as that's how long Discord keeps them
+            days = 1 if self.deletions_checked else 45
+            succeeded = True
+
             for server_config in config.get("servers") or []:
                 guild = self.bot.get_guild(server_config.get("guild_id"))
 
-                # Check everything the first time in case the bot was offline, which is 45 days as that's how long Discord keeps them
-                if guild:
-                    await logs.update_deletion_counts(guild, 45 if self.deletion_counter.current_loop == 0 else 1)
+                if guild and not await logs.update_deletion_counts(guild, days):
+                    succeeded = False
+
+            if succeeded:
+                self.deletions_checked = True
         except Exception as e:
             Logger.warning("A critical error occurred whilst counting moderator deletions, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
 
@@ -1423,13 +1437,14 @@ class Logs(commands.Cog):
                 return
 
             visible = get_visible_channels(guild)
+            is_first_time = not any(channel.id in saved for channel in guild.channels)
 
             for channel in guild.channels:
                 first_id, last_id = saved.get(channel.id, (None, None))
 
                 # Anything from before a private channel is made visible stays private, besides the first time this runs as there's no way of knowing
                 if channel.id in visible and first_id is None:
-                    await logs.save_visible_channel(channel.id, message_id if saved else 0, 0)
+                    await logs.save_visible_channel(channel.id, 0 if is_first_time else message_id, 0)
 
                 # It was hidden before, but everyone can see it again
                 elif channel.id in visible and last_id:

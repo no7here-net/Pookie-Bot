@@ -124,6 +124,7 @@ async def _send_posts(bot: discord.Client, channel_id: int):
     waiting = _waiting[channel_id]
     last_tried_at = None
     attempts = 0
+    is_separate = False
 
     while waiting:
         # Combine up to 10 embeds or 6000 characters into one message, as that's Discord's limit
@@ -135,7 +136,7 @@ async def _send_posts(bot: discord.Client, channel_id: int):
             length += len(embed)
 
             # Anything with a button or file is sent by itself, so it's clear which log it belongs to
-            if posts and (view or file or posts[0][1] or posts[0][2] or length > 6000 or len(posts) == 10):
+            if posts and (is_separate or view or file or posts[0][1] or posts[0][2] or length > 6000 or len(posts) == 10):
                 break
             posts.append(post)
 
@@ -171,7 +172,15 @@ async def _send_posts(bot: discord.Client, channel_id: int):
                 await asyncio.sleep(10)
                 continue
 
-            if not is_logged:
+            # Only one of them could be the problem, so try them separately before giving up
+            if is_outage and len(posts) > 1:
+                is_separate = True
+                attempts = 0
+                continue
+
+            if is_outage:
+                Logger.warning(f"Gave up on a log for channel (ID: {channel_id}), as Discord keeps failing on it. It's still saved in the database. Check log.", str(e) or type(e).__name__, post=False)
+            elif not is_logged:
                 Logger.warning(f"Failed to post to log channel (ID: {channel_id}). Everything is still being saved to the database. Check log.", str(e), post=False)
 
         last_tried_at = None
@@ -181,6 +190,10 @@ async def _send_posts(bot: discord.Client, channel_id: int):
         for post in posts:
             if waiting and waiting[0] is post:
                 waiting.popleft()
+
+        # They can be combined again once the rest have been sent
+        if not waiting:
+            is_separate = False
 
 # Sends several posts as one message
 async def _send(channel: discord.abc.Messageable, posts: list):
