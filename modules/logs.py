@@ -44,7 +44,7 @@ from utilities.helpers import get_message_id, is_admin
 from utilities.interactions import MediaButton, create_media_view, send_media
 from utilities.output import Logger
 from utilities.posts import post_log, shorten, start_posting
-from utilities.stats import clear_cache
+from utilities.stats import clear_cache, get_visible_channels
 
 class Logs(commands.Cog):
     logs_group = app_commands.Group(name="logs", description="View & manage everything Pookie Bot has logged.")
@@ -61,6 +61,9 @@ class Logs(commands.Cog):
 
         # Voice events have to be saved in order, or leaving quickly after joining could end up the wrong way round
         self.voice_lock = asyncio.Lock()
+
+        # Only one check for hidden channels at a time, as moving a category changes several at once
+        self.hidden_lock = asyncio.Lock()
 
         # Servers where the open voice sessions match who is actually there
         self.voice_synced = set()
@@ -238,6 +241,7 @@ class Logs(commands.Cog):
                 await self._sync_sessions(guild)
                 await self._check_log_channels(guild)
                 await self._find_used_invite(guild)
+                await self._check_hidden(guild, min(points, default=None))
 
         await activity.sync_sessions(self._get_tracked_members())
 
@@ -381,15 +385,22 @@ class Logs(commands.Cog):
     @commands.Cog.listener()
     async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
         if before.overwrites != after.overwrites:
+            await self._check_hidden(after.guild)
             await self._check_access(after.guild)
 
     @commands.Cog.listener()
     async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        await self._check_hidden(channel.guild)
         await self._check_access(channel.guild)
 
     @commands.Cog.listener()
     async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
-        if before.permissions != after.permissions and after in after.guild.me.roles:
+        if before.permissions == after.permissions:
+            return
+
+        await self._check_hidden(after.guild)
+
+        if after in after.guild.me.roles:
             await self._check_access(after.guild)
 
     # ==================
@@ -1367,6 +1378,38 @@ class Logs(commands.Cog):
         Logger.info(f"The bot can now read channel (ID: {channel.id}), so it has caught up on {count} messages sent since it was first skipped.")
 
         return count
+
+    # Remembers when channels are hidden from everyone, so wrapped can still count what was sent before then
+    async def _check_hidden(self, guild: discord.Guild, message_id: int = None):
+        if not logs.is_logged(guild.id):
+            return
+
+        # Go by when the bot was last connected if there is one, as it could have been hidden at any point since
+        message_id = message_id or discord.utils.time_snowflake(discord.utils.utcnow())
+
+        async with self.hidden_lock:
+            try:
+                saved = await logs.fetch_visible_channels()
+            except Exception as e:
+                Logger.warning(f"Failed to check which channels are hidden in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+                return
+
+            visible = get_visible_channels(guild)
+
+            for channel in guild.channels:
+                first_id, last_id = saved.get(channel.id, (None, None))
+
+                # Anything from before a private channel is made visible stays private, besides the first time this runs as there's no way of knowing
+                if channel.id in visible and first_id is None:
+                    await logs.save_visible_channel(channel.id, message_id if saved else 0, 0)
+
+                # It was hidden before, but everyone can see it again
+                elif channel.id in visible and last_id:
+                    await logs.save_visible_channel(channel.id, first_id, 0)
+
+                # It has just been hidden
+                elif channel.id not in visible and last_id == 0:
+                    await logs.save_visible_channel(channel.id, first_id, message_id)
 
     # Remembers any channel the bot can't read & which message to start from, and catches up on any that it now can
     async def _check_access(self, guild: discord.Guild, message_id: int = None):

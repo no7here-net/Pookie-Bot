@@ -70,6 +70,18 @@ def get_current_year() -> int:
 def get_year_start(year: int) -> datetime.datetime:
     return datetime.datetime(year, 1, 1, tzinfo=get_timezone())
 
+# Fetch every channel & thread that everyone verified can see
+def get_visible_channels(guild: discord.Guild) -> set:
+    role_id = (get_guild_config(guild.id).get("roles") or {}).get("verified") or 0
+    role = guild.get_role(role_id) or guild.default_role
+    visible = set()
+
+    for channel in [*guild.channels, *guild.threads]:
+        if channel.permissions_for(role).view_channel and channel.type != discord.ChannelType.private_thread:
+            visible.add(channel.id)
+
+    return visible
+
 # Forget everything that was worked out recently
 async def clear_cache():
     # Wait for anything that's still being worked out, or it would be saved again straight after

@@ -372,6 +372,21 @@ async def fetch_skipped_channels() -> dict:
 
     return {int(name.removeprefix("skipped_")): int(message_id) for name, message_id in rows}
 
+# Remembers which messages in a channel everyone could see, going by the first & last message ID. The last is 0 if they still can
+async def save_visible_channel(channel_id: int, first_id: int, last_id: int):
+    await save_state(f"channel_{channel_id}", f"{first_id}-{last_id}")
+
+# Fetch every channel that everyone could see at some point, along with the first & last message ID
+async def fetch_visible_channels() -> dict:
+    rows = await fetch_rows("SELECT name, value FROM log_state WHERE LEFT(name, 8) = 'channel_'")
+    channels = {}
+
+    for name, value in rows:
+        first_id, last_id = value.split("-")
+        channels[int(name.removeprefix("channel_"))] = (int(first_id), int(last_id))
+
+    return channels
+
 # Fetch everyone whose data was deleted, along with the message ID it was deleted up to
 async def fetch_deleted_users() -> dict:
     rows = await fetch_rows("SELECT name, value FROM log_state WHERE LEFT(name, 8) = 'deleted_'")
