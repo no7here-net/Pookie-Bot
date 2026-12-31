@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo
 import utilities.database as db
 
 from utilities.config import config, get_guild_config
+from utilities.logs import fetch_visible_channels
 
 # Stats that were worked out recently by server & year, as doing it again for every page would take too long
 _cache = {}
@@ -70,6 +71,18 @@ def get_current_year() -> int:
 def get_year_start(year: int) -> datetime.datetime:
     return datetime.datetime(year, 1, 1, tzinfo=get_timezone())
 
+# Fetch every channel & thread that everyone verified can see
+def get_visible_channels(guild: discord.Guild) -> set:
+    role_id = (get_guild_config(guild.id).get("roles") or {}).get("verified") or 0
+    role = guild.get_role(role_id) or guild.default_role
+    visible = set()
+
+    for channel in [*guild.channels, *guild.threads]:
+        if channel.permissions_for(role).view_channel and channel.type != discord.ChannelType.private_thread:
+            visible.add(channel.id)
+
+    return visible
+
 # Forget everything that was worked out recently
 async def clear_cache():
     # Wait for anything that's still being worked out, or it would be saved again straight after
@@ -92,10 +105,12 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
         end = get_year_start(year + 1).astimezone(datetime.UTC).replace(tzinfo=None)
 
         # Anyone can look at wrapped, so only use channels that everyone verified can see
-        role = guild.get_role((get_guild_config(guild.id).get("roles") or {}).get("verified") or 0) or guild.default_role
-        channels = [*guild.channels, *guild.threads]
-        visible = {channel.id for channel in channels if channel.permissions_for(role).view_channel and channel.type != discord.ChannelType.private_thread}
-        hidden = {channel.id for channel in channels} - visible
+        visible = get_visible_channels(guild)
+        hidden = {channel.id for channel in [*guild.channels, *guild.threads]} - visible
+
+        # Channels that were hidden later on still count, but only for what everyone could see
+        archived = _get_archived_channels(guild, hidden, await fetch_visible_channels())
+        hidden -= set(archived)
 
         bots = {member.id for member in guild.members if member.bot}
         afk_channel_id = guild.afk_channel.id if guild.afk_channel else None
@@ -118,7 +133,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
 
                 # Read messages a few thousand at a time, as a whole year could fill the memory. Uses what each one says now, in case something was edited out
                 while True:
-                    await cur.execute("""
+                    await cur.execute(f"""
                         SELECT m.event_id, m.message_id, m.channel_id, m.user_id,
                             COALESCE((SELECT edited.content FROM message_logs edited WHERE edited.message_id = m.message_id AND edited.action = 'edit' ORDER BY edited.timestamp DESC LIMIT 1), m.content),
                             m.timestamp, m.is_forward, reply.user_id,
@@ -127,25 +142,27 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         LEFT JOIN message_logs reply ON reply.message_id = m.reply_to_id AND reply.action = 'create' AND reply.is_bot = FALSE
                         WHERE m.guild_id = %s AND m.timestamp >= %s AND m.timestamp < %s AND m.event_id > %s
                         AND m.action = 'create' AND m.is_bot = FALSE AND m.message_type IN (0, 19)
+                        AND {_filter_archived(archived, "m.channel_id", "m.timestamp")}
                         ORDER BY m.event_id
                         LIMIT 5000
                     """, (guild.id, start, end, last_id,))
                     rows = await cur.fetchall()
 
                     # Run in a thread, otherwise the bot would freeze whilst it's counting
-                    await asyncio.to_thread(_count_messages, rows, server, users, visible, hidden)
+                    await asyncio.to_thread(_count_messages, rows, server, users, visible, hidden, archived)
 
                     if len(rows) < 5000:
                         break
                     last_id = rows[-1][0]
 
                 # Fetch reactions that weren't removed again or cleared, along with who wrote the message. Emojis can be renamed, so custom ones go by their ID
-                await cur.execute("""
+                await cur.execute(f"""
                     SELECT r.message_id, r.channel_id, r.user_id, MAX(r.emoji), r.emoji_id, m.user_id,
                         EXISTS (SELECT 1 FROM message_logs deleted WHERE deleted.message_id = r.message_id AND deleted.action = 'delete')
                     FROM reaction_logs r
                     LEFT JOIN message_logs m ON m.message_id = r.message_id AND m.action = 'create' AND m.is_bot = FALSE
                     WHERE r.guild_id = %s AND r.timestamp >= %s AND r.timestamp < %s AND r.action IN ('add', 'remove')
+                    AND {_filter_archived(archived, "r.channel_id", "r.timestamp")}
                     AND NOT EXISTS (
                         SELECT 1 FROM reaction_logs cleared
                         WHERE cleared.message_id = r.message_id AND cleared.timestamp >= r.timestamp
@@ -154,7 +171,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     GROUP BY r.message_id, r.channel_id, r.user_id, r.emoji_id, COALESCE(r.emoji_id, r.emoji), r.is_super, m.user_id
                     HAVING MAX(IF(r.action = 'add', r.timestamp, NULL)) > COALESCE(MAX(IF(r.action = 'remove', r.timestamp, NULL)), TIMESTAMP'1970-01-01 00:00:00')
                 """, (guild.id, start, end,))
-                await asyncio.to_thread(_count_reactions, await cur.fetchall(), server, users, visible, hidden, bots)
+                await asyncio.to_thread(_count_reactions, await cur.fetchall(), server, users, visible, hidden, archived, bots)
 
                 # Fetch voice sessions, counting up to now for anyone who is still in there
                 await cur.execute("""
@@ -185,10 +202,11 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         users[user_id]["voice_actions"][action] += count
 
                 # Fetch how many times people edited their messages
-                await cur.execute("""
+                await cur.execute(f"""
                     SELECT user_id, channel_id, COUNT(*)
                     FROM message_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND action = 'edit' AND is_bot = FALSE
+                    AND {_filter_archived(archived, "channel_id", "timestamp")}
                     GROUP BY user_id, channel_id
                 """, (guild.id, start, end,))
 
@@ -197,19 +215,21 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         users[user_id]["edited"] += count
 
                 # Fetch how many messages moderators deleted from each person
-                await cur.execute("""
+                await cur.execute(f"""
                     SELECT user_id, CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED), CAST(SUM(JSON_VALUE(details, '$.count')) AS UNSIGNED)
                     FROM event_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND category = 'moderation' AND action = 'message_delete'
+                    AND {_filter_archived(archived, "CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED)", "timestamp")}
                     GROUP BY user_id, JSON_VALUE(details, '$.channel_id')
                 """, (guild.id, start, end,))
                 moderated = {(user_id, channel_id): count for user_id, channel_id, count in await cur.fetchall()}
 
                 # Fetch every message that was deleted, besides bulk deletions & ones removed by a ban or anti-scam
-                await cur.execute("""
+                await cur.execute(f"""
                     SELECT d.user_id, d.channel_id, COUNT(*)
                     FROM message_logs d
                     WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.is_bot = FALSE AND d.user_id != 0
+                    AND {_filter_archived(archived, "d.channel_id", "d.timestamp")}
                     AND NOT EXISTS (
                         SELECT 1 FROM event_logs e
                         WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_bulk_delete' AND e.user_id = d.channel_id
@@ -234,11 +254,12 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         users[user_id]["deleted"] += max(count - moderated.get((user_id, channel_id), 0), 0)
 
                 # Fetch commands, besides the ones for admins
-                await cur.execute("""
+                await cur.execute(f"""
                     SELECT user_id, channel_id, command, COUNT(*)
                     FROM command_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND type = 'application_command' AND status = 'completed'
                     AND command NOT REGEXP '^(logs |scam |echo$|quarantine$|blacklist$)'
+                    AND {_filter_archived(archived, "channel_id", "timestamp")}
                     GROUP BY user_id, channel_id, command
                 """, (guild.id, start, end,))
 
@@ -248,10 +269,11 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         users[user_id]["commands"][command] += count
 
                 # Fetch how many files people sent. The message ID is used for when, as the timestamp is when it was queued
-                await cur.execute("""
+                await cur.execute(f"""
                     SELECT user_id, channel_id, COUNT(*)
                     FROM media_history
                     WHERE guild_id = %s AND reference_id >= %s AND reference_id < %s AND context = 'attachment'
+                    AND {_filter_archived(archived, "channel_id", "timestamp")}
                     GROUP BY user_id, channel_id
                 """, (guild.id, discord.utils.time_snowflake(get_year_start(year)), discord.utils.time_snowflake(get_year_start(year + 1)),))
 
@@ -328,6 +350,29 @@ def get_top_words(words: Counter, amount: int) -> list:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Finds hidden channels & threads that everyone could see before, along with the first & last message ID they could
+def _get_archived_channels(guild: discord.Guild, hidden: set, saved: dict) -> dict:
+    archived = {channel_id: saved.get(channel_id) for channel_id in hidden if channel_id in saved}
+
+    # Threads are hidden along with the channel they're in
+    for thread in guild.threads:
+        if thread.parent_id in archived and thread.type != discord.ChannelType.private_thread:
+            archived[thread.id] = archived.get(thread.parent_id)
+
+    # It hasn't been saved as hidden yet if the last one is 0, so there's no way of telling when it was
+    return {channel_id: message_ids for channel_id, message_ids in archived.items() if message_ids[1]}
+
+# Creates the part of a query that leaves out anything from an archived channel that not everyone could see
+def _filter_archived(archived: dict, channel: str, timestamp: str) -> str:
+    conditions = ["TRUE"]
+
+    for channel_id, (first_id, last_id) in archived.items():
+        first = f"{discord.utils.snowflake_time(first_id):%Y-%m-%d %H:%M:%S}"
+        last = f"{discord.utils.snowflake_time(last_id):%Y-%m-%d %H:%M:%S}"
+        conditions.append(f"({channel} != {channel_id} OR {timestamp} BETWEEN '{first}' AND '{last}')")
+
+    return " AND ".join(conditions)
 
 # Empties anything that's turned off for wrapped in config.json
 def _remove_excluded(stats: dict):
@@ -427,7 +472,7 @@ def _create_stats() -> dict:
     }
 
 # Adds messages to the stats
-def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden: set):
+def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden: set, archived: dict):
     timezone = get_timezone()
 
     for _, message_id, channel_id, user_id, content, timestamp, is_forward, replied_to_id, is_deleted in rows:
@@ -444,11 +489,13 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
             stats["months"][sent_at.month] += 1
 
         # Archived threads & deleted channels can't be checked for who could see them, so only count them towards the totals
-        if channel_id not in visible:
+        if channel_id not in visible and channel_id not in archived:
             continue
 
-        for stats in (server, users[user_id]):
-            stats["channels"][channel_id] += 1
+        # Links to a channel that was hidden don't work
+        if channel_id in visible:
+            for stats in (server, users[user_id]):
+                stats["channels"][channel_id] += 1
 
         if replied_to_id and replied_to_id != user_id:
             users[user_id]["replied_to"][replied_to_id] += 1
@@ -500,13 +547,17 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
             stats["laughs"] += is_laugh
             stats["shouts"] += is_shout
 
+            # These are shown as links too
+            if channel_id not in visible:
+                continue
+
             if len(words) > (stats.get("longest_message") or {}).get("words", 0):
                 stats["longest_message"] = message
             if not stats.get("first_message") or sent_at < stats.get("first_message").get("sent_at"):
                 stats["first_message"] = message
 
 # Adds reactions to the stats
-def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, hidden: set, bots: set):
+def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, hidden: set, archived: dict, bots: set):
     include = (config.get("wrapped") or {}).get("include") or {}
     messages = {}
 
@@ -518,7 +569,7 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, hidde
             stats["reactions"] += 1
 
         # Same as messages, archived threads & deleted channels only count towards the totals
-        if channel_id not in visible:
+        if channel_id not in visible and channel_id not in archived:
             continue
 
         # Some normal emojis have an invisible character on the end that isn't always sent
@@ -540,7 +591,8 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, hidde
         users[user_id]["reacted_to"][author_id] += 1
         users[author_id]["reacted_by"][user_id] += 1
 
-        if not is_deleted:
+        # This is shown as a link too
+        if not is_deleted and channel_id in visible:
             message = messages.setdefault(message_id, { "message_id": message_id, "channel_id": channel_id, "user_id": author_id, "reactions": 0 })
             message["reactions"] += 1
 
