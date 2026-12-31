@@ -1324,6 +1324,10 @@ class Logs(commands.Cog):
                     if await self._log_message(message, message.created_at < started_at):
                         count += 1
             except (discord.Forbidden, discord.NotFound) as e:
+                # The bot has lost access again if it's the channel itself, so keep where to start from
+                if current.id == channel.id:
+                    raise
+
                 # Trying again won't help, and would mean starting from the same message forever
                 Logger.warning(f"Skipped catching up on messages in channel (ID: {current.id}), as the bot can't read it. Check log.", str(e))
 
