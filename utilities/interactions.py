@@ -375,6 +375,7 @@ class OfflineButton(discord.ui.DynamicItem[discord.ui.Button], template=r"offlin
             await antiscam.respond(interaction.guild, self.user_id, username, {
                 "reason": fields.get("Reason"),
                 "confidence": int(fields.get("Confidence").rstrip("%")),
+                "image": fields.get("Image"),
                 "phrases": fields.get("Phrases").split("\n") if fields.get("Phrases") else None,
                 "ai": fields.get("AI"),
                 "messages": {self.message_id: self.channel_id},

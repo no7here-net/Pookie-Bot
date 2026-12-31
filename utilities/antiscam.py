@@ -239,6 +239,16 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             except Exception as e:
                 Logger.warning(f"Failed to learn the images sent by a compromised account (ID: {user_id}). Check log.", str(e))
 
+        # Anything else that arrived since the clean up finished
+        late = {**{message.id: message.channel.id for message in _get_recent(guild.id, user_id)}, **_responding[(guild.id, user_id)]}
+        late = {message_id: channel_id for message_id, channel_id in late.items() if message_id not in removed.get("tried")}
+
+        if late:
+            deleted = await _delete_messages(guild, late)
+            removed["count"] += len(deleted)
+            removed["failed"] += len(late) - len(deleted)
+            removed["channels"] = sorted({*removed.get("channels"), *deleted.values()})
+
         if can_quarantine:
             Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
             embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
@@ -246,10 +256,12 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
             embed = Embeds.warning(f"Messages from an app or webhook (ID: {user_id}) were deleted, as they look like a scam. It couldn't be quarantined, as it isn't in the server.")
 
-        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
+        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "image": scam.get("image"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
 
         embed.add_field(name="Reason", value=reason, inline=False)
 
+        if scam.get("image"):
+            embed.add_field(name="Image", value=scam.get("image"), inline=False)
         if scam.get("phrases"):
             embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
         if scam.get("ai"):
@@ -379,8 +391,10 @@ async def _scan_next(bot: discord.Client) -> bool:
         name = find_scam_image(file_hash, phash, dhash)
 
         if name:
+            # Kept apart from the reason, as it can say who reported it
             scam = {
-                "reason": f"Sent a known scam image ({name}).",
+                "reason": "Sent a known scam image.",
+                "image": name,
                 "confidence": get_image_confidence(file_hash, phash, dhash)
             }
         elif phash is not None and scanner.can_read() and not is_forgotten(file_hash, phash, dhash):
@@ -510,7 +524,14 @@ async def _act(bot: discord.Client, scam: dict, guild_id: int, channel_id: int, 
 def _start_response(coroutine):
     response = asyncio.create_task(coroutine)
     _responses.add(response)
-    response.add_done_callback(_responses.discard)
+    response.add_done_callback(_finish_response)
+
+# Lets go of a response once it's done, logging anything that went wrong as nothing else would
+def _finish_response(response: asyncio.Task):
+    _responses.discard(response)
+
+    if not response.cancelled() and response.exception():
+        Logger.error("An unexpected error occurred whilst dealing with a scam, so it might not be finished. Check log.", str(response.exception()) or type(response.exception()).__name__)
 
 # Asks what to do about a scam that couldn't be checked at the time, such as if the bot was offline
 async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, channel_id: int, message_id: int, scam: dict):
@@ -527,6 +548,8 @@ async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, 
     embed = Embeds.warning(f"<@{user_id}> sent what looks like a scam in <#{channel_id}>, but it couldn't be checked at the time. Nothing has been done about it yet.")
     embed.add_field(name="Reason", value=scam.get("reason"), inline=False)
 
+    if scam.get("image"):
+        embed.add_field(name="Image", value=scam.get("image"), inline=False)
     if scam.get("phrases"):
         embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
     if scam.get("ai"):
@@ -778,6 +801,7 @@ async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.dateti
 
     return {
         "count": len(removed),
+        "tried": tried,
         "failed": len(tried) - len(removed),
         "channels": sorted(set(removed.values())),
         "evidence_id": evidence_id if media.is_enabled() else None
