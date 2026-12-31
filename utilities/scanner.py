@@ -115,7 +115,7 @@ async def scan(path: str) -> dict:
             "success": True,
             "phash": None,
             "dhash": None,
-            "is_too_large": reply.get("error") == "The image has too many pixels."
+            "error": str(reply.get("error"))[:200]
         }
 
     phash = str(reply.get("phash"))
