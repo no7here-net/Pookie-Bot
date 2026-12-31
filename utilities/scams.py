@@ -72,26 +72,30 @@ async def load_scams():
 
 # Checks if an image is a known scam by its file or what it looks like, returning which one or None if it isn't
 def find_scam_image(file_hash: str, phash: int = None, dhash: int = None) -> str | None:
+    closest = None
+    closest_name = None
+
     for known_file_hash, known_phash, known_dhash, name in _images:
-        if _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
-            return name
+        if not _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
+            continue
 
-    return None
+        distance = _get_distance(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash)
 
-# Check if an image was forgotten, unless it also matches a known scam
+        if closest is None or distance < closest:
+            closest = distance
+            closest_name = name
+
+    # A normal image can look a bit like a scam, so go by whichever it's closest to
+    forgotten = _find_forgotten(file_hash, phash, dhash)
+
+    if closest is not None and forgotten is not None and forgotten < closest:
+        return None
+
+    return closest_name
+
+# Check if an image was forgotten, unless it's closer to a known scam
 def is_forgotten(file_hash: str, phash: int = None, dhash: int = None) -> bool:
-    if find_scam_image(file_hash, phash, dhash):
-        return False
-
-    for forgotten_file_hash, forgotten_phash, forgotten_dhash in _forgotten:
-        if file_hash == forgotten_file_hash:
-            return True
-
-        # Plain images all look the same as each other, so those have to be the exact same file
-        if not _is_plain(forgotten_dhash) and _is_match(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash):
-            return True
-
-    return False
+    return not find_scam_image(file_hash, phash, dhash) and _find_forgotten(file_hash, phash, dhash) is not None
 
 # Works out how close an image is to a known scam as a percentage, which is 100 for the exact same file & 70 if it only just counts
 def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -> int:
@@ -103,7 +107,7 @@ def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -
             return 100
 
         if _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
-            distance = max((phash ^ known_phash).bit_count(), (dhash ^ known_dhash).bit_count())
+            distance = _get_distance(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash)
             confidence = max(confidence, round(99 - 29 * distance / limit))
 
     return confidence
@@ -171,19 +175,25 @@ async def forget_images(guild_id: int, user_id: int, quarantined_at: datetime.da
 
     return count
 
-# Forgets every image in a message, along with any known scams that match them. Returns how many images there were
-async def forget_message(message_id: int) -> int:
+# Forgets every image in a message, returning how many there were. Can also leave out any that are known scams
+async def forget_message(message_id: int, keep_known: bool = False) -> int:
     rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.file_hash IS NOT NULL", (message_id,))
     count = 0
 
     for file_hash, phash, dhash in rows:
+        is_known = bool(find_scam_image(file_hash, phash, dhash))
+
         # Skip anything that isn't an image
-        if phash is None and not find_scam_image(file_hash):
+        if (phash is None and not is_known) or (is_known and keep_known):
             continue
 
-        # Keep the entry, or anything from known_scams.json would come back the next time the bot starts
         for known_file_hash, known_phash, known_dhash, _ in _images:
-            if _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
+            if not _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
+                continue
+
+            # Only forget the known scam if it's the same picture. Anything further away could be a real one that this happens to look like
+            if _get_distance(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash) <= 4:
+                # Keep the entry, or anything from known_scams.json would come back the next time the bot starts
                 await run_query("UPDATE scam_images SET is_forgotten = TRUE WHERE file_hash = %s", (known_file_hash,))
 
         # It might not have been learnt to begin with, but its text or Gemini could still count it as a scam
@@ -212,6 +222,32 @@ def count_phrases() -> int:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Fetch how close an image is to the nearest one that was forgotten, or None if it doesn't match any
+def _find_forgotten(file_hash: str, phash: int | None, dhash: int | None) -> int | None:
+    closest = None
+
+    for forgotten_file_hash, forgotten_phash, forgotten_dhash in _forgotten:
+        # Plain images all look the same as each other, so those have to be the exact same file
+        if _is_plain(forgotten_dhash) and file_hash != forgotten_file_hash:
+            continue
+
+        if not _is_match(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash):
+            continue
+
+        distance = _get_distance(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash)
+
+        if closest is None or distance < closest:
+            closest = distance
+
+    return closest
+
+# Fetch how many of the 64 bits are different between two images that match, which is 0 for the same file
+def _get_distance(file_hash: str, phash: int | None, dhash: int | None, known_file_hash: str, known_phash: int, known_dhash: int) -> int:
+    if file_hash == known_file_hash:
+        return 0
+
+    return max((phash ^ known_phash).bit_count(), (dhash ^ known_dhash).bit_count())
 
 # Check if there's hardly anything in an image. The hash is nearly all 0s or all 1s depending on which way it fades
 def _is_plain(dhash: int) -> bool:
