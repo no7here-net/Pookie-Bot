@@ -951,9 +951,12 @@ async def _clean_cache():
         else:
             os.remove(f"media_cache/{name}")
 
-# Internal Backblaze helpers, run in a thread to avoid freezing the bot
+# These are run in a thread to avoid freezing the bot
+
+# Downloads a file from Backblaze
 def _sync_download_file(bucket, file_hash: str, path: str):
     bucket.download_file_by_name(file_hash).save_to(path)
 
+# Fetch every version of a file in Backblaze
 def _sync_get_versions(bucket, file_hash: str) -> list:
     return list(bucket.list_file_versions(file_hash))

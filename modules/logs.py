@@ -192,10 +192,11 @@ class Logs(commands.Cog):
 
         channel_id = None
 
-        # The bot could have sent them something without them ever replying. This only finds the channel, it doesn't send anything
         try:
+            # The bot could have sent them something without them ever replying. This only finds the channel, it doesn't send anything
             if not user.bot:
-                channel_id = (user.dm_channel or await user.create_dm()).id
+                channel = user.dm_channel or await user.create_dm()
+                channel_id = channel.id
         except Exception as e:
             Logger.warning(f"Failed to find the DMs with \"{user.name}\" (ID: {user.id}), so anything sent to them might not be deleted. Check log.", str(e))
 
@@ -557,8 +558,9 @@ class Logs(commands.Cog):
             Logger.warning(f"Failed to read what changed in an audit log entry (ID: {entry.id}). Check log.", str(e) or type(e).__name__)
 
         # Forget invites that were deleted, or they'd look like they had been used
-        if entry.action.name == "invite_delete":
-            self.invites.get(entry.guild.id, {}).pop((changes.get("code") or [None])[0], None)
+        if entry.action.name == "invite_delete" and changes.get("code"):
+            code = changes.get("code")[0]
+            self.invites.get(entry.guild.id, {}).pop(code, None)
 
         description = describe_moderation(entry, target_id)
         channel = getattr(entry.extra, "channel", None)
@@ -1113,10 +1115,16 @@ class Logs(commands.Cog):
 
             used = [code for code, invite in invites.items() if invite.get("uses") > previous.get(code, {}).get("uses", 0)]
 
-            # Invites disappear once they've been used as many times as they can be, but also when they expire
-            now = discord.utils.utcnow()
-            gone = {code: invite for code, invite in previous.items() if code not in invites and not (invite.get("expires_at") and invite.get("expires_at") <= now)}
-            used += [code for code, invite in gone.items() if invite.get("max_uses") - invite.get("uses") == 1]
+            for code, invite in previous.items():
+                expires_at = invite.get("expires_at")
+
+                # Skip any that are still there or only disappeared because they expired
+                if code in invites or (expires_at and expires_at <= discord.utils.utcnow()):
+                    continue
+
+                # Invites disappear once they've been used as many times as they can be
+                if invite.get("max_uses") - invite.get("uses") == 1:
+                    used.append(code)
 
             # More than one means someone else joined whilst the bot was checking
             if len(used) != 1:

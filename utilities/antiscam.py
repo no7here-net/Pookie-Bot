@@ -239,10 +239,12 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             except Exception as e:
                 Logger.warning(f"Failed to learn the images sent by a compromised account (ID: {user_id}). Check log.", str(e))
 
-        # Anything else that arrived since the clean up finished
-        late = {**{message.id: message.channel.id for message in _get_recent(guild.id, user_id)}, **_responding[(guild.id, user_id)]}
-        late = {message_id: channel_id for message_id, channel_id in late.items() if message_id not in removed.get("tried")}
+        # Check for anything else that arrived since the clean up finished
+        messages = {message.id: message.channel.id for message in _get_recent(guild.id, user_id)}
+        messages.update(_responding[(guild.id, user_id)])
+        late = {message_id: channel_id for message_id, channel_id in messages.items() if message_id not in removed.get("tried")}
 
+        # Delete it too & add it to the totals
         if late:
             deleted = await _delete_messages(guild, late)
             removed["count"] += len(deleted)
@@ -400,8 +402,11 @@ async def _scan_next(bot: discord.Client) -> bool:
         elif phash is not None and scanner.can_read() and not is_forgotten(file_hash, phash, dhash):
             next_status = "reading"
 
+    # Known scams don't need checking, and forgotten ones shouldn't be
+    is_known = bool(find_scam_image(file_hash, phash, dhash)) or is_forgotten(file_hash, phash, dhash)
+
     # Gemini is asked about every image in a message together, so wait until the rest have been scanned too
-    if next_status == "done" and is_image and phash is not None and not find_scam_image(file_hash, phash, dhash) and not is_forgotten(file_hash, phash, dhash) and message_id not in _handled and gemini.is_enabled():
+    if next_status == "done" and is_image and phash is not None and not is_known and message_id not in _handled and gemini.is_enabled():
         next_status = "checking"
         scam = None
 
@@ -530,8 +535,14 @@ def _start_response(coroutine):
 def _finish_response(response: asyncio.Task):
     _responses.discard(response)
 
-    if not response.cancelled() and response.exception():
-        Logger.error("An unexpected error occurred whilst dealing with a scam, so it might not be finished. Check log.", str(response.exception()) or type(response.exception()).__name__)
+    # Cancelled when the bot shuts down, which isn't an error
+    if response.cancelled():
+        return
+
+    error = response.exception()
+
+    if error:
+        Logger.error("An unexpected error occurred whilst dealing with a scam, so it might not be finished. Check log.", str(error) or type(error).__name__)
 
 # Asks what to do about a scam that couldn't be checked at the time, such as if the bot was offline
 async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, channel_id: int, message_id: int, scam: dict):
@@ -710,9 +721,13 @@ def _has_text(content: str) -> bool:
     # Mentions of everyone, here & roles still count, as scams use them a lot
     return "@" in content or len(content) >= 10
 
-# Fetch when a message last changed, as an edited one is treated as if it had only just been sent. Bots edit theirs all the time, so that doesn't count
+# Fetch when a message last changed, as an edited one is treated as if it had only just been sent
 def _get_sent_at(message: discord.Message) -> datetime.datetime:
-    return message.created_at if message.author.bot else message.edited_at or message.created_at
+    # Bots edit theirs all the time, so that doesn't count
+    if message.author.bot:
+        return message.created_at
+
+    return message.edited_at or message.created_at
 
 # Fetch how many milliseconds apart two messages were sent, as the bot can receive several at once after a delay
 def _get_gap(message: discord.Message, other: discord.Message) -> int:

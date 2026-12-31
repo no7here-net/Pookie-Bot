@@ -402,11 +402,16 @@ async def update_deletion_counts(guild: discord.Guild, days: int = 1):
 async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int:
     # The bot's side of their DMs is about them too
     rows = await fetch_rows("SELECT DISTINCT channel_id FROM message_logs WHERE user_id = %s AND guild_id IS NULL AND is_bot = FALSE", (user_id,))
-    channel_ids = {row[0] for row in rows} | ({dm_channel_id} if dm_channel_id else set())
+    channel_ids = {row[0] for row in rows}
     deleted = 0
 
+    # They might not have ever replied
+    if dm_channel_id:
+        channel_ids.add(dm_channel_id)
+
     # Remember when, or catching up after a restart could save some of it again
-    await run_query("INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)", (f"deleted_{user_id}", str(discord.utils.time_snowflake(discord.utils.utcnow())),))
+    message_id = discord.utils.time_snowflake(discord.utils.utcnow())
+    await run_query("INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)", (f"deleted_{user_id}", str(message_id),))
 
     for channel_id in channel_ids:
         deleted += await run_query("DELETE FROM message_logs WHERE channel_id = %s AND guild_id IS NULL", (channel_id,))

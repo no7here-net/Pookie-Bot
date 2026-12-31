@@ -394,14 +394,18 @@ async def _kill():
 
     _errors.clear()
 
-# Internal file helpers, run in a thread to avoid freezing the bot
+# These are run in a thread to avoid freezing the bot
+
+# Reads a file
 def _sync_read_file(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
 
+# Writes a file, replacing it if it's already there
 def _sync_write_file(path: str, file: bytes):
     with open(path, "wb") as f:
         f.write(file)
 
+# Check if a file is there & is the right one
 def _sync_check_hash(path: str, expected_hash: str) -> bool:
     return os.path.exists(path) and hashlib.sha256(_sync_read_file(path)).hexdigest() == expected_hash
