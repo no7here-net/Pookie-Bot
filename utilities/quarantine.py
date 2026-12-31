@@ -185,6 +185,20 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         "forgotten": forgotten
     }
 
+# Times everyone who is still quarantined out again before it ends, as a channel can have permissions of its own for someone
+async def renew_timeouts(guild: discord.Guild):
+    rows = await fetch_rows("SELECT user_id FROM quarantine WHERE guild_id = %s", (guild.id,))
+
+    for row in rows:
+        member = guild.get_member(row[0])
+
+        # Leave anyone who isn't timed out, as someone must have removed it by hand
+        if not member or not member.is_timed_out():
+            continue
+
+        if member.timed_out_until - discord.utils.utcnow() < datetime.timedelta(days=1):
+            await _time_out(member, "Still quarantined.")
+
 # Fetch everyone who is quarantined in a guild, oldest first
 async def quarantine_list(guild_id: int) -> dict:
     try:
@@ -246,13 +260,25 @@ async def _restore_permissions(member: discord.Member, permissions: int) -> bool
     if not own_role or own_role.permissions.value:
         return True
 
+    allowed = member.guild.me.guild_permissions
+    missing = 0
+
+    # Discord doesn't let the bot give anyone permissions that it doesn't have itself, and would refuse all of them
+    if not allowed.administrator:
+        missing = permissions & ~allowed.value
+
+    error = None
+
     try:
-        await own_role.edit(permissions=discord.Permissions(permissions), reason="Released from quarantine.")
-        return True
+        await own_role.edit(permissions=discord.Permissions(permissions & ~missing), reason="Released from quarantine.")
     except Exception as e:
-        # Discord doesn't let the bot give anyone permissions that it doesn't have itself
-        Logger.warning(f"\"{member.name}\" (ID: {member.id}) was released from quarantine but its own role's permissions will have to be given back by hand: {_list_permissions(permissions)}. Check log.", str(e))
-        return False
+        missing = permissions
+        error = str(e)
+
+    if missing:
+        Logger.warning(f"\"{member.name}\" (ID: {member.id}) was released from quarantine but these permissions on its own role will have to be given back by hand: {_list_permissions(missing)}.", error)
+
+    return not missing
 
 # Fetch the role that Discord made for a bot when it was added, or None if it isn't a bot or doesn't have one
 def _get_own_role(member: discord.Member) -> discord.Role | None:
