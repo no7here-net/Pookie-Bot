@@ -38,9 +38,9 @@ from utilities.database import is_quarantined, clear_pending, clear_verification
 from utilities.interactions import VerificationView
 from utilities.logs import fetch_state, save_state
 
-# Check if a use of the verify command counts towards its limit. Listing doesn't change anything, and neither does forgetting to pick a user
+# Check if a use of the verify command counts towards its limit. Listing & removing don't let anyone in, and neither does forgetting to pick a user
 def is_verify_limited(interaction: discord.Interaction) -> bool:
-    return interaction.namespace.action != "list" and interaction.namespace.user is not None
+    return interaction.namespace.action not in ("list", "remove") and interaction.namespace.user is not None
 
 # Fetch the limit on the verify command, or None if this use doesn't count towards it
 def get_verify_cooldown(interaction: discord.Interaction) -> app_commands.Cooldown | None:
@@ -200,6 +200,17 @@ class Invites(commands.Cog):
 
         if not server_config:
             return
+
+        # They could leave before the message about them joining has been sent
+        if (member.guild.id, member.id) in self.joining:
+            for _ in range(60):
+                if (member.guild.id, member.id) not in self.joining:
+                    break
+                await asyncio.sleep(0.5)
+
+            # They're already back, so it's the right message to leave up
+            if member.guild.get_member(member.id):
+                return
 
         # Only members still pending have anything to update
         join_state = await fetch_join_state(member.guild.id, member.id)
@@ -571,6 +582,10 @@ class Invites(commands.Cog):
         for member in list(guild.members) if last_checked_at else []:
             # Go back an extra minute, as Discord's clock could be slightly different
             if member.bot or role in member.roles or not member.joined_at or member.joined_at.timestamp() < int(last_checked_at) - 60:
+                continue
+
+            # They're joining right now
+            if (guild.id, member.id) in self.joining:
                 continue
 
             quarantine = await is_quarantined(guild.id, member.id)
