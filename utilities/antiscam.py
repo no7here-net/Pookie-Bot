@@ -551,7 +551,12 @@ async def _learn_backlog(message_id: int):
 
 # Scans a file & saves what it looks like. Both hashes are empty if it isn't an image that can be opened
 async def _scan_file(file_hash: str) -> dict:
-    result = await scanner.scan(await media.fetch_file(file_hash))
+    result = await media.fetch_file(file_hash)
+
+    if not result.get("success"):
+        return result
+
+    result = await scanner.scan(result.get("path"))
 
     if not result.get("success"):
         return result
@@ -562,7 +567,12 @@ async def _scan_file(file_hash: str) -> dict:
 
 # Reads the text in a file, only saving it if there's something suspicious in it
 async def _read_file(file_hash: str) -> dict:
-    result = await scanner.read_text(await media.fetch_file(file_hash))
+    result = await media.fetch_file(file_hash)
+
+    if not result.get("success"):
+        return result
+
+    result = await scanner.read_text(result.get("path"))
 
     if not result.get("success"):
         return result

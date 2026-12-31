@@ -104,15 +104,12 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
 
     # Ask the decision model if it hasn't been asked before
     if not decision:
-        images = await _load_images(file_hashes)
+        result = await _load_images(file_hashes)
 
-        if not images:
-            return {
-                "success": False,
-                "error": "None of the images could be sent."
-            }
+        if not result.get("success"):
+            return result
 
-        decision = await _ask_decision_model(decision_model, images)
+        decision = await _ask_decision_model(decision_model, result.get("images"))
 
         if not decision.get("success"):
             return decision
@@ -139,7 +136,12 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
 
     # Not sure, so ask the thinking model if it hasn't been asked before
     if not thinking:
-        thinking = await _ask_thinking_model(thinking_model, await _load_images(file_hashes))
+        result = await _load_images(file_hashes)
+
+        if not result.get("success"):
+            return result
+
+        thinking = await _ask_thinking_model(thinking_model, result.get("images"))
 
         if not thinking.get("success"):
             return thinking
@@ -310,14 +312,18 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
     }
 
 # Loads images from the cache & converts them to what Gemini accepts
-async def _load_images(file_hashes: list) -> list:
+async def _load_images(file_hashes: list) -> dict:
     max_size = ((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 60
     total_size = 0
     images = []
 
     for file_hash in file_hashes:
-        path = await media.fetch_file(file_hash)
-        file = await asyncio.to_thread(_sync_read_file, path)
+        result = await media.fetch_file(file_hash)
+
+        if not result.get("success"):
+            return result
+
+        file = await asyncio.to_thread(_sync_read_file, result.get("path"))
 
         # Check what it actually is, as Discord can get this wrong
         if file.startswith(b"\x89PNG"):
@@ -341,7 +347,16 @@ async def _load_images(file_hashes: list) -> list:
             "data": base64.b64encode(file).decode()
         })
 
-    return images
+    if not images:
+        return {
+            "success": False,
+            "error": "None of the images could be sent."
+        }
+
+    return {
+        "success": True,
+        "images": images
+    }
 
 # Reads a file, run in a thread to avoid freezing the bot
 def _sync_read_file(path: str) -> bytes:
