@@ -114,7 +114,7 @@ def score_text(text: str) -> tuple:
 
     return sum(points for _, points in found), [phrase for phrase, _ in found]
 
-# Remembers the images in a message as scams once they've been scanned, returning how many were new. Both IDs are 0 if they didn't come from a compromised account, and only a bot admin can bring back one that was forgotten
+# Remembers the images in a message as scams once they've been scanned, returning how many were new. Both IDs are 0 if they didn't come from a compromised account
 async def learn_images(guild_id: int, user_id: int, message_id: int, name: str = "learnt from another compromised account", by_admin: bool = False) -> int:
     # They're usually already done by now, but the text in someone else's image might have to be read first
     for _ in range(60):
@@ -135,7 +135,7 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         if min(dhash.bit_count(), 64 - dhash.bit_count()) < 8 or find_scam_image(file_hash, phash, dhash):
             continue
 
-        # It was a mistake last time
+        # It was a mistake last time, so only a bot admin can bring it back
         if not by_admin and is_forgotten(file_hash, phash, dhash):
             continue
 

@@ -238,7 +238,10 @@ def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict
     _add_field(embed, "Totals", lines)
 
     active = sum(1 for person in users.values() if person.get("messages") or person.get("voice"))
-    lines = [f"**{active:,}** active"] if active else []
+    lines = []
+
+    if active:
+        lines.append(f"**{active:,}** active")
 
     if server.get("member_changes"):
         lines += [f"**{server.get("member_changes")["join"]:,}** joined", f"**{server.get("member_changes")["leave"]:,}** left"]

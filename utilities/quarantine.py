@@ -55,8 +55,11 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
         await run_query("INSERT INTO quarantine (user_id, guild_id, added_by_id, reason, roles) VALUES (%s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE roles = VALUES(roles)", (user_id, guild.id, added_by_id, reason, json.dumps(sorted(role_ids)),))
         await log_action(guild.id, user_id, added_by_id, "quarantine", reason)
 
-        # The gatekeeper ignores anyone who is quarantined, so stop it from verifying or banning them. Their join message can wait until they're locked out
-        message_id = (await fetch_join_state(guild.id, user_id)).get("pending_message_id")
+        # Fetch their join message before it's forgotten, it's updated once they're locked out
+        join_state = await fetch_join_state(guild.id, user_id)
+        message_id = join_state.get("pending_message_id")
+
+        # The gatekeeper ignores anyone who is quarantined, so stop it from verifying or banning them
         await clear_verification_state(guild.id, user_id)
     except Exception as e:
         failed.append("save it to the database")
@@ -78,6 +81,7 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
     if not is_timed_out and not await _time_out(member, reason):
         failed.append("time them out")
 
+    # Their join message would otherwise still have buttons on it
     if message_id:
         await retire_join_message(guild, get_guild_config(guild.id), message_id, Embeds.info(f"<@{user_id}> was quarantined."))
 
@@ -179,9 +183,11 @@ async def _time_out(member: discord.Member, reason: str) -> bool:
         Logger.warning(f"Failed to time out \"{member.name}\" (ID: {member.id}). Check log.", str(e))
         return False
 
-# Gives back the roles that were taken away from someone, returning whether they got all of them. The verified role is left for verify_member() to deal with, unless it's a bot
+# Gives back the roles that were taken away from someone, returning whether they got all of them
 async def _restore_roles(member: discord.Member, role_ids: list) -> bool:
     verified_role = _get_verified_role(member.guild)
+
+    # Leave the verified role for verify_member() to deal with, unless it's a bot as they don't go through that
     missing = [role_id for role_id in role_ids if member.bot or not verified_role or role_id != verified_role.id]
     roles = [role for role in map(member.guild.get_role, missing) if role and role.is_assignable()]
 
