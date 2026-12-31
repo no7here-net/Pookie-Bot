@@ -366,6 +366,54 @@ async def init_db():
                         )
                     """)
 
+                    # 21. Status Sessions (one row for as long as someone has the same status on the same devices)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS status_sessions (
+                            session_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            user_id BIGINT NOT NULL,
+                            status VARCHAR(20) NOT NULL,
+                            desktop VARCHAR(20) NOT NULL,
+                            mobile VARCHAR(20) NOT NULL,
+                            web VARCHAR(20) NOT NULL,
+                            started_at DATETIME(3) NOT NULL,
+                            last_seen_at DATETIME(3) NOT NULL,
+                            ended_at DATETIME(3),
+                            UNIQUE KEY unique_session (user_id, started_at),
+                            KEY open_sessions (ended_at, user_id)
+                        )
+                    """)
+
+                    # 22. Activity Sessions (one row for as long as someone does the same thing, activity_key is what tells them apart)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS activity_sessions (
+                            session_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            user_id BIGINT NOT NULL,
+                            activity_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                            type VARCHAR(20) NOT NULL,
+                            name VARCHAR(255) NOT NULL,
+                            details MEDIUMTEXT NOT NULL,
+                            started_at DATETIME(3) NOT NULL,
+                            last_seen_at DATETIME(3) NOT NULL,
+                            ended_at DATETIME(3),
+                            UNIQUE KEY unique_session (user_id, activity_key, started_at),
+                            KEY open_sessions (ended_at, user_id),
+                            KEY activity_type (type, started_at)
+                        )
+                    """)
+
+                    # 23. Typing Logs
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS typing_logs (
+                            event_id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                            user_id BIGINT NOT NULL,
+                            guild_id BIGINT,
+                            channel_id BIGINT NOT NULL,
+                            timestamp DATETIME(3) NOT NULL,
+                            UNIQUE KEY unique_event (user_id, channel_id, timestamp),
+                            KEY user_events (guild_id, user_id, timestamp)
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))

@@ -384,10 +384,11 @@ async def delete_user_logs(user_id: int) -> int:
     for row in rows:
         deleted += await run_query("DELETE FROM message_logs WHERE channel_id = %s AND guild_id IS NULL", (row[0],))
 
-    for table in ("message_logs", "vc_logs", "vc_sessions", "reaction_logs", "poll_logs", "command_logs"):
+    for table in ("message_logs", "vc_logs", "vc_sessions", "reaction_logs", "poll_logs", "command_logs", "status_sessions", "activity_sessions", "typing_logs"):
         deleted += await run_query(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
 
     deleted += await run_query("DELETE FROM event_logs WHERE user_id = %s AND category != 'moderation'", (user_id,))
+    deleted += await run_query("DELETE FROM log_state WHERE name = %s", (f"banner_{user_id}",))
 
     return deleted
 

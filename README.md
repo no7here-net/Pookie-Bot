@@ -30,6 +30,8 @@
     - [x] Voice
     - [x] Commands & bot events
     - [x] Server changes
+    - [x] Statuses & activities
+    - [x] Typing, threads & events
 - [ ] Minecraft
     - [x] Whitelist
     - [x] Unlink

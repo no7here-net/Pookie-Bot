@@ -195,6 +195,11 @@ async def queue_avatars(user: discord.User | discord.Member):
     if isinstance(user, discord.Member) and user.guild_avatar:
         await _queue_avatar("server_avatar", user.id, user.guild_avatar, user.guild.id)
 
+# Queues someone's banner, which is only included if they were fetched from Discord rather than the bot's memory
+async def queue_banner(user: discord.User):
+    if is_enabled() and user.banner:
+        await _queue_avatar("banner", user.id, user.banner)
+
 # Queues the profile picture of everyone who doesn't have theirs saved
 async def queue_missing_avatars(guild: discord.Guild):
     if not is_enabled():
@@ -242,7 +247,7 @@ async def cancel_messages(message_ids: list):
 # Fetch all media from a message, or every saved profile picture for a user
 async def fetch_media(kind: str, reference_id: int) -> list:
     # Emojis are left out, as they aren't really part of a message
-    contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar'"
+    contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar', 'banner'"
 
     rows = await fetch_rows(f"""
         SELECT h.original_filename, h.status, h.error, h.file_hash, f.status, f.size
