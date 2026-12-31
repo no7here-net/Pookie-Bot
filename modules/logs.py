@@ -291,6 +291,23 @@ class Logs(commands.Cog):
         if self.is_waiting:
             await self.on_ready()
 
+    # Discord can lose a server without the bot disconnecting. Nothing is sent until it's back, so treat it the same as starting again
+    @commands.Cog.listener()
+    async def on_guild_unavailable(self, guild: discord.Guild):
+        if not logs.is_logged(guild.id):
+            return
+
+        Logger.warning(f"Discord has lost \"{guild.name}\" (ID: {guild.id}). Logging will carry on once it's back.")
+        self.is_waiting = True
+        activity.pause_tracking()
+
+        # Keep an older one if it didn't finish catching up last time
+        if not self.catch_up_point:
+            self.catch_up_point = discord.utils.time_snowflake(discord.utils.utcnow())
+
+        # Forget who was in voice, as discord.py would still think they're there even if they left in the meantime
+        guild._voice_states.clear()
+
     @commands.Cog.listener()
     async def on_disconnect(self):
         # Runs for every failed attempt to reconnect too, so only keep the first
