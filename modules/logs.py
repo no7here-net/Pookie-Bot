@@ -62,6 +62,9 @@ class Logs(commands.Cog):
         # Voice events have to be saved in order, or leaving quickly after joining could end up the wrong way round
         self.voice_lock = asyncio.Lock()
 
+        # Servers where the open voice sessions match who is actually there
+        self.voice_synced = set()
+
         # How many times each invite has been used, for working out which one someone joined with
         self.invites = {}
         self.invite_lock = asyncio.Lock()
@@ -204,6 +207,7 @@ class Logs(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self):
         activity.pause_tracking()
+        self.voice_synced.clear()
 
         # Start from whichever is the furthest back
         points = [self.catch_up_point] if self.catch_up_point else []
@@ -221,8 +225,8 @@ class Logs(commands.Cog):
             guild = self.bot.get_guild(server_config.get("guild_id"))
 
             if guild:
-                await self._check_log_channels(guild)
                 await self._sync_sessions(guild)
+                await self._check_log_channels(guild)
                 await self._find_used_invite(guild)
 
         await activity.sync_sessions(self._get_tracked_members())
@@ -249,6 +253,11 @@ class Logs(commands.Cog):
         if not self.disconnected_at:
             self.disconnected_at = discord.utils.utcnow()
             Logger.warning("Lost connection to Discord. Reconnecting.")
+
+    # Only runs for a new connection rather than one that's resumed, so changes could have been missed. Nothing is compared until on_ready()
+    @commands.Cog.listener()
+    async def on_connect(self):
+        activity.pause_tracking()
 
     # Discord sends everything that was missed when resuming, so there is nothing to catch up on
     @commands.Cog.listener()
@@ -571,6 +580,7 @@ class Logs(commands.Cog):
             return
 
         now = logs.utc_now()
+        is_synced = member.guild.id in self.voice_synced
         old_channel = before.channel
         new_channel = after.channel
         actions = []
@@ -613,8 +623,8 @@ class Logs(commands.Cog):
                     embed.set_footer(text=f"User ID: {member.id}")
                     post_log("voice", embed, member.guild.id)
 
-            # Moving channel closes the current session & opens a new one
-            if old_channel != new_channel:
+            # Moving channel closes the current session & opens a new one. Before they're synced it could be left over from before the bot stopped
+            if old_channel != new_channel and is_synced:
                 await logs.close_session(member.guild.id, member.id, now)
 
                 if new_channel:
@@ -696,7 +706,7 @@ class Logs(commands.Cog):
     # Someone's status or what they're doing changed
     @commands.Cog.listener()
     async def on_presence_update(self, before: discord.Member, after: discord.Member):
-        if self.disconnected_at or not self._is_tracked(after):
+        if not self._is_tracked(after):
             return
 
         lines = await activity.save_changes(after)
@@ -818,7 +828,13 @@ class Logs(commands.Cog):
             for server_config in config.get("servers") or []:
                 guild = self.bot.get_guild(server_config.get("guild_id"))
 
-                if guild:
+                if not guild:
+                    continue
+
+                # The database might have been down when the bot connected
+                if guild.id not in self.voice_synced:
+                    await self._sync_sessions(guild)
+                else:
                     await logs.refresh_sessions(guild.id, self._get_voice_members(guild))
 
             await activity.refresh_sessions(self._get_tracked_members())
@@ -1153,6 +1169,10 @@ class Logs(commands.Cog):
     # Updates voice sessions to match who is actually in voice, as people could have joined or left whilst the bot was offline
     async def _sync_sessions(self, guild: discord.Guild):
         async with self.voice_lock:
+            # The database would be missing some if there are any waiting, so try again in a minute
+            if logs.count_unsaved():
+                return
+
             try:
                 sessions = await logs.fetch_open_sessions(guild.id)
             except Exception as e:
@@ -1161,6 +1181,9 @@ class Logs(commands.Cog):
 
             now = logs.utc_now()
             members = self._get_voice_members(guild)
+
+            # Anything from here on comes from Discord as it changes
+            self.voice_synced.add(guild.id)
 
             for user_id, channel_id, last_seen_at in sessions:
                 # Carry on with the same session if they're still there & the bot was gone for less than 5 minutes

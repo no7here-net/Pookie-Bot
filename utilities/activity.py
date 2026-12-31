@@ -58,6 +58,12 @@ def get_activities(member: discord.Member) -> dict:
     for activity in member.activities:
         # Each song is its own session
         if isinstance(activity, discord.Spotify):
+            # Discord doesn't always say when it started or ends
+            try:
+                duration = activity.duration.total_seconds()
+            except KeyError:
+                duration = None
+
             kind = "listening"
             name = "Spotify"
             source = f"spotify:{activity.track_id}"
@@ -67,7 +73,7 @@ def get_activities(member: discord.Member) -> dict:
                 "artists": activity.artists,
                 "album": activity.album,
                 "cover_url": activity.album_cover_url,
-                "duration": activity.duration.total_seconds()
+                "duration": duration
             }
 
         # Custom statuses can be only an emoji or only text
@@ -156,6 +162,10 @@ async def sync_sessions(members: list):
     global _is_synced
 
     async with _lock:
+        # The database would be missing some if there are any waiting, so try again in a minute
+        if count_unsaved():
+            return
+
         try:
             statuses = await fetch_open_statuses()
             activities = await fetch_open_activities()
