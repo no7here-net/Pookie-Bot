@@ -45,7 +45,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
         person = users.get(user_id)
 
         # Nothing to show if they haven't done anything
-        if not person or not (person.get("messages") or person.get("voice") or person.get("reactions") or person.get("commands")):
+        if not person or not (person.get("messages") or person.get("words") or person.get("voice") or person.get("reactions") or person.get("commands")):
             return None
 
         embed = Embeds.info(f"**<@{user_id}>'s {year} Wrapped - {page.capitalize()}**")
@@ -67,7 +67,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 
     # Server pages
     else:
-        if not server.get("messages") and not server.get("voice"):
+        if not server.get("messages") and not server.get("words") and not server.get("voice"):
             return None
 
         embed = Embeds.info(f"**{discord.utils.escape_markdown(guild.name)}'s {year} Wrapped - {page.capitalize()}**")
@@ -99,8 +99,10 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.Guild, server: dict, users: dict, person: dict, year: int):
     if person.get("messages"):
         rank = sum(other.get("messages") > person.get("messages") for other in users.values()) + 1
-        lines = [f"{_count(person.get("messages"), "message")} (#{rank} in the server)", _count(person.get("words").total(), "word")]
+        lines = [f"{_count(person.get("messages"), "message")} (#{rank} in the server)"]
 
+        if person.get("words"):
+            lines.append(_count(person.get("words").total(), "word"))
         if person.get("files"):
             lines.append(_count(person.get("files"), "file"))
         _add_field(embed, "Messages", lines)
@@ -119,8 +121,10 @@ def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.G
         ])
 
     if person.get("reactions") or person.get("reacted_by"):
-        lines = [f"**{person.get("reactions"):,}** given", f"**{person.get("reacted_by").total():,}** received"]
+        lines = [f"**{person.get("reactions"):,}** given"]
 
+        if person.get("reacted_by"):
+            lines.append(f"**{person.get("reacted_by").total():,}** received")
         if person.get("top_message"):
             lines.append(f"[Most reacted message]({_get_link(guild, person.get("top_message"))}) (**{person.get("top_message").get("reactions"):,}**)")
         _add_field(embed, "Reactions", lines)
@@ -140,7 +144,12 @@ def _add_words(embed: discord.Embed, guild: discord.Guild, server: dict, person:
         _add_field(embed, "Says more than anyone else", [f"**{discord.utils.escape_markdown(signature.get("word")[:50])}**", f"**{signature.get("count"):,}** of the {total:,} times it was said"])
 
     if person.get("words"):
-        _add_field(embed, "Vocabulary", [f"{_count(len(person.get("words")), "different word")}", f"**{person.get("words").total() / person.get("messages"):.1f}** words per message"])
+        lines = [f"{_count(len(person.get("words")), "different word")}"]
+
+        # Messages can be turned off without turning off words
+        if person.get("messages"):
+            lines.append(f"**{person.get("words").total() / person.get("messages"):.1f}** words per message")
+        _add_field(embed, "Vocabulary", lines)
 
     _add_text_counts(embed, person)
     _add_highlights(embed, guild, person, False)
@@ -155,7 +164,7 @@ def _add_people(embed: discord.Embed, person: dict):
 
 # Adds when they're active & what they do
 def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
-    if person.get("messages"):
+    if person.get("days"):
         _add_activity(embed, person)
 
         # Hours start at midnight
@@ -211,8 +220,16 @@ def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
 
 # Adds totals for the server, along with when it's active
 def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict, server: dict, year: int):
-    lines = [_count(server.get("messages"), "message"), _count(server.get("words").total(), "word"), _count(server.get("reactions"), "reaction"), _count(server.get("commands").total(), "command")]
+    lines = []
 
+    if server.get("messages"):
+        lines.append(_count(server.get("messages"), "message"))
+    if server.get("words"):
+        lines.append(_count(server.get("words").total(), "word"))
+    if server.get("reactions"):
+        lines.append(_count(server.get("reactions"), "reaction"))
+    if server.get("commands"):
+        lines.append(_count(server.get("commands").total(), "command"))
     if server.get("files"):
         lines.append(_count(server.get("files"), "file"))
     if server.get("voice"):
@@ -220,16 +237,20 @@ def _add_server_overview(embed: discord.Embed, guild: discord.Guild, users: dict
     _add_field(embed, "Totals", lines)
 
     active = sum(1 for person in users.values() if person.get("messages") or person.get("voice"))
-    _add_field(embed, "Members", [f"**{active:,}** active", f"**{server.get("member_changes")["join"]:,}** joined", f"**{server.get("member_changes")["leave"]:,}** left"])
+    lines = [f"**{active:,}** active"]
 
-    if server.get("messages"):
+    if server.get("member_changes"):
+        lines += [f"**{server.get("member_changes")["join"]:,}** joined", f"**{server.get("member_changes")["leave"]:,}** left"]
+    _add_field(embed, "Members", lines)
+
+    if server.get("days"):
         _add_activity(embed, server)
 
     # Only look at months that have finished, as the current one would nearly always win
     now = datetime.datetime.now(get_year_start(year).tzinfo)
     finished_months = range(1, 13 if now.year > year else now.month)
 
-    if len(finished_months) > 1:
+    if server.get("months") and len(finished_months) > 1:
         month = min(finished_months, key=lambda month: server.get("months")[month])
         _add_field(embed, "Quietest month", [f"**{datetime.date(year, month, 1):%B}** ({_count(server.get("months")[month], "message")})"])
 

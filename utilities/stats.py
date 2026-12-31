@@ -250,6 +250,10 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     elif user_id not in bots:
                         users[user_id]["profile_changes"][action] += count
 
+        # Empty anything that's turned off, as wrapped leaves out whatever is empty
+        for stats in (server, *users.values()):
+            _remove_excluded(stats)
+
         result = {
             "worked_out_at": time.monotonic(),
             "server": server,
@@ -297,6 +301,47 @@ def get_top_words(words: Counter, amount: int) -> list:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Empties anything that's turned off for wrapped in config.json
+def _remove_excluded(stats: dict):
+    include = (config.get("wrapped") or {}).get("include") or {}
+    empty = _create_stats()
+    keys = []
+
+    # Anything that isn't in the config is included
+    if not include.get("messages", True):
+        keys += ["messages", "days", "weekdays", "hours", "months", "longest_message", "first_message"]
+    if not include.get("channels", True):
+        keys += ["channels"]
+    if not include.get("words", True):
+        keys += ["words", "questions", "laughs", "shouts", "links", "longest_message"]
+    if not include.get("emojis", True):
+        keys += ["emojis"]
+    if not include.get("gifs", True):
+        keys += ["gifs"]
+    if not include.get("files", True):
+        keys += ["files"]
+    if not include.get("people", True):
+        keys += ["replied_to", "replied_by", "reply_pairs", "reacted_to", "reacted_by", "voice_with", "voice_pairs"]
+    if not include.get("reactions", True):
+        keys += ["reactions", "reacted_to", "reacted_by", "top_message"]
+    if not include.get("voice", True):
+        keys += ["voice", "voice_channels", "voice_with", "voice_pairs", "voice_actions", "longest_call"]
+    if not include.get("commands", True):
+        keys += ["commands"]
+    if not include.get("active_times", True):
+        keys += ["days", "weekdays", "hours", "months"]
+    if not include.get("deleted_messages", True):
+        keys += ["deleted"]
+    if not include.get("edited_messages", True):
+        keys += ["edited"]
+    if not include.get("profile_changes", True):
+        keys += ["profile_changes"]
+    if not include.get("members", True):
+        keys += ["member_changes"]
+
+    for key in keys:
+        stats[key] = empty.get(key)
 
 # Creates empty stats for a person or the server
 def _create_stats() -> dict:
