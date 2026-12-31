@@ -375,6 +375,7 @@ class OfflineButton(discord.ui.DynamicItem[discord.ui.Button], template=r"offlin
                 "reason": fields.get("Reason"),
                 "confidence": int(fields.get("Confidence").rstrip("%")),
                 "phrases": fields.get("Phrases").split("\n") if fields.get("Phrases") else None,
+                "ai": fields.get("AI"),
                 "messages": {self.message_id: self.channel_id},
                 "channel_id": self.channel_id,
                 "sent_at": discord.utils.snowflake_time(self.message_id),

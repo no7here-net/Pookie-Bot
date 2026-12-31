@@ -50,6 +50,7 @@
         - [x] AutoMod rules
         - [x] Image matching
         - [x] Text in images
+        - [x] AI image checking
         - [x] Reports through DMs
 - [x] Stats
     - [x] Message logging

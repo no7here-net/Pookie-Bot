@@ -12,6 +12,7 @@
             "key_id": "ENV_B2_KEY_ID",
             "application_key": "ENV_B2_APPLICATION_KEY"
         },
+        "gemini": "ENV_GEMINI_API_KEY",
         "ssh": []
     },
     "modules": {
@@ -42,7 +43,18 @@
         "clean_up_minutes": 10,
         "automod_rules": [],
         "image_distance": 13,
-        "text_score": 8
+        "text_score": 8,
+        "ai": {
+            "enabled": false,
+            "url": "https://generativelanguage.googleapis.com/v1beta",
+            "decision_model": "gemini-decision-2",
+            "thinking_model": "gemini-helium",
+            "scam_confidence": 85,
+            "unsure_confidence": 35,
+            "joke_confidence": 40,
+            "thinking_confidence": 80,
+            "max_size_mb": 60
+        }
     },
     "wrapped": {
         "timezone": "Europe/London",

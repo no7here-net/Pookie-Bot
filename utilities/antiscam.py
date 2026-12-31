@@ -18,7 +18,7 @@
 
 # Handles spotting compromised accounts & cleaning up after them
 # - Comparing messages to what else someone has just sent
-# - Scanning images, comparing them to known scams & reading the text in them
+# - Scanning images, comparing them to known scams, reading the text in them & asking Gemini about the rest
 # - Quarantining the account & deleting what it sent
 
 import asyncio
@@ -27,7 +27,7 @@ import discord
 
 from collections import deque
 
-from utilities import interactions, media, scanner
+from utilities import gemini, interactions, media, scanner
 from utilities.config import config, get_guild_config
 from utilities.database import fetch_rows, run_query
 from utilities.embeds import Embeds
@@ -58,6 +58,9 @@ _worker = None
 _wake_event = asyncio.Event()
 _responses = set()
 
+# Messages that Gemini is being asked about, along with the task for each one
+_checking = {}
+
 # How many times each file has failed to be scanned
 _failures = {}
 
@@ -73,6 +76,7 @@ async def start(bot: discord.Client):
         await _skip_images()
         return
 
+    gemini.check_key()
     await import_scams()
     _worker = asyncio.create_task(_run_worker(bot))
 
@@ -81,9 +85,12 @@ async def start(bot: discord.Client):
 
 # Stops scanning, anything unfinished carries on next time the bot starts
 async def stop():
-    if _worker:
-        _worker.cancel()
-        await asyncio.gather(_worker, return_exceptions=True)
+    tasks = [*([_worker] if _worker else []), *_checking.values()]
+
+    for task in tasks:
+        task.cancel()
+
+    await asyncio.gather(*tasks, return_exceptions=True)
 
     await scanner.stop()
 
@@ -178,19 +185,18 @@ async def review_message(message_id: int) -> dict:
 
     # Give up after a minute, as there could be a lot of others waiting
     for _ in range(240):
-        if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
+        if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading', 'checking') LIMIT 1", (message_id,)):
             break
         await asyncio.sleep(0.25)
 
-    rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash, s.text FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status = 'done'", (message_id,))
+    rows = await fetch_rows("SELECT DISTINCT h.file_hash, s.phash, s.dhash FROM media_history h LEFT JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND h.scan_status IN ('checking', 'done')", (message_id,))
 
-    known = [bool(find_scam_image(file_hash, phash, dhash)) for file_hash, phash, dhash, _ in rows]
-    score, _ = score_text("\n".join(row[3] for row in rows if row[3]))
+    known = [bool(find_scam_image(file_hash, phash, dhash)) for file_hash, phash, dhash in rows]
 
     return {
         "images": sum(is_known or row[1] is not None for is_known, row in zip(known, rows, strict=True)),
         "known": sum(known),
-        "is_scam": any(known) or score >= _get_text_limit()
+        "is_scam": any(known) or bool(await _judge_message(message_id))
     }
 
 # Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from. Webhooks & apps that aren't in the server can't be quarantined, so only their messages are dealt with
@@ -235,12 +241,14 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
             embed = Embeds.warning(f"Messages from an app or webhook (ID: {user_id}) were deleted, as they look like a scam. It couldn't be quarantined, as it isn't in the server.")
 
-        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "phrases": scam.get("phrases")})
+        await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
 
         embed.add_field(name="Reason", value=reason, inline=False)
 
         if scam.get("phrases"):
             embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
+        if scam.get("ai"):
+            embed.add_field(name="AI", value=shorten(scam.get("ai"), 1024), inline=False)
         if scam.get("confidence"):
             embed.add_field(name="Confidence", value=f"{scam.get("confidence")}%", inline=False)
 
@@ -279,6 +287,7 @@ async def _run_worker(bot: discord.Client):
 
         try:
             found = await _scan_next(bot)
+            await _check_waiting(bot)
             _error_logged = False
         except Exception as e:
             found = False
@@ -296,8 +305,8 @@ async def _run_worker(bot: discord.Client):
 # Lets go of every image that was waiting, as nothing is going to scan them
 async def _skip_images():
     try:
-        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading') AND file_hash IS NOT NULL")
-        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading')")
+        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading', 'checking') AND file_hash IS NOT NULL")
+        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading', 'checking')")
 
         for row in rows:
             await media.release_file(row[0])
@@ -360,20 +369,109 @@ async def _scan_next(bot: discord.Client) -> bool:
         elif phash is not None and scanner.can_read():
             next_status = "reading"
 
+    # Gemini is asked about every image in a message together, so wait until the rest have been scanned too
+    if next_status == "done" and is_image and phash is not None and not find_scam_image(file_hash, phash, dhash) and message_id not in _handled and gemini.is_enabled():
+        next_status = "checking"
+        scam = None
+
     await run_query("UPDATE media_history SET scan_status = %s WHERE event_uuid = %s", (next_status, event_uuid,))
 
-    if file_hash and next_status != "reading":
+    if file_hash and next_status not in ("reading", "checking"):
         await media.release_file(file_hash)
 
+    if scam:
+        await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
+
+    return True
+
+# Asks Gemini about messages that have had all of their images scanned, a few at a time
+async def _check_waiting(bot: discord.Client):
+    if len(_checking) >= 4:
+        return
+
+    # Images that couldn't be downloaded the first time are left out, as it could be over an hour until they are
+    rows = await fetch_rows("""
+        SELECT h.reference_id, h.guild_id, h.channel_id, h.user_id, MAX(h.is_review), MAX(h.is_backlog),
+            EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), MAX(h.is_offline)
+        FROM media_history h
+        WHERE h.scan_status = 'checking' AND NOT EXISTS (
+            SELECT 1 FROM media_history other
+            WHERE other.reference_id = h.reference_id AND other.scan_status IN ('pending', 'reading') AND NOT (other.status = 'pending' AND other.attempts > 0)
+        )
+        GROUP BY h.reference_id, h.guild_id, h.channel_id, h.user_id
+        ORDER BY MAX(h.timestamp) DESC
+        LIMIT 10
+    """)
+
+    for message_id, guild_id, channel_id, user_id, is_review, is_backlog, is_bot, is_offline in rows:
+        if message_id not in _checking and len(_checking) < 4:
+            _checking[message_id] = asyncio.create_task(_check_message(bot, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline))
+
+# Checks a message using Gemini & deals with whoever sent it if it's a scam
+async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, message_id: int, user_id: int, is_review: bool, is_backlog: bool, is_bot: bool, is_offline: bool):
+    try:
+        # More could be added by an edit in the meantime, so only finish the ones that are there now
+        rows = await fetch_rows("SELECT event_uuid, file_hash FROM media_history WHERE reference_id = %s AND scan_status = 'checking'", (message_id,))
+        scam = await _judge_message(message_id) if message_id not in _handled else None
+
+        for event_uuid, file_hash in rows:
+            await run_query("UPDATE media_history SET scan_status = 'done' WHERE event_uuid = %s", (event_uuid,))
+            await media.release_file(file_hash)
+
+        if scam:
+            await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
+    except Exception as e:
+        # It's still in the database, so it will be tried again
+        Logger.warning(f"Failed to check the images in a message (Message ID: {message_id}). Check log.", str(e) or type(e).__name__, task=True)
+        await asyncio.sleep(15)
+    finally:
+        _checking.pop(message_id, None)
+        _wake_event.set()
+
+# Decides if the images in a message are a scam from their text & what Gemini thinks, returning why or None if they aren't. Only the text is used if Gemini can't be asked
+async def _judge_message(message_id: int) -> dict | None:
+    scam = await _check_text(message_id)
+    rows = await fetch_rows("""
+        SELECT h.file_hash
+        FROM media_history h
+        JOIN image_scans s ON s.file_hash = h.file_hash
+        WHERE h.reference_id = %s AND h.status = 'done' AND h.scan_status IN ('checking', 'done') AND s.phash IS NOT NULL
+        GROUP BY h.file_hash
+        ORDER BY MIN(h.timestamp)
+        LIMIT 10
+    """, (message_id,))
+    result = await gemini.check_images([row[0] for row in rows], bool(scam))
+
+    # They might have had to be downloaded again
+    for row in rows:
+        await media.release_file(row[0])
+
+    if not result:
+        return scam
+
+    if not result.get("is_scam"):
+        if scam:
+            Logger.info(f"Images with text from known scams were left alone, as Gemini doesn't think they're one (Message ID: {message_id}). {result.get("description")}", task=True)
+        return None
+
+    return {
+        "reason": "Sent images that look like a scam.",
+        **(scam or {}),
+        "confidence": max(result.get("confidence"), (scam or {}).get("confidence", 0)),
+        "ai": result.get("description")
+    }
+
+# Deals with whoever sent a scam image, depending on when & why it was scanned
+async def _act(bot: discord.Client, scam: dict, guild_id: int, channel_id: int, message_id: int, user_id: int, is_review: bool, is_backlog: bool, is_bot: bool, is_offline: bool):
     guild = bot.get_guild(guild_id)
 
     # Nothing happens to whoever sent it if it was only being checked for someone else
-    if scam and guild and message_id not in _handled and not is_review:
+    if guild and message_id not in _handled and not is_review:
         # The bot probably couldn't read the channel for a reason, so only learn from what was sent there
         if is_backlog:
             _handled.append(message_id)
             _start_response(_learn_backlog(message_id))
-            return True
+            return
 
         member = guild.get_member(user_id)
         username = member.name if member else await fetch_username(bot, user_id)
@@ -382,12 +480,10 @@ async def _scan_next(bot: discord.Client) -> bool:
         if is_offline:
             _handled.append(message_id)
             _start_response(_ask_about_offline(guild, user_id, username, channel_id, message_id, scam))
-            return True
+            return
 
         # Carry on scanning in the meantime, as cleaning up takes a few seconds
         _start_response(respond(guild, user_id, username, {**scam, "messages": {message_id: channel_id}, "channel_id": channel_id}, bool(member) or not is_bot))
-
-    return True
 
 # Runs a response to a scam in the background, keeping hold of it until it's done
 def _start_response(coroutine):
@@ -412,6 +508,8 @@ async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, 
 
     if scam.get("phrases"):
         embed.add_field(name="Phrases", value=shorten("\n".join(scam.get("phrases")), 1024), inline=False)
+    if scam.get("ai"):
+        embed.add_field(name="AI", value=shorten(scam.get("ai"), 1024), inline=False)
 
     embed.add_field(name="Confidence", value=f"{scam.get("confidence")}%", inline=False)
     embed.add_field(name="Sent", value=discord.utils.format_dt(sent_at, "R"), inline=False)
@@ -423,7 +521,7 @@ async def _learn_backlog(message_id: int):
     try:
         # There could be a lot of others to get through before the rest of its images
         while True:
-            if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') LIMIT 1", (message_id,)):
+            if not scanner.is_enabled() or not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading', 'checking') LIMIT 1", (message_id,)):
                 break
             await asyncio.sleep(5)
 

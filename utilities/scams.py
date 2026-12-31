@@ -106,7 +106,7 @@ def score_text(text: str) -> tuple:
 async def learn_images(guild_id: int, user_id: int, message_id: int, name: str = "learnt from another compromised account") -> int:
     # They're usually already done by now, but the text in someone else's image might have to be read first
     for _ in range(60):
-        if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading') AND status IN ('pending', 'done') LIMIT 1", (message_id,)):
+        if not await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND scan_status IN ('pending', 'reading', 'checking') AND status IN ('pending', 'done') LIMIT 1", (message_id,)):
             break
         await asyncio.sleep(0.25)
 
