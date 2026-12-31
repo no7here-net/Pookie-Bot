@@ -274,6 +274,10 @@ async def retry_unsaved():
                 Logger.error("The database refused an event. It has been kept in \"logs/rejected_events.jsonl\". Check log.", str(e))
             saved += 1
 
+        # The database is still down, so there's nothing to remove
+        if not saved and _read_unsaved():
+            return
+
         # More could have been added in the meantime, so read it again & only remove what was just saved
         remaining = _read_unsaved()[saved:]
 
@@ -308,7 +312,9 @@ async def fetch_message(message_id: int) -> dict | None:
             LIMIT 1
         """, (message_id,))
     except Exception as e:
-        Logger.warning(f"Failed to fetch a saved message (Message ID: {message_id}). Check log.", str(e))
+        # Only worth logging once whilst the database is down
+        if not _has_unsaved:
+            Logger.warning(f"Failed to fetch a saved message (Message ID: {message_id}). Check log.", str(e))
         return None
 
     if not rows:
@@ -366,6 +372,12 @@ async def fetch_skipped_channels() -> dict:
 
     return {int(name.removeprefix("skipped_")): int(message_id) for name, message_id in rows}
 
+# Fetch everyone whose data was deleted, along with the message ID it was deleted up to
+async def fetch_deleted_users() -> dict:
+    rows = await fetch_rows("SELECT name, value FROM log_state WHERE LEFT(name, 8) = 'deleted_'")
+
+    return {int(name.removeprefix("deleted_")): int(message_id) for name, message_id in rows}
+
 # Fetch the ID & channel of every message someone has sent or edited since a certain time, besides any that were already deleted. Can also stop at a certain time
 async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.datetime, until: datetime.datetime = None) -> tuple:
     return await fetch_rows("""
@@ -387,13 +399,17 @@ async def update_deletion_counts(guild: discord.Guild, days: int = 1):
         Logger.warning(f"Failed to update how many messages moderators deleted in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e), task=True)
 
 # Permanently deletes everything saved about someone, besides moderation logs
-async def delete_user_logs(user_id: int) -> int:
+async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int:
     # The bot's side of their DMs is about them too
     rows = await fetch_rows("SELECT DISTINCT channel_id FROM message_logs WHERE user_id = %s AND guild_id IS NULL AND is_bot = FALSE", (user_id,))
+    channel_ids = {row[0] for row in rows} | ({dm_channel_id} if dm_channel_id else set())
     deleted = 0
 
-    for row in rows:
-        deleted += await run_query("DELETE FROM message_logs WHERE channel_id = %s AND guild_id IS NULL", (row[0],))
+    # Remember when, or catching up after a restart could save some of it again
+    await run_query("INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)", (f"deleted_{user_id}", str(discord.utils.time_snowflake(discord.utils.utcnow())),))
+
+    for channel_id in channel_ids:
+        deleted += await run_query("DELETE FROM message_logs WHERE channel_id = %s AND guild_id IS NULL", (channel_id,))
 
     for table in ("message_logs", "vc_logs", "vc_sessions", "reaction_logs", "poll_logs", "command_logs", "status_sessions", "activity_sessions", "typing_logs"):
         deleted += await run_query(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))

@@ -179,7 +179,7 @@ class Logs(commands.Cog):
         embed = Embeds.success(f"{count} file(s) are being removed from Backblaze, and will be refused if they're posted again. The message itself hasn't been deleted from Discord.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
-    @logs_group.command(name="delete_user", description="Permanently delete everything logged about someone, besides moderation logs.")
+    @logs_group.command(name="delete_user", description="Permanently delete everything logged about someone, besides moderation & server logs.")
     @app_commands.describe(user="Whose data to delete.", confirm="This can't be undone.")
     async def delete_user(self, interaction: discord.Interaction, user: discord.User, confirm: bool):
         # Prevent Discord timing out
@@ -190,7 +190,16 @@ class Logs(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        deleted = await logs.delete_user_logs(user.id) + await media.delete_user_media(user.id)
+        channel_id = None
+
+        # The bot could have sent them something without them ever replying. This only finds the channel, it doesn't send anything
+        try:
+            if not user.bot:
+                channel_id = (user.dm_channel or await user.create_dm()).id
+        except Exception as e:
+            Logger.warning(f"Failed to find the DMs with \"{user.name}\" (ID: {user.id}), so anything sent to them might not be deleted. Check log.", str(e))
+
+        deleted = await logs.delete_user_logs(user.id, channel_id) + await media.delete_user_media(user.id)
 
         # Remove them from wrapped too
         await clear_cache()
@@ -871,6 +880,10 @@ class Logs(commands.Cog):
     async def banner_checker(self):
         try:
             for member in self._get_tracked_members():
+                # The next check covers everyone again, so there's no need to try every one of them whilst the database is down
+                if logs.count_unsaved():
+                    return
+
                 # Give up on just this one if it fails
                 try:
                     await self._check_banner(member)
@@ -1273,8 +1286,10 @@ class Logs(commands.Cog):
 
             try:
                 skipped = await logs.fetch_skipped_channels()
+                deleted_users = await logs.fetch_deleted_users()
             except Exception as e:
                 skipped = {}
+                deleted_users = {}
                 Logger.warning("Failed to fetch channels that were skipped before. They will be tried again next time the bot connects. Check log.", str(e))
 
             result = await self._get_channels(after.id, skipped)
@@ -1283,6 +1298,10 @@ class Logs(commands.Cog):
             for channel in result.get("channels"):
                 try:
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
+                        # Don't bring back anything from before someone's data was deleted
+                        if message.id < deleted_users.get(message.author.id, 0):
+                            continue
+
                         # Anything sent since this started is treated as normal
                         if await self._log_message(message, is_offline=message.created_at < started_at):
                             count += 1
@@ -1304,6 +1323,7 @@ class Logs(commands.Cog):
     # Saves every message sent in a channel & its threads whilst the bot couldn't read it, returning how many were new
     async def _catch_up_skipped(self, channel: discord.abc.GuildChannel, message_id: int) -> int:
         started_at = discord.utils.utcnow()
+        deleted_users = await logs.fetch_deleted_users()
         count = 0
 
         # Forums only have posts, which are the same as threads to Discord
@@ -1320,6 +1340,10 @@ class Logs(commands.Cog):
 
             try:
                 async for message in current.history(limit=None, after=discord.Object(id=message_id), oldest_first=True):
+                    # Don't bring back anything from before someone's data was deleted
+                    if message.id < deleted_users.get(message.author.id, 0):
+                        continue
+
                     # Anything sent since this started is treated as normal
                     if await self._log_message(message, message.created_at < started_at):
                         count += 1
