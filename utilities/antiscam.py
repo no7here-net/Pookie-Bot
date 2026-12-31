@@ -351,7 +351,9 @@ async def _scan_next(bot: discord.Client) -> bool:
         return False
 
     event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot, is_offline = rows[0]
-    is_image = status == "done" and (content_type or "").startswith("image/") and scanner.can_scan(size)
+    is_image = status == "done" and (content_type or "").startswith("image/")
+    is_too_large = is_image and not scanner.can_scan(size)
+    is_image = is_image and not is_too_large
     next_status = "done" if file_hash else "skipped"
     scam = None
     result = { "success": True }
@@ -367,6 +369,7 @@ async def _scan_next(bot: discord.Client) -> bool:
             result = await _scan_file(file_hash)
             phash = result.get("phash")
             dhash = result.get("dhash")
+            is_too_large = bool(result.get("is_too_large"))
     except Exception as e:
         result = {
             "success": False,
@@ -419,6 +422,11 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     if scam:
         await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
+    elif is_too_large and not is_review and not is_backlog and message_id not in _handled:
+        # Someone could make one larger on purpose, so leave it for a moderator to look at
+        embed = Embeds.warning(f"<@{user_id}> sent an image in <#{channel_id}> that's too large to check for scams.")
+        embed.set_footer(text=f"User ID: {user_id} | Message ID: {message_id}")
+        post_log("moderation", embed, guild_id, view=interactions.create_media_view("message", message_id))
 
     return True
 
