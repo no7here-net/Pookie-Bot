@@ -106,10 +106,12 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
             async with conn.cursor() as cur:
                 last_id = 0
 
-                # Read messages a few thousand at a time, as a whole year could fill the memory
+                # Read messages a few thousand at a time, as a whole year could fill the memory. Uses what each one says now, in case something was edited out
                 while True:
                     await cur.execute("""
-                        SELECT m.event_id, m.message_id, m.channel_id, m.user_id, m.content, m.timestamp, m.is_forward, reply.user_id,
+                        SELECT m.event_id, m.message_id, m.channel_id, m.user_id,
+                            COALESCE((SELECT edited.content FROM message_logs edited WHERE edited.message_id = m.message_id AND edited.action = 'edit' ORDER BY edited.timestamp DESC LIMIT 1), m.content),
+                            m.timestamp, m.is_forward, reply.user_id,
                             EXISTS (SELECT 1 FROM message_logs deleted WHERE deleted.message_id = m.message_id AND deleted.action = 'delete')
                         FROM message_logs m
                         LEFT JOIN message_logs reply ON reply.message_id = m.reply_to_id AND reply.action = 'create' AND reply.is_bot = FALSE
