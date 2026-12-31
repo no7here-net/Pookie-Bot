@@ -115,7 +115,7 @@ async def check_host() -> dict:
 # PERMISSION CHECKER
 # ==================
 
-# Check if whoever used something is quarantined, as bot admins & anyone with a permission of their own could otherwise carry on
+# Check if whoever used something is quarantined, as being a bot admin comes from the config so they could otherwise carry on
 async def is_locked_out(interaction: discord.Interaction) -> bool:
     if not interaction.guild:
         return False

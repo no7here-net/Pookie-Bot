@@ -27,7 +27,7 @@ import discord
 
 from typing import Literal
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 from utilities.antiscam import check_edit, check_message, respond, review_message, start, stop
 from utilities.embeds import Embeds
@@ -36,7 +36,7 @@ from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, get_message_id, is_admin, is_server_admin
 from utilities.interactions import OfflineButton, ReportButton, ReviewButton
 from utilities.logs import fetch_original, get_guild_id, get_message_data, is_log_channel
-from utilities.quarantine import quarantine_list, quarantine_user, release_user, renew_timeouts
+from utilities.quarantine import quarantine_list, quarantine_user, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.reports import ask_report
 from utilities.posts import shorten
@@ -55,9 +55,6 @@ class Moderation(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
-        # Starts keeping quarantined accounts timed out when cog starts
-        self.timeout_renewer.start()
-
     # Starts scanning images when cog starts
     async def cog_load(self):
         # Keeps the buttons on old reports working after a restart
@@ -65,7 +62,6 @@ class Moderation(commands.Cog):
         await start(self.bot)
 
     async def cog_unload(self):
-        self.timeout_renewer.cancel()
         await stop()
 
     @app_commands.command(name="echo", description="Echoes a message as Pookie Bot.")
@@ -247,23 +243,6 @@ class Moderation(commands.Cog):
         lines.append(f"\n{sum(entry[2] for entry in entries)} image(s) and {count_phrases()} phrase(s) in total.")
         embed = Embeds.info("\n".join(lines))
         await interaction.followup.send(embed=embed, ephemeral=True)
-
-    # Run every hour, as Discord doesn't allow timeouts to last forever
-    @tasks.loop(hours=1)
-    async def timeout_renewer(self):
-        try:
-            for server_config in config.get("servers") or []:
-                guild = self.bot.get_guild(server_config.get("guild_id"))
-
-                if guild and not guild.unavailable:
-                    await renew_timeouts(guild)
-        except Exception as e:
-            Logger.warning("A critical error occurred whilst renewing timeouts, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
-
-    # Ensure bot & cache is ready first before task starts
-    @timeout_renewer.before_loop
-    async def before_timeout_renewer(self):
-        await self.bot.wait_until_ready()
 
     # =========
     # ANTI-SCAM
