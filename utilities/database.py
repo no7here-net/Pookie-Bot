@@ -79,8 +79,12 @@ async def init_db():
             no_password_warning()
 
         try:
-            async with setup_conn.cursor() as cur:
-                await cur.execute(f"CREATE DATABASE IF NOT EXISTS {db_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+            # It nearly always exists already, so don't warn about it
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message=".*database exists.*")
+
+                async with setup_conn.cursor() as cur:
+                    await cur.execute(f"CREATE DATABASE IF NOT EXISTS {db_name} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
         except aiomysql.OperationalError as e:
             # The bot might not be allowed to create databases, which only matters if it doesn't exist. Connecting to it below fails if so
             Logger.warning("Failed to create the MariaDB database. Trying to use it anyway, in case it already exists. Check log.", str(e))
