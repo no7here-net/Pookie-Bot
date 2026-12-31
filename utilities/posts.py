@@ -20,8 +20,10 @@
 # - Queueing, as Discord limits how fast messages can be sent
 # - Everything that goes through Logger
 
+import aiohttp
 import discord
 import asyncio
+import io
 
 from collections import deque
 
@@ -114,6 +116,7 @@ def shorten(text: str, length: int) -> str:
 async def _send_posts(bot: discord.Client, channel_id: int):
     await bot.wait_until_ready()
     waiting = _waiting[channel_id]
+    attempts = 0
 
     while waiting:
         # Combine up to 10 embeds or 6000 characters into one message, as that's Discord's limit
@@ -142,9 +145,25 @@ async def _send_posts(bot: discord.Client, channel_id: int):
 
             _failed_channels.discard(channel_id)
         except Exception as e:
-            if channel_id not in _failed_channels:
-                _failed_channels.add(channel_id)
+            is_logged = channel_id in _failed_channels
+            _failed_channels.add(channel_id)
+
+            # Discord could be having problems with just these, so only try again for about 5 minutes
+            if isinstance(e, discord.DiscordServerError):
+                attempts += 1
+
+            # Nothing is wrong with the channel if Discord can't be reached, so keep them & try again in a moment
+            if isinstance(e, (discord.DiscordServerError, aiohttp.ClientError, OSError)) and attempts < 30:
+                if not is_logged:
+                    Logger.warning(f"Failed to post to log channel (ID: {channel_id}), as Discord couldn't be reached. It will be tried again. Check log.", str(e) or type(e).__name__, post=False)
+
+                await asyncio.sleep(10)
+                continue
+
+            if not is_logged:
                 Logger.warning(f"Failed to post to log channel (ID: {channel_id}). Everything is still being saved to the database. Check log.", str(e), post=False)
+
+        attempts = 0
 
         # Only removed once they're sent, so shutting down waits for them
         for post in posts:
@@ -153,7 +172,13 @@ async def _send_posts(bot: discord.Client, channel_id: int):
 
 # Sends several posts as one message
 async def _send(channel: discord.abc.Messageable, posts: list):
-    await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=posts[0][2], allowed_mentions=discord.AllowedMentions.none(), silent=True)
+    file = posts[0][2]
+
+    # Files can only be sent once, so use a copy in case it has to be tried again
+    if file:
+        file = discord.File(io.BytesIO(file.fp.getvalue()), filename=file.filename)
+
+    await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=file, allowed_mentions=discord.AllowedMentions.none(), silent=True)
 
 # Sends posts one at a time, so only the ones that Discord refuses are lost
 async def _send_separately(channel: discord.abc.Messageable, posts: list):
