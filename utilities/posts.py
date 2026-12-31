@@ -24,6 +24,7 @@ import aiohttp
 import discord
 import asyncio
 import io
+import time
 
 from collections import deque
 
@@ -116,7 +117,7 @@ def shorten(text: str, length: int) -> str:
 async def _send_posts(bot: discord.Client, channel_id: int):
     await bot.wait_until_ready()
     waiting = _waiting[channel_id]
-    attempts = 0
+    failing_since = None
 
     while waiting:
         # Combine up to 10 embeds or 6000 characters into one message, as that's Discord's limit
@@ -141,7 +142,7 @@ async def _send_posts(bot: discord.Client, channel_id: int):
                 # Discord refuses the whole message if there's something wrong with one of them
                 if e.status != 400 or len(posts) == 1:
                     raise
-                await _send_separately(channel, posts)
+                await _send_separately(channel, posts, waiting)
 
             _failed_channels.discard(channel_id)
         except Exception as e:
@@ -150,10 +151,10 @@ async def _send_posts(bot: discord.Client, channel_id: int):
 
             # Discord could be having problems with just these, so only try again for about 5 minutes
             if isinstance(e, discord.DiscordServerError):
-                attempts += 1
+                failing_since = failing_since or time.monotonic()
 
             # Nothing is wrong with the channel if Discord can't be reached, so keep them & try again in a moment
-            if isinstance(e, (discord.DiscordServerError, aiohttp.ClientError, OSError)) and attempts < 30:
+            if isinstance(e, (discord.DiscordServerError, aiohttp.ClientError, OSError)) and time.monotonic() - (failing_since or time.monotonic()) < 300:
                 if not is_logged:
                     Logger.warning(f"Failed to post to log channel (ID: {channel_id}), as Discord couldn't be reached. It will be tried again. Check log.", str(e) or type(e).__name__, post=False)
 
@@ -163,7 +164,7 @@ async def _send_posts(bot: discord.Client, channel_id: int):
             if not is_logged:
                 Logger.warning(f"Failed to post to log channel (ID: {channel_id}). Everything is still being saved to the database. Check log.", str(e), post=False)
 
-        attempts = 0
+        failing_since = None
 
         # Only removed once they're sent, so shutting down waits for them
         for post in posts:
@@ -181,7 +182,7 @@ async def _send(channel: discord.abc.Messageable, posts: list):
     await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=file, allowed_mentions=discord.AllowedMentions.none(), silent=True)
 
 # Sends posts one at a time, so only the ones that Discord refuses are lost
-async def _send_separately(channel: discord.abc.Messageable, posts: list):
+async def _send_separately(channel: discord.abc.Messageable, posts: list, waiting: deque):
     for post in posts:
         try:
             await _send(channel, [post])
@@ -190,6 +191,10 @@ async def _send_separately(channel: discord.abc.Messageable, posts: list):
             if e.status != 400:
                 raise
             Logger.warning(f"Discord refused a log for channel (ID: {channel.id}). It's still saved in the database. Check log.", str(e), post=False)
+
+        # Removed straight away, or it would be sent again if a later one has to be tried again
+        if waiting and waiting[0] is post:
+            waiting.popleft()
 
 # Posts an entry from Logger
 def _post_log_entry(label: str, message: str, output: str | None):
