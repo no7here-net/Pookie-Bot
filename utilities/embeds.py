@@ -17,7 +17,7 @@
 # ========================================================================
 
 # Where the 4 types of embeds are defined
-# Uses emojis and colours fetched by helpers.py
+# Uses emojis and colours fetched by config.py
 
 import discord
 

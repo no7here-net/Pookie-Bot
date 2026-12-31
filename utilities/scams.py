@@ -189,6 +189,7 @@ def _is_match(file_hash: str, phash: int | None, dhash: int | None, known_file_h
 
     return (phash ^ known_phash).bit_count() <= limit and (dhash ^ known_dhash).bit_count() <= limit
 
+# Reads the images & phrases in known_scams.json, or nothing if there isn't one
 def _read_known_scams() -> tuple:
     if not os.path.exists("known_scams.json"):
         return [], []

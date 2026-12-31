@@ -16,6 +16,11 @@
 
 # ========================================================================
 
+# Starts & stops the bot
+# - Loads every module that's enabled in config.json
+# - Syncs commands & handles their errors
+# - Shuts everything down in the right order
+
 import discord
 import traceback
 import signal
@@ -187,6 +192,7 @@ class PookieBot(commands.Bot):
             Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error in the command \"{cmd_name}\". Check log.", str(error))
             await self._send_error_embed(interaction, "An unexpected error occurred.")
 
+    # Log the first connection, as this can run several times
     async def on_ready(self):
         if not self._login_logged:
             self._login_logged = True

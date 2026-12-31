@@ -17,9 +17,9 @@
 # ========================================================================
 
 # Handles spotting compromised accounts & cleaning up after them
-# - Comparing messages to what else someone has just sent
+# - Comparing messages to what else someone has just sent or edited
 # - Scanning images, comparing them to known scams, reading the text in them & asking Gemini about the rest
-# - Quarantining the account & deleting what it sent
+# - Quarantining the account, deleting what it sent & telling everyone
 
 import asyncio
 import datetime
@@ -53,9 +53,13 @@ _asked = deque(maxlen=1000)
 # Messages that have been dealt with, as each one can have several scam images in it
 _handled = deque(maxlen=1000)
 
-# Task that scans images & what wakes it up, along with any responses it has started
+# Task that scans images
 _worker = None
+
+# Wakes the task up when there is something to scan
 _wake_event = asyncio.Event()
+
+# Responses to scams that are still running
 _responses = set()
 
 # Messages that Gemini is being asked about, along with the task for each one
@@ -101,10 +105,10 @@ async def finish_responding():
             break
         await asyncio.sleep(0.2)
 
-# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam, how likely that is & which messages with attachments gave it away, or None if it doesn't
+# Compares a message to what else the same person has just sent, returning why it looks like a scam or None if it doesn't
 def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
-    cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
+    cutoff = discord.utils.utcnow() - _get_clean_up_time()
 
     while _recent and _get_sent_at(_recent[0]) < cutoff:
         _recent.popleft()
@@ -165,7 +169,7 @@ def check_message(message: discord.Message) -> dict | None:
 
     return None
 
-# Compares a message to what else the same person has sent after it was edited, the same as if it had only just been sent. The original is what it said to begin with
+# Checks a message again after it was edited. The original is what it said to begin with
 def check_edit(message: discord.Message, original: dict | None) -> dict | None:
     for other in [other for other in _recent if other.id == message.id]:
         _recent.remove(other)
@@ -199,7 +203,7 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or bool(await _judge_message(message_id))
     }
 
-# Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from. Webhooks & apps that aren't in the server can't be quarantined, so only their messages are dealt with
+# Quarantines a compromised account & deletes everything it sent recently. Webhooks & apps that aren't in the server only have their messages deleted
 async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True):
     reason = scam.get("reason")
     messages = scam.get("messages")
@@ -294,7 +298,7 @@ async def _run_worker(bot: discord.Client):
 
             if not _error_logged:
                 _error_logged = True
-                Logger.warning("Failed to scan an image. It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+                Logger.warning("Failed to check for images to scan. It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
 
         if not found:
             try:
@@ -313,7 +317,7 @@ async def _skip_images():
     except Exception as e:
         Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
 
-# Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
+# Scans the newest image that's waiting, returning whether there was one. Text is only read once everything has been compared to known scams, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
         SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
@@ -330,31 +334,43 @@ async def _scan_next(bot: discord.Client) -> bool:
         return False
 
     event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot, is_offline = rows[0]
-    is_image = status == "done" and (content_type or "").startswith("image/") and size <= scanner.MAX_FILE_SIZE
+    is_image = status == "done" and (content_type or "").startswith("image/") and scanner.can_scan(size)
     next_status = "done" if file_hash else "skipped"
     scam = None
+    result = { "success": True }
 
     try:
         if scan_status == "reading":
             # There's no need to read the rest of a message once it has been dealt with
             if is_image and not is_read and scanner.can_read() and message_id not in _handled:
-                await _read_file(file_hash)
+                result = await _read_file(file_hash)
 
         # The exact same file doesn't have to be opened, and neither does anything that was scanned before
         elif is_image and not is_scanned and not find_scam_image(file_hash):
-            phash, dhash = await _scan_file(file_hash)
-
-        _failures.pop(file_hash, None)
+            result = await _scan_file(file_hash)
+            phash = result.get("phash")
+            dhash = result.get("dhash")
     except Exception as e:
+        result = {
+            "success": False,
+            "error": str(e) or type(e).__name__
+        }
+
+    if result.get("success"):
+        _failures.pop(file_hash, None)
+    else:
         _failures[file_hash] = _failures.get(file_hash, 0) + 1
 
-        if _failures[file_hash] < 3:
-            raise
+        # Try again in a moment, only logging the first time
+        if _failures.get(file_hash) < 3:
+            if _failures.get(file_hash) == 1:
+                Logger.warning(f"Failed to scan an image from a message (ID: {message_id}). It will be tried again. Check log.", result.get("error"), task=True)
+            return False
 
         # Give up, as it would be kept in the cache forever
         _failures.pop(file_hash)
         next_status = "failed"
-        Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", str(e) or type(e).__name__, task=True)
+        Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
     if next_status == "done" and scan_status == "reading":
         scam = await _check_text(message_id)
@@ -428,9 +444,11 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
         _checking.pop(message_id, None)
         _wake_event.set()
 
-# Decides if the images in a message are a scam from their text & what Gemini thinks, returning why or None if they aren't. Only the text is used if Gemini can't be asked
+# Decides if the images in a message are a scam using Gemini, or only their text if it can't be asked
 async def _judge_message(message_id: int) -> dict | None:
     scam = await _check_text(message_id)
+
+    # Fetch every image in the message that could be opened
     rows = await fetch_rows("""
         SELECT h.file_hash
         FROM media_history h
@@ -446,9 +464,11 @@ async def _judge_message(message_id: int) -> dict | None:
     for row in rows:
         await media.release_file(row[0])
 
+    # Gemini couldn't be used, so go by the text
     if not result:
         return scam
 
+    # Gemini has the final say
     if not result.get("is_scam"):
         if scam:
             Logger.info(f"Images with text from known scams were left alone, as Gemini doesn't think they're one (Message ID: {message_id}). {result.get("description")}", task=True)
@@ -494,7 +514,7 @@ def _start_response(coroutine):
 # Asks what to do about a scam that was sent whilst the bot was offline
 async def _ask_about_offline(guild: discord.Guild, user_id: int, username: str, channel_id: int, message_id: int, scam: dict):
     sent_at = discord.utils.snowflake_time(message_id)
-    window = datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
+    window = _get_clean_up_time()
 
     # Quarantining them deletes everything else they sent around the same time, so once is enough
     if any(other_id == (guild.id, user_id) and abs(sent_at - other_sent_at) <= window for other_id, other_sent_at in _asked):
@@ -533,20 +553,38 @@ async def _learn_backlog(message_id: int):
     if learnt:
         Logger.info(f"Learnt {learnt} new scam image(s) from an older message (Message ID: {message_id}).", task=True)
 
-# Scans a file & saves what it looks like, returning nothing for both if it isn't an image that can be opened
-async def _scan_file(file_hash: str) -> tuple:
-    result = await scanner.scan(await media.fetch_file(file_hash))
-    phash = result.get("phash")
-    dhash = result.get("dhash")
-    await run_query("INSERT INTO image_scans (file_hash, phash, dhash, scanned_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE file_hash = file_hash", (file_hash, phash, dhash, utc_now(),))
+# Scans a file & saves what it looks like. Both hashes are empty if it isn't an image that can be opened
+async def _scan_file(file_hash: str) -> dict:
+    result = await media.fetch_file(file_hash)
 
-    return phash, dhash
+    if not result.get("success"):
+        return result
+
+    result = await scanner.scan(result.get("path"))
+
+    if not result.get("success"):
+        return result
+
+    await run_query("INSERT INTO image_scans (file_hash, phash, dhash, scanned_at) VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE file_hash = file_hash", (file_hash, result.get("phash"), result.get("dhash"), utc_now(),))
+
+    return result
 
 # Reads the text in a file, only saving it if there's something suspicious in it
-async def _read_file(file_hash: str):
-    text = await scanner.read_text(await media.fetch_file(file_hash))
-    score, _ = score_text(text)
-    await run_query("UPDATE image_scans SET text = %s, is_read = TRUE WHERE file_hash = %s", (text if score else None, file_hash,))
+async def _read_file(file_hash: str) -> dict:
+    result = await media.fetch_file(file_hash)
+
+    if not result.get("success"):
+        return result
+
+    result = await scanner.read_text(result.get("path"))
+
+    if not result.get("success"):
+        return result
+
+    score, _ = score_text(result.get("text"))
+    await run_query("UPDATE image_scans SET text = %s, is_read = TRUE WHERE file_hash = %s", (result.get("text") if score else None, file_hash,))
+
+    return result
 
 # Adds up the text from every image in a message, returning why it looks like a scam & how likely that is, or None if it doesn't
 async def _check_text(message_id: int) -> dict | None:
@@ -564,6 +602,10 @@ async def _check_text(message_id: int) -> dict | None:
         "confidence": min(round(70 + 25 * (score - limit) / limit), 95),
         "phrases": phrases
     }
+
+# Fetch how far back messages are deleted from
+def _get_clean_up_time() -> datetime.timedelta:
+    return datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
 
 # Fetch how many points text needs to count as a scam
 def _get_text_limit() -> int:
@@ -592,7 +634,7 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         Logger.warning(f"\"{member.name}\" (ID: {user_id}) could not be sent a DM about being quarantined. Check log.", str(e))
         return False
 
-# Tells everyone else that someone was quarantined in the channel they gave themselves away in, or general if it was several of them. Returns whether it could be sent
+# Tells everyone else that someone was quarantined, using general if it wasn't because of one channel. Returns whether it could be sent
 async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None) -> bool:
     channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
 
@@ -681,7 +723,7 @@ def _get_fingerprint(message: discord.Message) -> tuple:
 def _is_same_file(messages: list) -> bool:
     return len({tuple(attachment.size for attachment in message.attachments) for message in messages}) == 1
 
-# Deletes everything an account has sent recently, including anything that arrives whilst doing so. Also deletes anything from around when the scam was sent, if that was a while ago
+# Deletes everything an account has sent recently & around when the scam was sent, including anything that arrives whilst doing so
 async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.datetime = None) -> dict:
     recent = _get_recent(guild.id, user_id)
     extra = _responding[(guild.id, user_id)]
@@ -697,7 +739,7 @@ async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.dateti
 
     try:
         # Anything from before the bot last restarted is only in the database
-        window = datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
+        window = _get_clean_up_time()
         messages.update(await fetch_recent_messages(guild.id, user_id, utc_now() - window))
 
         if sent_at:

@@ -29,7 +29,6 @@
 # Event log tables store every timestamp as UTC in DATETIME columns, so nothing is lost or repeated when the clocks change
 
 import aiomysql
-import contextlib
 import warnings
 import uuid
 import os
@@ -41,6 +40,7 @@ from utilities.output import Logger
 # Global connection pool so other modules can access it
 conn_pool = None
 
+# Connects to the database, creating it & any missing tables
 async def init_db():
     global conn_pool
 
@@ -449,8 +449,10 @@ async def _upgrade_tables(cur):
     finally:
         # Restored as this connection goes back into the pool, and the other tables rely on the server's own time zone
         # Whatever went wrong above is more useful than this failing because of it
-        with contextlib.suppress(Exception):
+        try:
             await cur.execute("SET time_zone = @@GLOBAL.time_zone")
+        except Exception:
+            pass
 
 # Fetch every row for a query, leaving the caller to handle failures
 async def fetch_rows(query: str, params: tuple = ()) -> tuple:

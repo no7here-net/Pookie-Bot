@@ -16,17 +16,15 @@
 
 # ========================================================================
 
-# Handles running the image scanner
-# - Building it whenever its code has changed
-# - Downloading what it needs for reading text
-# - Starting it, along with again if it ever stops
-# - Passing images to it & checking what comes back
+# Handles the image scanner
+# - Builds it from scanner/ when the code changes
+# - Downloads the models it needs for reading text
+# - Starts it & sends images to it
 
-# The scanner is a separate program, as opening an image that anyone could have sent shouldn't happen next to the bot's tokens. Its code is in scanner/
+# It's a separate program so opening an image that anyone could have sent doesn't happen next to the bot's tokens
 
 import aiohttp
 import asyncio
-import contextlib
 import hashlib
 import json
 import os
@@ -35,221 +33,241 @@ import shutil
 import signal
 import time
 
-from collections import deque
-
+from utilities.config import config
 from utilities.helpers import format_duration
 from utilities.output import Logger
 
-# The largest file the scanner accepts
-MAX_FILE_SIZE = 20 * 1024 * 1024
+# Prevents two images being sent at the same time, as the scanner can only do one at once
+_scanner_lock = asyncio.Lock()
 
-# Where it ends up once it's built
-_PROGRAM = os.path.abspath("scanner/target/release/scanner")
-
-# What it needs for reading text, along with the SHA-256 hash of each one so nothing else can be used in their place
-_MODELS_FOLDER = os.path.abspath("scanner/target/models")
-_MODELS_URL = "https://ocrs-models.s3-accelerate.amazonaws.com"
-_MODELS = {
-    "text-detection.onnx": "a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe",
-    "text-recognition.onnx": "86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5"
-}
-
+# The scanner that's currently running
 _process = None
 
-# What the scanner last said went wrong & the task reading it
-_errors = deque(maxlen=5)
-_error_reader = None
+# Last few errors from the scanner & the task reading them
+_errors = []
+_error_task = None
 
-_is_enabled = False
-_can_read = False
+# Whether images can be scanned
+_enabled = False
 
-# The scanner does one image at a time
-_lock = asyncio.Lock()
+# Paths to the models for reading text, empty if they couldn't be downloaded
+_models = []
 
-# Raised when the scanner stops, takes too long or replies with something that doesn't make sense
-class ScannerError(Exception):
-    pass
-
-# Check if images can be scanned, or will be once it's ready
+# Check if images can be scanned, or will be once it's built
 def is_enabled() -> bool:
-    return _is_enabled
+    return _enabled
 
-# Check if it can also read the text in images
+# Check if the scanner can read text too
 def can_read() -> bool:
-    return _is_enabled and _can_read
+    return _enabled and bool(_models)
 
-# Builds & starts the scanner, returning whether it worked. Images are kept for it in the meantime, as building it can take a few minutes
+# Check if an image is small enough to scan. Has to match the limit in scanner/src/main.rs
+def can_scan(size: int) -> bool:
+    return size <= 20 * 1024 * 1024
+
+# Builds & starts the scanner
 async def start() -> bool:
-    global _is_enabled, _can_read
+    global _enabled, _models
 
-    _is_enabled = True
+    # Set before building as it can take a few minutes, so images are kept until it's ready
+    _enabled = True
 
     try:
-        await _build()
-        _can_read = await _download_models()
+        result = await _build()
 
-        async with _lock:
-            await _launch()
+        if result.get("success"):
+            _models = await _download_models()
+
+            async with _scanner_lock:
+                result = await _launch()
     except Exception as e:
-        _is_enabled = False
-        Logger.warning("The image scanner failed to start. Images won't be scanned. Check log.", str(e) or type(e).__name__)
+        result = {
+            "success": False,
+            "error": str(e) or type(e).__name__
+        }
 
-    return _is_enabled
+    if not result.get("success"):
+        _enabled = False
+        Logger.warning("The image scanner failed to start. Images won't be scanned. Check log.", result.get("error"))
 
+    return _enabled
+
+# Stops the scanner when the bot shuts down
 async def stop():
-    global _is_enabled
+    global _enabled
 
-    _is_enabled = False
+    _enabled = False
     await _kill()
 
-# Scans an image, returning what it looks like or why it couldn't be opened
+# Finds out what an image looks like. Both hashes are empty if it can't be opened
 async def scan(path: str) -> dict:
-    reply = await _request(b"l", path)
+    # "l" means look
+    result = await _send_image(b"l", path, 15)
 
+    if not result.get("success"):
+        return result
+
+    reply = result.get("reply")
+
+    # The scanner is working, there's just something wrong with the image
     if reply.get("error"):
         return {
+            "success": True,
+            "phash": None,
+            "dhash": None
+        }
+
+    phash = str(reply.get("phash"))
+    dhash = str(reply.get("dhash"))
+
+    # Both should always be 16 HEX characters
+    if not re.fullmatch(r"[0-9a-f]{16}", phash) or not re.fullmatch(r"[0-9a-f]{16}", dhash):
+        return {
             "success": False,
-            "error": str(reply.get("error"))[:200]
+            "error": "The scanner's reply didn't make sense."
         }
 
     return {
         "success": True,
-        "phash": _parse_hash(reply.get("phash")),
-        "dhash": _parse_hash(reply.get("dhash"))
+        "phash": int(phash, 16),
+        "dhash": int(dhash, 16)
     }
 
-# Reads the text in an image, which is empty if there isn't any or it couldn't be opened
-async def read_text(path: str) -> str:
-    return str((await _request(b"t", path)).get("text") or "")
+# Reads the text in an image. Text is empty if there isn't any or it can't be opened
+async def read_text(path: str) -> dict:
+    # "t" means text, this usually takes about a second but can be a lot slower on a busy server
+    result = await _send_image(b"t", path, 60)
+
+    if not result.get("success"):
+        return result
+
+    return {
+        "success": True,
+        "text": str(result.get("reply").get("text") or "")
+    }
 
 # ================
 # INTERNAL HELPERS
 # ================
 
-# Sends an image to the scanner along with what to do with it, returning its reply
-async def _request(action: bytes, path: str) -> dict:
-    # Nothing is wrong with the scanner if this fails, so there's no reason to start a new one
-    file = await asyncio.to_thread(_read, path)
+# Fetch the path to the scanner once it's built
+def _get_scanner_path() -> str:
+    return os.path.abspath("scanner/target/release/scanner")
 
-    async with _lock:
-        try:
-            if not _process or _process.returncode is not None:
-                await _launch()
+# Fetch the path to Rust's build tool, or None if it isn't installed
+def _get_cargo_path() -> str | None:
+    # Services don't check the folder that Rust is usually installed in, so check it too
+    return shutil.which("cargo") or shutil.which(os.path.expanduser("~/.cargo/bin/cargo"))
 
-            # Reading text usually takes about a second, but it could be a lot longer on a busy server
-            async with asyncio.timeout(60 if action == b"t" else 15):
-                _process.stdin.write(action + len(file).to_bytes(4, "big") + file)
-                await _process.stdin.drain()
-                return await _read_reply()
-        except BaseException as e:
-            # It might have said why it stopped
-            error = await _read_error() if isinstance(e, OSError) and not isinstance(e, TimeoutError) else ""
-
-            # It could be stuck or halfway through a reply, so start again with a new one next time
-            await _kill()
-
-            if isinstance(e, TimeoutError):
-                raise ScannerError("The scanner took too long.") from None
-            if isinstance(e, OSError):
-                raise ScannerError(f"The scanner stopped unexpectedly ({str(e) or type(e).__name__}). {error}".strip()) from None
-            raise
-
-# Builds the scanner, which is nearly instant if nothing has changed
-async def _build():
-    cargo = _find_cargo()
-    is_built = os.access(_PROGRAM, os.X_OK)
+# Builds the scanner, which is almost instant if nothing has changed
+async def _build() -> dict:
+    built = os.access(_get_scanner_path(), os.X_OK)
+    cargo = _get_cargo_path()
 
     if not cargo:
-        # It could have been built somewhere else
-        if is_built:
-            return
-        raise ScannerError("Rust isn't installed, so the scanner can't be built.")
+        # It might have been built on another machine
+        if built:
+            return { "success": True }
 
-    if not is_built:
+        return {
+            "success": False,
+            "error": "Rust isn't installed, so the scanner can't be built."
+        }
+
+    if not built:
         Logger.info("Building the image scanner for the first time. This can take a few minutes.")
 
-    started_at = time.monotonic()
+    start_time = time.monotonic()
 
-    # Building runs code from the packages it uses, so only pass on what it needs. It also has to give way to everything else on the server
+    # Only pass on what it needs, so the packages it's built with can't see the bot's tokens
+    env = {key: os.environ.get(key) for key in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME") if os.environ.get(key)}
+
+    # Run with nice so it doesn't slow down everything else on the server
     process = await asyncio.create_subprocess_exec(
         "nice", cargo, "build", "--locked", "--release",
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
         cwd="scanner",
-        env={key: os.environ[key] for key in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME") if key in os.environ},
+        env=env,
         start_new_session=True
     )
 
     try:
-        async with asyncio.timeout(1800):
-            output = (await process.communicate())[1].decode(errors="replace")
-    except BaseException:
-        # Cargo starts several other programs, so stop all of them
-        with contextlib.suppress(ProcessLookupError):
+        # Timeout if it takes longer than 30 minutes
+        _, output = await asyncio.wait_for(process.communicate(), timeout=1800)
+    finally:
+        # Still running if it timed out or the bot is shutting down
+        if process.returncode is None:
+            # Cargo starts other programs, so stop all of them
             os.killpg(process.pid, signal.SIGKILL)
-        await process.wait()
-        raise
+            await process.wait()
 
     if process.returncode != 0:
-        if not is_built:
-            raise ScannerError(output)
+        output = output.decode(errors="replace")
 
-        Logger.warning("Failed to build the image scanner. The last version that worked will be used instead. Check log.", output)
-        return
+        if not built:
+            return {
+                "success": False,
+                "error": output
+            }
 
-    duration = time.monotonic() - started_at
+        Logger.warning("Failed to build the image scanner. The last working version will be used instead. Check log.", output)
 
-    if duration > 5:
-        Logger.success(f"Built the image scanner in {format_duration(duration)}.")
+    # Only worth logging if it actually had to build something
+    elif time.monotonic() - start_time > 5:
+        Logger.success(f"Built the image scanner in {format_duration(time.monotonic() - start_time)}.")
 
-# Fetch the path to Rust's build tool. Services don't look in the folder that rustup installs it to
-def _find_cargo() -> str | None:
-    return shutil.which("cargo") or shutil.which(os.path.expanduser("~/.cargo/bin/cargo"))
+    return { "success": True }
 
-# Downloads anything that's missing for reading text, returning whether it's all there. Images can still be recognised without it
-async def _download_models() -> bool:
+# Downloads the models for reading text, returning the path to each one
+async def _download_models() -> list:
+    models_url = (config.get("antiscam") or {}).get("models_url")
+    folder = f"{os.getcwd()}/scanner/target/models"
+    paths = []
+
+    # SHA-256 hash of each model, so nothing else can be used instead. The scanner needs them in this order
+    models = {
+        "text-detection.onnx": "a917b23dbd9524b465df7e922641b3ff2981623df4ded5a0234004ef2fee7cfe",
+        "text-recognition.onnx": "86c145c2edb96c8caed5b1ebb8f44d706408922211451c309c625157dd6061c5"
+    }
+
     try:
-        for name, file_hash in _MODELS.items():
-            if await asyncio.to_thread(_is_model, name, file_hash):
-                continue
+        os.makedirs(folder, exist_ok=True)
 
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600)) as session, session.get(f"{_MODELS_URL}/{name}") as response:
-                response.raise_for_status()
-                file = await response.read()
+        for name, expected_hash in models.items():
+            path = f"{folder}/{name}"
 
-            if not await asyncio.to_thread(_save_model, name, file_hash, file):
-                raise ScannerError(f"{name} isn't the file it should be.")
+            # Skip it if it's already downloaded
+            if not await asyncio.to_thread(_sync_check_hash, path, expected_hash):
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600)) as session:
+                    async with session.get(f"{models_url}/{name}") as response:
+                        if response.status != 200:
+                            Logger.warning(f"Failed to download \"{name}\" as response was not \"OK\" (Status: {response.status}). Text in images won't be read.")
+                            return []
 
-        return True
+                        await asyncio.to_thread(_sync_write_file, path, await response.read())
+
+                # Check it again, as this could be anything
+                if not await asyncio.to_thread(_sync_check_hash, path, expected_hash):
+                    Logger.warning(f"Downloaded \"{name}\" but it wasn't the right file. Text in images won't be read.")
+                    os.remove(path)
+                    return []
+
+            paths.append(path)
     except Exception as e:
-        Logger.warning("Failed to download what the image scanner needs for reading text. Images will still be compared to known scams. Check log.", str(e) or type(e).__name__)
+        Logger.warning("Failed to download the models for the image scanner. Text in images won't be read. Check log.", str(e) or type(e).__name__)
+        return []
 
-        return False
+    return paths
 
-def _is_model(name: str, file_hash: str) -> bool:
-    path = f"{_MODELS_FOLDER}/{name}"
+# Starts the scanner & waits for it to be ready
+async def _launch() -> dict:
+    global _process, _error_task
 
-    return os.path.exists(path) and hashlib.sha256(_read(path)).hexdigest() == file_hash
-
-def _save_model(name: str, file_hash: str, file: bytes) -> bool:
-    if hashlib.sha256(file).hexdigest() != file_hash:
-        return False
-
-    os.makedirs(_MODELS_FOLDER, exist_ok=True)
-
-    with open(f"{_MODELS_FOLDER}/{name}", "wb") as f:
-        f.write(file)
-
-    return True
-
-# Starts the scanner & waits until it has locked itself down
-async def _launch():
-    global _process, _error_reader
-
-    # Everything the bot has access to is in its environment, so don't pass any of it on. Reading text would otherwise use the entire CPU
+    # Environment is almost empty, as the bot's tokens are in there. Threads are limited so reading text doesn't use the entire CPU
     _process = await asyncio.create_subprocess_exec(
-        "nice", _PROGRAM, *([f"{_MODELS_FOLDER}/{name}" for name in _MODELS] if _can_read else []),
+        "nice", _get_scanner_path(), *_models,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -257,71 +275,128 @@ async def _launch():
         env={"RTEN_NUM_THREADS": "4", "RAYON_NUM_THREADS": "4"},
         limit=1024 * 1024
     )
-    _errors.clear()
-    _error_reader = asyncio.create_task(_collect_errors(_process))
+    _error_task = asyncio.create_task(_read_errors(_process))
 
-    try:
-        async with asyncio.timeout(15):
-            if not (await _read_reply()).get("ready"):
-                raise ScannerError("The scanner didn't say it was ready.")
-    except BaseException:
+    # It says when it's ready, after blocking its own access to everything
+    result = await _read_reply(15)
+
+    if result.get("success") and not result.get("reply").get("ready"):
         await _kill()
-        raise
 
+        return {
+            "success": False,
+            "error": "The scanner didn't say it was ready."
+        }
+
+    return result
+
+# Sends an image to the scanner & returns its reply
+async def _send_image(action: bytes, path: str, timeout_seconds: int) -> dict:
+    try:
+        image = await asyncio.to_thread(_sync_read_file, path)
+    except Exception as e:
+        return {
+            "success": False,
+            "error": f"Failed to read the image ({str(e) or type(e).__name__})."
+        }
+
+    async with _scanner_lock:
+        try:
+            # Start it again if it has stopped since the last image
+            if not _process or _process.returncode is not None:
+                result = await _launch()
+
+                if not result.get("success"):
+                    return result
+
+            # The scanner expects what to do, the size of the image & then the image itself
+            _process.stdin.write(action + len(image).to_bytes(4, "big") + image)
+
+            return await _read_reply(timeout_seconds)
+        except asyncio.CancelledError:
+            # It would still be busy with this image, so the next reply would be the wrong one
+            await _kill()
+            raise
+
+# Reads a reply from the scanner, stopping it if anything goes wrong so the next image gets a new one
+async def _read_reply(timeout_seconds: int) -> dict:
+    try:
+        # Each reply is one line of JSON
+        line = await asyncio.wait_for(_process.stdout.readline(), timeout=timeout_seconds)
+        reply = json.loads(line) if line else None
+    except TimeoutError:
+        await _kill()
+
+        return {
+            "success": False,
+            "error": "The scanner took too long to reply."
+        }
+    except Exception:
+        reply = None
+
+    if isinstance(reply, dict):
+        return {
+            "success": True,
+            "reply": reply
+        }
+
+    # Give it a second to finish saying what went wrong
+    if _error_task:
+        await asyncio.wait([_error_task], timeout=1)
+
+    error = f"The scanner stopped or its reply didn't make sense. {"".join(_errors)}".strip()
+    await _kill()
+
+    return {
+        "success": False,
+        "error": error
+    }
+
+# Keeps the last few errors from the scanner. Has to run even if they aren't used, as the scanner freezes once there are too many unread
+async def _read_errors(process):
+    while True:
+        error = await process.stderr.read(1000)
+
+        # Nothing is returned once the scanner has stopped
+        if not error:
+            break
+
+        _errors.append(error.decode(errors="replace"))
+        del _errors[:-5]
+
+# Stops the scanner if it's running
 async def _kill():
-    global _process, _error_reader
+    global _process, _error_task
 
     process = _process
-    error_reader = _error_reader
+    error_task = _error_task
     _process = None
-    _error_reader = None
+    _error_task = None
 
-    if process and process.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
+    if process:
+        try:
             process.kill()
+        except ProcessLookupError:
+            # Already stopped by itself
+            pass
+
+        # Prevent Linux kernel keeping zombie process open
         await process.wait()
 
-    # Nothing it said applies to the next one
-    if error_reader:
-        error_reader.cancel()
-        await asyncio.gather(error_reader, return_exceptions=True)
+    if error_task:
+        error_task.cancel()
+        await asyncio.gather(error_task, return_exceptions=True)
+
     _errors.clear()
 
-def _read(path: str) -> bytes:
+# Internal file helpers, run in a thread to avoid freezing the bot
+def _sync_read_file(path: str) -> bytes:
     with open(path, "rb") as f:
         return f.read()
 
-async def _read_reply() -> dict:
-    line = await _process.stdout.readline()
+def _sync_write_file(path: str, file: bytes):
+    with open(path, "wb") as f:
+        f.write(file)
 
-    if not line:
-        raise ScannerError(f"The scanner stopped unexpectedly. {await _read_error()}".strip())
-
-    try:
-        reply = json.loads(line)
-    except ValueError:
-        reply = None
-
-    if not isinstance(reply, dict):
-        raise ScannerError("The scanner's reply couldn't be read.")
-
-    return reply
-
-# Keeps the last few things the scanner said went wrong. They have to be read even if nothing needs them, as it would get stuck once there's no room for more
-async def _collect_errors(process):
-    while text := await process.stderr.read(1000):
-        _errors.append(text.decode(errors="replace"))
-
-# Fetch why the scanner stopped, which is empty if it didn't say
-async def _read_error() -> str:
-    # It's still being read if the scanner only just stopped
-    if _error_reader:
-        await asyncio.wait({_error_reader}, timeout=1)
-
-    return "".join(_errors).strip()
-
-def _parse_hash(value: str) -> int:
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{16}", value):
-        raise ScannerError("The scanner's reply couldn't be read.")
-
-    return int(value, 16)
+def _sync_check_hash(path: str, expected_hash: str) -> bool:
+    return os.path.exists(path) and hashlib.sha256(_sync_read_file(path)).hexdigest() == expected_hash

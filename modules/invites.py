@@ -16,6 +16,11 @@
 
 # ========================================================================
 
+# Handles the gatekeeper
+# - Verify command
+# - Members joining, leaving & being banned
+# - Sweeper for pre-verified members, missed joins & anyone who wasn't verified in time
+
 import asyncio
 import time
 import discord
@@ -37,6 +42,7 @@ from utilities.logs import fetch_state, save_state
 def is_verify_limited(interaction: discord.Interaction) -> bool:
     return interaction.namespace.action != "list" and interaction.namespace.user is not None
 
+# Fetch the limit on the verify command, or None if this use doesn't count towards it
 def get_verify_cooldown(interaction: discord.Interaction) -> app_commands.Cooldown | None:
     return app_commands.Cooldown(3, 86400) if is_verify_limited(interaction) else None
 

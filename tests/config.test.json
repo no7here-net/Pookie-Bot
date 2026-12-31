@@ -44,6 +44,7 @@
         "automod_rules": [],
         "image_distance": 13,
         "text_score": 8,
+        "models_url": "https://ocrs-models.s3-accelerate.amazonaws.com",
         "ai": {
             "enabled": false,
             "url": "https://generativelanguage.googleapis.com/v1beta",

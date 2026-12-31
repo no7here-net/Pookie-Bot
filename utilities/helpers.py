@@ -17,7 +17,8 @@
 # ========================================================================
 
 # Handle various misc. parts of bot
-# - Bot admin check
+# - Bot & server admin checks
+# - Message link reader
 # - Username fetcher
 # - Duration formatter
 # - Status checkers
@@ -26,6 +27,7 @@
 
 import discord
 import asyncio
+import re
 
 from discord import app_commands
 
@@ -56,6 +58,16 @@ def format_duration(seconds: float, max_units: int = 2) -> str:
 # Check for if user is a bot admin
 def is_admin(user_id: int) -> bool:
     return user_id in (config.get("admins") or [])
+
+# Check if someone is a server admin or bot admin
+def is_server_admin(member: discord.Member) -> bool:
+    return member.guild_permissions.administrator or is_admin(member.id)
+
+# Fetch the ID of a message from a link to it or the ID itself, or None if it isn't either
+def get_message_id(text: str) -> int | None:
+    # Both of them end with the message ID
+    match = re.search(r"(\d{15,20})$", text.strip())
+    return int(match[1]) if match else None
 
 # Fetch username by using their Discord ID (useful for when someone has left server for example)
 async def fetch_username(client: discord.Client, user_id: int) -> str:

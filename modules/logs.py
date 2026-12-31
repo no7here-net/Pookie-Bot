@@ -28,7 +28,6 @@
 import asyncio
 import datetime
 import io
-import re
 import time
 import discord
 
@@ -39,7 +38,7 @@ from utilities import logs, media
 from utilities.audit import create_moderation_embed, create_server_embed, describe_moderation, get_changes
 from utilities.config import config
 from utilities.embeds import Embeds
-from utilities.helpers import is_admin
+from utilities.helpers import get_message_id, is_admin
 from utilities.interactions import MediaButton, create_media_view, send_media
 from utilities.output import Logger
 from utilities.posts import post_log, shorten, start_posting
@@ -125,15 +124,14 @@ class Logs(commands.Cog):
         # Prevent Discord timing out
         await interaction.response.defer(ephemeral=True)
 
-        # Both a link & an ID end with the message ID
-        match = re.search(r"(\d{15,20})$", message.strip())
+        message_id = get_message_id(message)
 
-        if not match:
+        if not message_id:
             embed = Embeds.error("That isn't a valid message link or ID.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        await send_media(interaction, "message", int(match[1]))
+        await send_media(interaction, "message", message_id)
 
     @logs_group.command(name="purge", description="Permanently remove all saved media from a message & refuse it if it's posted again.")
     @app_commands.describe(message="Link to or ID of the message.", confirm="This can't be undone, and applies to every message the same files were posted in.")
@@ -141,10 +139,9 @@ class Logs(commands.Cog):
         # Prevent Discord timing out
         await interaction.response.defer(ephemeral=True)
 
-        # Both a link & an ID end with the message ID
-        match = re.search(r"(\d{15,20})$", message.strip())
+        message_id = get_message_id(message)
 
-        if not match:
+        if not message_id:
             embed = Embeds.error("That isn't a valid message link or ID.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
@@ -154,14 +151,14 @@ class Logs(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        count = await media.purge_message(int(match[1]), interaction.user.id)
+        count = await media.purge_message(message_id, interaction.user.id)
 
         if not count:
             embed = Embeds.error("There is no saved media for that message.")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) purged {count} file(s) from a message (Message ID: {match[1]}).")
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) purged {count} file(s) from a message (Message ID: {message_id}).")
         embed = Embeds.success(f"{count} file(s) are being removed from Backblaze, and will be refused if they're posted again. The message itself hasn't been deleted from Discord.")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
@@ -264,8 +261,8 @@ class Logs(commands.Cog):
         new = logs.get_message_data(message)
 
         if old:
-            old_attachments = [attachment["id"] for attachment in old.get("extras").get("attachments") or []]
-            new_attachments = [attachment["id"] for attachment in new.get("extras").get("attachments") or []]
+            old_attachments = [attachment.get("id") for attachment in old.get("extras").get("attachments") or []]
+            new_attachments = [attachment.get("id") for attachment in new.get("extras").get("attachments") or []]
             is_edited = old.get("content") != new.get("content") or old_attachments != new_attachments
 
             # Only bots can edit an embed, for anyone else it's just a link preview
@@ -298,6 +295,7 @@ class Logs(commands.Cog):
         if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
+        # Discord only gives the ID, so what it said comes from what was saved
         message = await self._log_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
         place = f"<#{payload.channel_id}>" if payload.guild_id else "a DM"
         view = None
@@ -306,6 +304,7 @@ class Logs(commands.Cog):
             embed = Embeds.warning(f"A message from <@{message.get("user_id")}> was deleted in {place}.\n\n{shorten(self._describe_message(message), 3500)}")
             embed.set_footer(text=f"User ID: {message.get("user_id")} | Message ID: {payload.message_id}")
 
+            # Add a button to view files if there were any
             if self._has_media(message):
                 view = create_media_view("message", payload.message_id)
         else:
@@ -683,7 +682,7 @@ class Logs(commands.Cog):
 
         return logs.is_logged(guild_id, channel_id) and (not thread or logs.is_logged(guild_id, thread.parent_id))
 
-    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from. Bot admins are asked about anything sent whilst it was offline
+    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel
     async def _log_message(self, message: discord.Message, is_backlog: bool = False, is_offline: bool = False) -> bool:
         guild_id = logs.get_guild_id(message)
 
@@ -736,11 +735,11 @@ class Logs(commands.Cog):
         lines = [message.get("content")] if message.get("content") else []
 
         for attachment in extras.get("attachments") or []:
-            lines.append(f"Attachment: {attachment["filename"]}")
+            lines.append(f"Attachment: {attachment.get("filename")}")
         for sticker in extras.get("stickers") or []:
-            lines.append(f"Sticker: {sticker["name"]}")
+            lines.append(f"Sticker: {sticker.get("name")}")
         if extras.get("poll"):
-            lines.append(f"Poll: {extras["poll"]["question"]}")
+            lines.append(f"Poll: {extras.get("poll").get("question")}")
 
         # Messages from bots are often nothing but an embed
         if not lines:
@@ -823,20 +822,24 @@ class Logs(commands.Cog):
 
         return name, {option.get("name"): option.get("value") for option in options}
 
+    # Saves & posts the result of a command once it has finished
     async def _log_command_result(self, interaction: discord.Interaction, status: str, error: str = None):
         if not logs.is_logged(interaction.guild_id):
             return
 
+        # Work out how long it took from when it was first seen
         name, options = self._get_command(interaction)
         duration = int((time.monotonic() - interaction.extras.get("started_at", time.monotonic())) * 1000)
         await logs.save_command(interaction, name, options, status, error, duration)
 
         description = f"<@{interaction.user.id}> used `/{name}` in <#{interaction.channel_id}>."
 
+        # Add what they entered
         if options:
             entered = "\n".join(f"**{option}:** {discord.utils.escape_markdown(str(value))}" for option, value in options.items())
             description += f"\n\n{shorten(entered, 2000)}"
 
+        # Colour depends on how it went
         if status == "completed":
             embed = Embeds.success(description)
         elif status == "failed":
@@ -918,6 +921,7 @@ class Logs(commands.Cog):
         if not logs.is_logged(guild.id):
             return
 
+        # Only one at a time, or the same messages could be caught up on twice
         async with self.catch_up_lock:
             try:
                 skipped = await logs.fetch_skipped_channels()
@@ -926,10 +930,12 @@ class Logs(commands.Cog):
                 return
 
             for channel in [*guild.text_channels, *guild.voice_channels, *guild.stage_channels, *guild.forums]:
+                # Skip it if nothing has changed
                 if not logs.is_logged(guild.id, channel.id) or self._is_readable(channel) == (channel.id not in skipped):
                     continue
 
                 try:
+                    # It can be read now, so catch up on it
                     if channel.id in skipped:
                         await self._catch_up_skipped(channel, skipped.get(channel.id))
                     else:

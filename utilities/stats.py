@@ -39,6 +39,7 @@ from utilities.config import config, get_guild_config
 
 # Stats that were worked out recently by server & year, as doing it again for every page would take too long
 _cache = {}
+# Prevents several people asking at once from doing the same work
 _cache_lock = asyncio.Lock()
 
 # Words too common to be interesting
@@ -295,13 +296,17 @@ def get_top_words(words: Counter, amount: int) -> list:
 
 # Creates empty stats for a person or the server
 def _create_stats() -> dict:
+    # Counters start at 0 for anything that isn't in them yet
     return {
+        # Messages
         "messages": 0,
         "days": Counter(),
         "weekdays": Counter(),
         "hours": Counter(),
         "months": Counter(),
         "channels": Counter(),
+
+        # What was said
         "words": Counter(),
         "emojis": Counter(),
         "emoji_names": {},
@@ -310,24 +315,36 @@ def _create_stats() -> dict:
         "questions": 0,
         "laughs": 0,
         "shouts": 0,
+
+        # What happened to them
         "edited": 0,
         "deleted": 0,
         "files": 0,
+
+        # Messages that stand out
         "longest_message": None,
         "first_message": None,
         "top_message": None,
+
+        # Replies & reactions
         "replied_to": Counter(),
         "replied_by": Counter(),
         "reactions": 0,
         "reacted_to": Counter(),
         "reacted_by": Counter(),
+
+        # Voice
         "voice": 0,
         "voice_channels": Counter(),
         "voice_with": Counter(),
         "voice_actions": Counter(),
         "longest_call": 0,
+
+        # Everything else
         "commands": Counter(),
         "profile_changes": Counter(),
+
+        # Only used for the server
         "member_changes": Counter(),
         "reply_pairs": Counter(),
         "voice_pairs": Counter()
@@ -405,9 +422,9 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
             stats["laughs"] += is_laugh
             stats["shouts"] += is_shout
 
-            if not stats["longest_message"] or len(words) > stats["longest_message"]["words"]:
+            if not stats.get("longest_message") or len(words) > stats.get("longest_message").get("words"):
                 stats["longest_message"] = message
-            if not stats["first_message"] or sent_at < stats["first_message"]["sent_at"]:
+            if not stats.get("first_message") or sent_at < stats.get("first_message").get("sent_at"):
                 stats["first_message"] = message
 
 # Adds reactions to the stats
@@ -442,8 +459,8 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, bots:
 
     # Find the message with the most reactions
     for message in messages.values():
-        for stats in (server, users[message["user_id"]]):
-            if not stats["top_message"] or message["reactions"] > stats["top_message"]["reactions"]:
+        for stats in (server, users[message.get("user_id")]):
+            if not stats.get("top_message") or message.get("reactions") > stats.get("top_message").get("reactions"):
                 stats["top_message"] = message
 
 # Adds voice sessions to the stats, which have to be in the order they started

@@ -30,10 +30,13 @@ from utilities.embeds import Embeds
 from utilities.logs import get_log_channels
 from utilities.output import Logger
 
+# Set once posting has started, nothing is posted before then
 _bot = None
 
-# Posts waiting to be sent & the task sending them, for each channel
+# Posts waiting to be sent in each channel
 _waiting = {}
+
+# Task sending the posts for each channel
 _tasks = {}
 
 # Channels that couldn't be posted to, so it's only logged once
@@ -148,6 +151,7 @@ async def _send_posts(bot: discord.Client, channel_id: int):
             if waiting and waiting[0] is post:
                 waiting.popleft()
 
+# Sends several posts as one message
 async def _send(channel: discord.abc.Messageable, posts: list):
     await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=posts[0][2], allowed_mentions=discord.AllowedMentions.none(), silent=True)
 

@@ -32,7 +32,7 @@ from utilities import antiscam, media, reports
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
-from utilities.helpers import fetch_username, is_admin
+from utilities.helpers import fetch_username, is_admin, is_server_admin
 from utilities.invites import process_verification, process_ban
 from utilities.logs import fetch_message
 from utilities.scams import learn_images
@@ -102,6 +102,7 @@ class VerificationView(discord.ui.View):
             elif child.custom_id == "persistent_view:ban":
                 child.emoji = discord.PartialEmoji.from_str(get_emoji("error"))
 
+    # Pass errors on, as discord.py would hide them
     async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
         await report_error(interaction, error)
 
@@ -349,7 +350,7 @@ class OfflineButton(discord.ui.DynamicItem[discord.ui.Button], template=r"offlin
     @one_at_a_time
     async def callback(self, interaction: discord.Interaction):
         # Same as the quarantine command, besides nobody being able to decide on their own messages
-        if interaction.user.id == self.user_id or not (interaction.user.guild_permissions.administrator or is_admin(interaction.user.id)):
+        if interaction.user.id == self.user_id or not is_server_admin(interaction.user):
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to decide on a scam sent whilst offline (Message ID: {self.message_id}) but was blocked as they do not have permission.")
             embed = Embeds.error("You don't have permission to do that.")
             await interaction.response.send_message(embed=embed, ephemeral=True)
