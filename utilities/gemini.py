@@ -313,9 +313,12 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
 
 # Loads images from the cache & converts them to what Gemini accepts
 async def _load_images(file_hashes: list) -> dict:
-    max_size = ((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 14
+    max_size = (((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 14) * 1024 * 1024
     total_size = 0
     images = []
+
+    # Everything has to fit in one request, so give each image an equal share of it
+    share = max_size // len(file_hashes)
 
     for file_hash in file_hashes:
         result = await media.fetch_file(file_hash)
@@ -325,9 +328,9 @@ async def _load_images(file_hashes: list) -> dict:
 
         file = await asyncio.to_thread(_sync_read_file, result.get("path"))
 
-        # Gemini doesn't accept GIFs & has a limit for everything together, so shrink those along with anything over 2 MB
-        if file.startswith(b"GIF8") or len(file) > 2 * 1024 * 1024:
-            result = await scanner.shrink(result.get("path"))
+        # Gemini doesn't accept GIFs. Anything else keeps all of its detail as long as it fits
+        if file.startswith(b"GIF8") or len(file) > share:
+            result = await scanner.shrink(result.get("path"), share)
 
             if result.get("success"):
                 file = result.get("image")
@@ -343,7 +346,7 @@ async def _load_images(file_hashes: list) -> dict:
             continue
 
         # Skip any that would go over the limit
-        if total_size + len(file) > max_size * 1024 * 1024:
+        if total_size + len(file) > max_size:
             continue
 
         total_size += len(file)

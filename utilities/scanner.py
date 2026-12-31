@@ -63,7 +63,7 @@ def can_read() -> bool:
 
 # Check if an image is small enough to scan. Has to match the limit in scanner/src/main.rs
 def can_scan(size: int) -> bool:
-    return size <= 20 * 1024 * 1024
+    return size <= 50 * 1024 * 1024
 
 # Builds & starts the scanner
 async def start() -> bool:
@@ -147,10 +147,10 @@ async def read_text(path: str) -> dict:
         "text": str(result.get("reply").get("text") or "")
     }
 
-# Makes an image smaller, using the first frame if it's animated. Always returns a JPEG
-async def shrink(path: str) -> dict:
-    # "s" means shrink
-    result = await _send_image(b"s", path, 30)
+# Turns an image into a JPEG that's no larger than a certain number of bytes, using the first frame if it's animated
+async def shrink(path: str, max_size: int) -> dict:
+    # "s" means shrink, which also needs to know how small it has to be
+    result = await _send_image(b"s", path, 30, max_size.to_bytes(4, "big"))
 
     if not result.get("success"):
         return result
@@ -300,7 +300,7 @@ async def _launch() -> dict:
         stderr=asyncio.subprocess.PIPE,
         cwd="/",
         env={"RTEN_NUM_THREADS": "2", "RAYON_NUM_THREADS": "4"},
-        limit=16 * 1024 * 1024
+        limit=128 * 1024 * 1024
     )
     _error_task = asyncio.create_task(_read_errors(_process))
 
@@ -318,9 +318,9 @@ async def _launch() -> dict:
     return result
 
 # Sends an image to the scanner & returns its reply
-async def _send_image(action: bytes, path: str, timeout_seconds: int) -> dict:
+async def _send_image(action: bytes, path: str, timeout_seconds: int, options: bytes = b"") -> dict:
     try:
-        image = await asyncio.to_thread(_sync_read_file, path)
+        image = options + await asyncio.to_thread(_sync_read_file, path)
     except Exception as e:
         return {
             "success": False,
