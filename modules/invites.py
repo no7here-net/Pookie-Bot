@@ -33,7 +33,7 @@ from utilities.config import config, get_guild_config
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.helpers import fetch_username, is_admin
-from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending
+from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending, get_joins_channel, retire_join_message
 from utilities.database import is_quarantined, clear_pending, clear_verification_state, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
 from utilities.logs import fetch_state, save_state
@@ -106,7 +106,7 @@ class Invites(commands.Cog):
                     embed = Embeds.success(f"<@{user.id}> has been manually verified.")
 
                     # Retire the gatekeeper message, matching what the verify button does
-                    await self._retire_join_message(interaction.guild, server_config, old_message_id, Embeds.info(f"<@{user.id}> was verified by <@{interaction.user.id}>."))
+                    await retire_join_message(interaction.guild, server_config, old_message_id, Embeds.info(f"<@{user.id}> was verified by <@{interaction.user.id}>."))
                 else:
                     embed = Embeds.error(f"Failed to verify <@{user.id}>. Check logs.")
                 await interaction.followup.send(embed=embed, ephemeral=True)
@@ -228,7 +228,7 @@ class Invites(commands.Cog):
                 Logger.error(f"\"{member.name}\" (ID: {member.id}) left after being verified but could not be removed from pending verifications, so they will be banned. Manual correction required. Check log.", str(e))
                 return
 
-            await self._retire_join_message(member.guild, server_config, message_id, Embeds.info(f"<@{member.id}> was verified, but has since left the server."))
+            await retire_join_message(member.guild, server_config, message_id, Embeds.info(f"<@{member.id}> was verified, but has since left the server."))
             Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) after being verified, so they were removed from pending verifications.")
             return
 
@@ -239,7 +239,7 @@ class Invites(commands.Cog):
 
         # The pending row is deliberately left in place so the gatekeeper timer keeps running whilst they are away
 
-        await self._retire_join_message(member.guild, server_config, message_id, embed)
+        await retire_join_message(member.guild, server_config, message_id, embed)
 
         Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) whilst pending verification. The gatekeeper timer still applies.")
 
@@ -271,7 +271,7 @@ class Invites(commands.Cog):
             Logger.warning(f"\"{member.name}\" (ID: {member.id}) was verified by hand but could not be removed from pending verifications. It will be tried again within the hour. Check log.", str(e))
             return
 
-        await self._retire_join_message(member.guild, server_config, join_state.get("pending_message_id"), Embeds.info(f"<@{member.id}> was verified by hand."))
+        await retire_join_message(member.guild, server_config, join_state.get("pending_message_id"), Embeds.info(f"<@{member.id}> was verified by hand."))
         Logger.info(f"\"{member.name}\" (ID: {member.id}) was verified by hand in \"{member.guild.name}\" (ID: {member.guild.id}).")
 
     # Stops waiting for a pending member once they're banned, whoever it was done by
@@ -334,14 +334,14 @@ class Invites(commands.Cog):
                             Logger.warning(f"\"{member.name}\" (ID: {member.id}) was already verified but their pre-verification could not be removed. It will be tried again next time. Check log.", str(e), task=True)
                             continue
 
-                        await self._retire_join_message(guild, server_config, old_message_id, Embeds.info(f"<@{member.id}> was verified by hand."), task=True)
+                        await retire_join_message(guild, server_config, old_message_id, Embeds.info(f"<@{member.id}> was verified by hand."), task=True)
                         Logger.info(f"\"{member.name}\" (ID: {member.id}) was already verified, so their pre-verification was removed.", task=True)
                         continue
 
                     if await verify_member(member, task=True):
                         Logger.info(f"\"{member.name}\" (ID: {member.id}) was caught by the pre-verification sweep and verified.", task=True)
 
-                        channel = await self._get_joins_channel(guild, server_config)
+                        channel = await get_joins_channel(guild, server_config)
                         await self._announce_preverify(channel, member.id, added_by_id, old_message_id, task=True)
 
                 # =====================
@@ -392,7 +392,7 @@ class Invites(commands.Cog):
                             # Enable Task log mode via True
                             Logger.info(f"\"{username}\" (ID: {user_id}) was manually verified, ignoring & removing.", task=True)
                             await clear_pending(guild_id, user_id)
-                            await self._retire_join_message(guild, server_config, message_id, Embeds.info(f"<@{user_id}> was verified by hand."), task=True)
+                            await retire_join_message(guild, server_config, message_id, Embeds.info(f"<@{user_id}> was verified by hand."), task=True)
                             continue
                     except discord.NotFound:
                         # This means they've likely left the server, so will proceed with standard logic unless they were banned whilst the bot was offline
@@ -466,7 +466,7 @@ class Invites(commands.Cog):
             return
 
         # Find the joins channel
-        channel = await self._get_joins_channel(member.guild, server_config)
+        channel = await get_joins_channel(member.guild, server_config)
 
         # Fetch quarantine state
         quarantine = await is_quarantined(member.guild.id, member.id)
@@ -600,23 +600,6 @@ class Invites(commands.Cog):
 
         await save_state(state_name, str(started_at))
 
-    # Resolves the joins channel for a server config, preferring the cache with an API fallback
-    async def _get_joins_channel(self, guild: discord.Guild, server_config: dict):
-        channel_id = (server_config.get("channels") or {}).get("joins")
-
-        if not channel_id:
-            return None
-
-        channel = self.bot.get_channel(channel_id)
-
-        if channel:
-            return channel
-
-        try:
-            return await guild.fetch_channel(channel_id)
-        except Exception:
-            return None
-
     # Removes someone who was banned by something other than the bot from both verification tables, along with the buttons on their join message
     async def _clear_banned(self, guild: discord.Guild, server_config: dict, user_id: int, username: str, task: bool = False):
         join_state = await fetch_join_state(guild.id, user_id)
@@ -631,26 +614,8 @@ class Invites(commands.Cog):
             Logger.warning(f"\"{username}\" (ID: {user_id}) was banned but could not be removed from pending verifications. It will be tried again once their 24 hours are up. Check log.", str(e), task=task)
             return
 
-        await self._retire_join_message(guild, server_config, join_state.get("pending_message_id"), Embeds.info(f"<@{user_id}> was banned."), task=task)
+        await retire_join_message(guild, server_config, join_state.get("pending_message_id"), Embeds.info(f"<@{user_id}> was banned."), task=task)
         Logger.info(f"\"{username}\" (ID: {user_id}) was banned, so they were removed from pending verifications.", task=task)
-
-    # Edits a pending join message in place and strips its buttons, so stale buttons never linger
-    async def _retire_join_message(self, guild: discord.Guild, server_config: dict, message_id: int, embed: discord.Embed, task: bool = False) -> bool:
-        if not message_id:
-            return False
-
-        channel = await self._get_joins_channel(guild, server_config)
-
-        if not channel:
-            return False
-
-        try:
-            message = await channel.fetch_message(message_id)
-            await message.edit(embed=embed, view=None)
-            return True
-        except Exception:
-            Logger.warning(f"Join message (ID: {message_id}) could not be updated in the joins channel (ID: {channel.id}).", task=task)
-            return False
 
     # Announces a pre-verification in the joins channel. Retires the user's old join message if one exists so stale buttons never linger.
     async def _announce_preverify(self, channel, user_id: int, added_by_id: int, old_message_id: int = None, task: bool = False):

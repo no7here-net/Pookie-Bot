@@ -267,3 +267,38 @@ async def ban_user(client: discord.Client, guild: discord.Guild, user_id: int, u
         Logger.warning(f"\"{username}\" (ID: {user_id}) was banned, but the database failed to update. Manual correction required.", task=task)
         return True
     return True
+
+# Resolves the joins channel for a server config, preferring the cache with an API fallback
+async def get_joins_channel(guild: discord.Guild, server_config: dict):
+    channel_id = (server_config.get("channels") or {}).get("joins")
+
+    if not channel_id:
+        return None
+
+    channel = guild.get_channel_or_thread(channel_id)
+
+    if channel:
+        return channel
+
+    try:
+        return await guild.fetch_channel(channel_id)
+    except Exception:
+        return None
+
+# Edits a pending join message in place and strips its buttons, so stale buttons never linger
+async def retire_join_message(guild: discord.Guild, server_config: dict, message_id: int, embed: discord.Embed, task: bool = False) -> bool:
+    if not message_id:
+        return False
+
+    channel = await get_joins_channel(guild, server_config)
+
+    if not channel:
+        return False
+
+    try:
+        message = await channel.fetch_message(message_id)
+        await message.edit(embed=embed, view=None)
+        return True
+    except Exception:
+        Logger.warning(f"Join message (ID: {message_id}) could not be updated in the joins channel (ID: {channel.id}).", task=task)
+        return False
