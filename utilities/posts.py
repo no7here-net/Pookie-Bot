@@ -45,6 +45,9 @@ _tasks = {}
 # Channels that couldn't be posted to, so it's only logged once
 _failed_channels = set()
 
+# When a log was last posted to any channel, to tell if Discord is working
+_last_posted_at = None
+
 # Starts posting everything that goes through Logger
 def start_posting(bot: discord.Client):
     global _bot
@@ -115,9 +118,12 @@ def shorten(text: str, length: int) -> str:
 
 # Sends everything waiting for a channel
 async def _send_posts(bot: discord.Client, channel_id: int):
+    global _last_posted_at
+
     await bot.wait_until_ready()
     waiting = _waiting[channel_id]
-    failing_since = None
+    last_tried_at = None
+    attempts = 0
 
     while waiting:
         # Combine up to 10 embeds or 6000 characters into one message, as that's Discord's limit
@@ -145,16 +151,20 @@ async def _send_posts(bot: discord.Client, channel_id: int):
                 await _send_separately(channel, posts, waiting)
 
             _failed_channels.discard(channel_id)
+            _last_posted_at = time.monotonic()
         except Exception as e:
+            is_outage = isinstance(e, (discord.DiscordServerError, aiohttp.ClientError, OSError))
             is_logged = channel_id in _failed_channels
             _failed_channels.add(channel_id)
 
-            # Discord could be having problems with just these, so only try again for about 5 minutes
-            if isinstance(e, discord.DiscordServerError):
-                failing_since = failing_since or time.monotonic()
+            # If other channels have worked since the last try, something is wrong with these rather than Discord
+            if last_tried_at and _last_posted_at and _last_posted_at > last_tried_at:
+                attempts += 1
 
-            # Nothing is wrong with the channel if Discord can't be reached, so keep them & try again in a moment
-            if isinstance(e, (discord.DiscordServerError, aiohttp.ClientError, OSError)) and time.monotonic() - (failing_since or time.monotonic()) < 300:
+            last_tried_at = time.monotonic()
+
+            # Keep them until Discord is back, however long that takes
+            if is_outage and attempts < 10:
                 if not is_logged:
                     Logger.warning(f"Failed to post to log channel (ID: {channel_id}), as Discord couldn't be reached. It will be tried again. Check log.", str(e) or type(e).__name__, post=False)
 
@@ -164,7 +174,8 @@ async def _send_posts(bot: discord.Client, channel_id: int):
             if not is_logged:
                 Logger.warning(f"Failed to post to log channel (ID: {channel_id}). Everything is still being saved to the database. Check log.", str(e), post=False)
 
-        failing_since = None
+        last_tried_at = None
+        attempts = 0
 
         # Only removed once they're sent, so shutting down waits for them
         for post in posts:

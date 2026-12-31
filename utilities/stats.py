@@ -164,28 +164,29 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     HAVING finished_at > %s
                     ORDER BY started_at
                 """, (guild.id, end, start,))
+                # Voice channels aren't private, so ones that were deleted or hidden afterwards still count
                 sessions = [
                     (user_id, channel_id, max(started_at, start), min(finished_at, end))
                     for user_id, channel_id, started_at, finished_at in await cur.fetchall()
-                    if user_id not in bots and channel_id not in hidden and channel_id != afk_channel_id
+                    if user_id not in bots and channel_id != afk_channel_id
                 ]
                 await asyncio.to_thread(_count_voice, sessions, server, users, visible)
 
                 # Fetch how many times people muted, streamed & so on
                 await cur.execute("""
-                    SELECT user_id, channel_id, action, COUNT(*)
+                    SELECT user_id, action, COUNT(*)
                     FROM vc_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s
-                    GROUP BY user_id, channel_id, action
+                    GROUP BY user_id, action
                 """, (guild.id, start, end,))
 
-                for user_id, channel_id, action, count in await cur.fetchall():
-                    if user_id not in bots and channel_id not in hidden:
+                for user_id, action, count in await cur.fetchall():
+                    if user_id not in bots:
                         users[user_id]["voice_actions"][action] += count
 
-                # Fetch how many messages people edited, as each one can be edited several times
+                # Fetch how many times people edited their messages
                 await cur.execute("""
-                    SELECT user_id, channel_id, COUNT(DISTINCT message_id)
+                    SELECT user_id, channel_id, COUNT(*)
                     FROM message_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND action = 'edit' AND is_bot = FALSE
                     GROUP BY user_id, channel_id
@@ -560,6 +561,7 @@ def _count_voice(sessions: list, server: dict, users: dict, visible: set):
         for stats in (server, users[user_id]):
             stats["voice"] += seconds
 
+            # Links to a channel that was deleted or hidden don't work
             if channel_id in visible:
                 stats["voice_channels"][channel_id] += seconds
 
@@ -567,8 +569,7 @@ def _count_voice(sessions: list, server: dict, users: dict, visible: set):
         active[channel_id] = [session for session in active[channel_id] if session[1] > started_at]
 
         for other_id, other_ended_at in active[channel_id]:
-            # Don't show who was in a channel that might have been private
-            if other_id != user_id and channel_id in visible:
+            if other_id != user_id:
                 together = (min(ended_at, other_ended_at) - started_at).total_seconds()
                 users[user_id]["voice_with"][other_id] += together
                 users[other_id]["voice_with"][user_id] += together
