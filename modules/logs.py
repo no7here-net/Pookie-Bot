@@ -343,8 +343,13 @@ class Logs(commands.Cog):
         if not self._is_logged(guild_id, message.channel.id):
             return
 
+        # Pinning an old message sends this too, so ask first rather than treating it as if it was just sent
+        sent_at = message.edited_at or message.created_at
+        clean_up_minutes = (config.get("antiscam") or {}).get("clean_up_minutes") or 10
+        is_old = discord.utils.utcnow() - sent_at > datetime.timedelta(minutes=clean_up_minutes)
+
         # Link previews usually arrive as an edit, anything already saved is ignored
-        await media.queue_message(message)
+        await media.queue_message(message, is_offline=is_old)
 
         old = await self._fetch_message(message.id, payload.cached_message)
         new = logs.get_message_data(message)
