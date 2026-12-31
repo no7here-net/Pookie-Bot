@@ -683,7 +683,7 @@ class Logs(commands.Cog):
 
         return logs.is_logged(guild_id, channel_id) and (not thread or logs.is_logged(guild_id, thread.parent_id))
 
-    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel, which is only learnt from. Bot admins are asked about anything sent whilst it was offline
+    # Saves a new message, returning whether it hadn't been saved before. A backlog is anything from before the bot could read the channel
     async def _log_message(self, message: discord.Message, is_backlog: bool = False, is_offline: bool = False) -> bool:
         guild_id = logs.get_guild_id(message)
 

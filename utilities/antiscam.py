@@ -105,7 +105,7 @@ async def finish_responding():
             break
         await asyncio.sleep(0.2)
 
-# Remembers a message & compares it to what else the same person has just sent, returning why it looks like a scam, how likely that is & which messages with attachments gave it away, or None if it doesn't
+# Compares a message to what else the same person has just sent, returning why it looks like a scam or None if it doesn't
 def check_message(message: discord.Message) -> dict | None:
     antiscam = config.get("antiscam") or {}
     cutoff = discord.utils.utcnow() - datetime.timedelta(minutes=antiscam.get("clean_up_minutes") or 10)
@@ -169,7 +169,7 @@ def check_message(message: discord.Message) -> dict | None:
 
     return None
 
-# Compares a message to what else the same person has sent after it was edited, the same as if it had only just been sent. The original is what it said to begin with
+# Checks a message again after it was edited. The original is what it said to begin with
 def check_edit(message: discord.Message, original: dict | None) -> dict | None:
     for other in [other for other in _recent if other.id == message.id]:
         _recent.remove(other)
@@ -203,7 +203,7 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or bool(await _judge_message(message_id))
     }
 
-# Quarantines a compromised account & deletes everything it sent recently, along with the messages that gave it away as those are the only ones worth learning from. Webhooks & apps that aren't in the server can't be quarantined, so only their messages are dealt with
+# Quarantines a compromised account & deletes everything it sent recently. Webhooks & apps that aren't in the server only have their messages deleted
 async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True):
     reason = scam.get("reason")
     messages = scam.get("messages")
@@ -317,7 +317,7 @@ async def _skip_images():
     except Exception as e:
         Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
 
-# Checks the newest image that's waiting & deals with whoever sent it if it's a scam, returning whether there was one. Every image is compared to known scams before the text in any of them is read, as that's a lot faster
+# Scans the newest image that's waiting, returning whether there was one. Text is only read once everything has been compared to known scams, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
         SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
@@ -432,7 +432,7 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
         _checking.pop(message_id, None)
         _wake_event.set()
 
-# Decides if the images in a message are a scam from their text & what Gemini thinks, returning why or None if they aren't. Only the text is used if Gemini can't be asked
+# Decides if the images in a message are a scam using Gemini, or only their text if it can't be asked
 async def _judge_message(message_id: int) -> dict | None:
     scam = await _check_text(message_id)
     rows = await fetch_rows("""
@@ -596,7 +596,7 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         Logger.warning(f"\"{member.name}\" (ID: {user_id}) could not be sent a DM about being quarantined. Check log.", str(e))
         return False
 
-# Tells everyone else that someone was quarantined in the channel they gave themselves away in, or general if it was several of them. Returns whether it could be sent
+# Tells everyone else that someone was quarantined, using general if it wasn't because of one channel. Returns whether it could be sent
 async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None) -> bool:
     channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
 
@@ -685,7 +685,7 @@ def _get_fingerprint(message: discord.Message) -> tuple:
 def _is_same_file(messages: list) -> bool:
     return len({tuple(attachment.size for attachment in message.attachments) for message in messages}) == 1
 
-# Deletes everything an account has sent recently, including anything that arrives whilst doing so. Also deletes anything from around when the scam was sent, if that was a while ago
+# Deletes everything an account has sent recently & around when the scam was sent, including anything that arrives whilst doing so
 async def _clean_up(guild: discord.Guild, user_id: int, sent_at: datetime.datetime = None) -> dict:
     recent = _get_recent(guild.id, user_id)
     extra = _responding[(guild.id, user_id)]

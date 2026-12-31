@@ -150,7 +150,7 @@ async def stop():
 # QUEUEING
 # ========
 
-# Queues everything in a message, including anything inside a forwarded one. A backlog is anything from before the bot could read the channel, which is only learnt from. Bot admins are asked about anything sent whilst it was offline
+# Queues everything in a message, including anything inside a forwarded one. A backlog is anything from before the bot could read the channel
 async def queue_message(message: discord.Message, is_backlog: bool = False, is_offline: bool = False):
     if not is_enabled() or message.id in _cancelled:
         return

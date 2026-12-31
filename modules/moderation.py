@@ -280,7 +280,7 @@ class Moderation(commands.Cog):
 
         await self._respond_to_message(message, check_message(message))
 
-    # Scams can be hidden by sending something harmless & editing it afterwards. The raw event is used as the normal one only works for messages the bot still has in memory
+    # Checks edits too, as scams can be hidden by sending something harmless first
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
         message = payload.message
