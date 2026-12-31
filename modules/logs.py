@@ -23,6 +23,8 @@
 # - Moderation & server changes
 # - Voice
 # - Reactions & polls
+# - Statuses, activities & typing
+# - Threads & events
 # - Commands, buttons & modals
 
 import asyncio
@@ -34,7 +36,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from utilities import logs, media
+from utilities import activity, logs, media
 from utilities.audit import create_moderation_embed, create_server_embed, describe_moderation, get_changes
 from utilities.config import config
 from utilities.embeds import Embeds
@@ -60,11 +62,18 @@ class Logs(commands.Cog):
         # Voice events have to be saved in order, or leaving quickly after joining could end up the wrong way round
         self.voice_lock = asyncio.Lock()
 
+        # How many times each invite has been used, for working out which one someone joined with
+        self.invites = {}
+        self.invite_lock = asyncio.Lock()
+
         # Starts saving events the database missed when cog starts
         self.unsaved_retry.start()
 
-        # Starts keeping voice sessions up to date when cog starts
+        # Starts keeping voice & activity sessions up to date when cog starts
         self.session_refresher.start()
+
+        # Starts checking for new banners when cog starts
+        self.banner_checker.start()
 
     async def cog_load(self):
         start_posting(self.bot)
@@ -82,6 +91,7 @@ class Logs(commands.Cog):
     async def cog_unload(self):
         self.unsaved_retry.cancel()
         self.session_refresher.cancel()
+        self.banner_checker.cancel()
         await media.stop()
 
     # Require bot admin for every command in this module
@@ -189,6 +199,8 @@ class Logs(commands.Cog):
     # Runs on start-up, and again if the bot was disconnected for long enough to have missed something
     @commands.Cog.listener()
     async def on_ready(self):
+        activity.pause_tracking()
+
         # Start from whichever is the furthest back
         points = [self.catch_up_point] if self.catch_up_point else []
 
@@ -207,6 +219,9 @@ class Logs(commands.Cog):
             if guild:
                 await self._check_log_channels(guild)
                 await self._sync_sessions(guild)
+                await self._find_used_invite(guild)
+
+        await activity.sync_sessions(self._get_tracked_members())
 
         if points:
             await self._catch_up(min(points))
@@ -363,10 +378,21 @@ class Logs(commands.Cog):
         if not logs.is_logged(member.guild.id):
             return
 
-        await logs.save_event("members", "join", member.guild.id, member.id, details={"username": member.name, "created_at": member.created_at, "is_bot": member.bot})
+        # Bots are added rather than invited
+        invite = None if member.bot else await self._find_used_invite(member.guild)
+
+        await logs.save_event("members", "join", member.guild.id, member.id, details={"username": member.name, "created_at": member.created_at, "is_bot": member.bot, "invite": invite})
         await media.queue_avatars(member)
 
+        # Discord only sends changes from here on, so save what they're like to begin with
+        if self._is_tracked(member):
+            await activity.save_changes(member)
+
         embed = Embeds.success(f"<@{member.id}> joined the server. Their account was created <t:{int(member.created_at.timestamp())}:R>.")
+
+        if invite:
+            embed.add_field(name="Invite", value=f"`{invite.get("code")}`{f" by <@{invite.get("inviter_id")}>" if invite.get("inviter_id") else ""}", inline=False)
+
         embed.set_thumbnail(url=member.display_avatar.url)
         embed.set_footer(text=f"Username: {member.name} | User ID: {member.id}")
         post_log("members", embed, member.guild.id)
@@ -375,6 +401,10 @@ class Logs(commands.Cog):
     async def on_member_remove(self, member: discord.Member):
         if not logs.is_logged(member.guild.id):
             return
+
+        # They could still be in another server the bot is in
+        if not any(logs.is_logged(guild.id) for guild in member.mutual_guilds if guild != member.guild):
+            await activity.stop_tracking(member.id)
 
         roles = [role for role in member.roles if not role.is_default()]
         await logs.save_event("members", "leave", member.guild.id, member.id, details={"username": member.name, "joined_at": member.joined_at, "roles": [role.id for role in roles]})
@@ -390,6 +420,22 @@ class Logs(commands.Cog):
         embed.set_footer(text=f"Username: {member.name} | User ID: {member.id}")
         post_log("members", embed, member.guild.id)
 
+    # Remember new invites, or the first person to use one wouldn't have anything to compare it to
+    @commands.Cog.listener()
+    async def on_invite_create(self, invite: discord.Invite):
+        if invite.guild and invite.guild.id in self.invites:
+            self.invites[invite.guild.id][invite.code] = self._get_invite_data(invite)
+
+    # The audit log doesn't have boosts, as nobody changes them directly
+    @commands.Cog.listener()
+    async def on_guild_update(self, before: discord.Guild, after: discord.Guild):
+        if not logs.is_logged(after.id):
+            return
+
+        if before.premium_subscription_count != after.premium_subscription_count or before.premium_tier != after.premium_tier:
+            await logs.save_event("server", "boosts", after.id, details={"boosts": after.premium_subscription_count, "level": after.premium_tier})
+            post_log("server", Embeds.info(f"The server now has {after.premium_subscription_count} boost(s) & is level {after.premium_tier}."), after.id)
+
     # Changes to someone's profile in this server
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
@@ -402,6 +448,22 @@ class Logs(commands.Cog):
         if before.guild_avatar != after.guild_avatar:
             await media.queue_avatars(after)
             await self._log_avatar_change(after, "server_avatar", before.guild_avatar, after.guild_avatar, after.guild.id)
+
+        if before.guild_banner != after.guild_banner:
+            old_banner = before.guild_banner.key if before.guild_banner else None
+            new_banner = after.guild_banner.key if after.guild_banner else None
+            await self._log_other_change(after, "server_banner", old_banner, new_banner, after.guild.id)
+
+        if before.pending and not after.pending:
+            await logs.save_event("members", "accepted_rules", after.guild.id, after.id)
+
+            embed = Embeds.info(f"<@{after.id}> accepted the rules.")
+            embed.set_footer(text=f"Username: {after.name} | User ID: {after.id}")
+            post_log("members", embed, after.guild.id)
+
+        # Only save these, as they're mostly for Discord's own use
+        if before.flags != after.flags:
+            await logs.save_event("members", "flags", after.guild.id, after.id, details={"flags": [name for name, enabled in after.flags if enabled]})
 
         if before.premium_since != after.premium_since:
             await logs.save_event("members", "boost_start" if after.premium_since else "boost_stop", after.guild.id, after.id)
@@ -433,6 +495,16 @@ class Logs(commands.Cog):
         if before.avatar != after.avatar:
             await media.queue_avatars(after)
             await self._log_avatar_change(after, "avatar", before.avatar, after.avatar)
+
+        if before.avatar_decoration_sku_id != after.avatar_decoration_sku_id:
+            await self._log_other_change(after, "avatar_decoration", before.avatar_decoration_sku_id, after.avatar_decoration_sku_id)
+
+        if before.primary_guild.tag != after.primary_guild.tag:
+            await self._log_profile_change(after, "server_tag", before.primary_guild.tag, after.primary_guild.tag)
+
+        # Discord gives people badges, so it isn't a change they made
+        if before.public_flags != after.public_flags:
+            await self._log_badges(before, after)
 
     # ===========================
     # MODERATION & SERVER CHANGES
@@ -514,6 +586,8 @@ class Logs(commands.Cog):
                 actions.append(("self_deafen" if after.self_deaf else "self_undeafen", None))
             if before.suppress != after.suppress:
                 actions.append(("suppress" if after.suppress else "unsuppress", None))
+            if after.requested_to_speak_at and before.requested_to_speak_at != after.requested_to_speak_at:
+                actions.append(("speak_request", f"asked to speak in <#{new_channel.id}>"))
             if before.mute != after.mute:
                 actions.append(("server_mute", f"was server muted in <#{new_channel.id}>") if after.mute else ("server_unmute", f"was server unmuted in <#{new_channel.id}>"))
             if before.deaf != after.deaf:
@@ -538,6 +612,32 @@ class Logs(commands.Cog):
 
                 if new_channel:
                     await logs.open_session(member.guild.id, member.id, new_channel.id, now)
+
+    # Soundboard sounds, along with the emojis people can send over a voice channel
+    @commands.Cog.listener()
+    async def on_voice_channel_effect(self, effect: discord.VoiceChannelEffect):
+        if not effect.channel or not logs.is_logged(effect.channel.guild.id):
+            return
+
+        user_id = effect.user.id if effect.user else None
+        details = {
+            "channel_id": effect.channel.id,
+            "emoji": str(effect.emoji) if effect.emoji else None
+        }
+
+        if effect.sound:
+            # Discord's own sounds don't belong to a server, so only their ID is known
+            sound = effect.channel.guild.get_soundboard_sound(effect.sound.id)
+            details["sound_id"] = effect.sound.id
+            details["sound"] = sound.name if sound else None
+            details["volume"] = effect.sound.volume
+            await logs.save_event("voice", "soundboard", effect.channel.guild.id, user_id, details=details)
+            description = f"played {f"the sound **{discord.utils.escape_markdown(sound.name)}**" if sound else "one of Discord's sounds"} in <#{effect.channel.id}>"
+        else:
+            await logs.save_event("voice", "effect", effect.channel.guild.id, user_id, details=details)
+            description = f"sent {effect.emoji or "an effect"} in <#{effect.channel.id}>"
+
+        self._post_action("voice", effect.channel.guild.id, user_id, description)
 
     # =================
     # REACTIONS & POLLS
@@ -581,6 +681,79 @@ class Logs(commands.Cog):
     async def on_raw_poll_vote_remove(self, payload: discord.RawPollVoteActionEvent):
         if self._is_logged(payload.guild_id, payload.channel_id):
             await logs.save_vote(payload.message_id, payload.guild_id, payload.channel_id, payload.user_id, payload.answer_id, "remove")
+
+    # ===================
+    # ACTIVITIES & TYPING
+    # ===================
+
+    # Someone's status or what they're doing changed
+    @commands.Cog.listener()
+    async def on_presence_update(self, before: discord.Member, after: discord.Member):
+        if self.disconnected_at or not self._is_tracked(after):
+            return
+
+        lines = await activity.save_changes(after)
+
+        if not lines:
+            return
+
+        for guild in after.mutual_guilds:
+            if logs.is_logged(guild.id):
+                embed = Embeds.info(f"<@{after.id}>\n{shorten("\n".join(lines), 2000)}")
+                embed.set_footer(text=f"User ID: {after.id}")
+                post_log("activity", embed, guild.id)
+
+    # The raw event is used, as the normal one only works for people the bot has in memory
+    @commands.Cog.listener()
+    async def on_raw_typing(self, payload: discord.RawTypingEvent):
+        if payload.user and payload.user.bot:
+            return
+
+        # Only saved, as there's far too much of it to post
+        if self._is_logged(payload.guild_id, payload.channel_id):
+            await activity.save_typing(payload.user_id, payload.guild_id, payload.channel_id, payload.timestamp)
+
+    # ================
+    # THREADS & EVENTS
+    # ================
+
+    # Someone joined a thread
+    @commands.Cog.listener()
+    async def on_thread_member_join(self, member: discord.ThreadMember):
+        if logs.is_logged(member.thread.guild.id) and not logs.is_log_channel(member.thread):
+            await logs.save_event("threads", "join", member.thread.guild.id, member.id, details={"thread_id": member.thread_id})
+            self._post_action("server", member.thread.guild.id, member.id, f"joined the thread <#{member.thread_id}>")
+
+    # Someone left a thread or was removed from it, Discord doesn't say which
+    @commands.Cog.listener()
+    async def on_thread_member_remove(self, member: discord.ThreadMember):
+        if logs.is_logged(member.thread.guild.id) and not logs.is_log_channel(member.thread):
+            await logs.save_event("threads", "leave", member.thread.guild.id, member.id, details={"thread_id": member.thread_id})
+            self._post_action("server", member.thread.guild.id, member.id, f"left the thread <#{member.thread_id}>")
+
+    # The audit log only has threads that someone archived, not ones that were archived for being inactive
+    @commands.Cog.listener()
+    async def on_thread_update(self, before: discord.Thread, after: discord.Thread):
+        if before.archived != after.archived and logs.is_logged(after.guild.id) and not logs.is_log_channel(after):
+            await logs.save_event("threads", "archive" if after.archived else "unarchive", after.guild.id, details={"thread_id": after.id})
+
+            embed = Embeds.info(f"The thread <#{after.id}> was {"archived" if after.archived else "reopened"}.")
+            embed.set_footer(text=f"Thread ID: {after.id}")
+            post_log("server", embed, after.guild.id)
+
+    # Someone marked themselves as interested in an event
+    @commands.Cog.listener()
+    async def on_scheduled_event_user_add(self, event: discord.ScheduledEvent, user: discord.User):
+        if logs.is_logged(event.guild_id):
+            await logs.save_event("events", "interested", event.guild_id, user.id, details={"event_id": event.id, "name": event.name})
+            self._post_action("server", event.guild_id, user.id, f"is interested in the event **{discord.utils.escape_markdown(event.name)}**")
+
+    # Someone is no longer interested in an event
+    @commands.Cog.listener()
+    async def on_scheduled_event_user_remove(self, event: discord.ScheduledEvent, user: discord.User):
+        if logs.is_logged(event.guild_id):
+            await logs.save_event("events", "uninterested", event.guild_id, user.id, details={"event_id": event.id, "name": event.name})
+            self._post_action("server", event.guild_id, user.id, f"is no longer interested in the event **{discord.utils.escape_markdown(event.name)}**")
 
     # ========
     # COMMANDS
@@ -627,7 +800,7 @@ class Logs(commands.Cog):
         except Exception as e:
             Logger.warning("A critical error occurred whilst saving waiting events, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
 
-    # Marks everyone in voice as still being there, so their session can be closed at the right time if the bot crashes
+    # Marks everyone as still doing the same thing, so their sessions can be closed at the right time if the bot crashes
     @tasks.loop(minutes=1)
     async def session_refresher(self):
         try:
@@ -640,12 +813,35 @@ class Logs(commands.Cog):
 
                 if guild:
                     await logs.refresh_sessions(guild.id, self._get_voice_members(guild))
+
+            await activity.refresh_sessions(self._get_tracked_members())
         except Exception as e:
-            Logger.warning("A critical error occurred whilst refreshing voice sessions, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+            Logger.warning("A critical error occurred whilst refreshing voice & activity sessions, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
 
     # Ensure bot & cache is ready first before task starts
     @session_refresher.before_loop
     async def before_session_refresher(self):
+        await self.bot.wait_until_ready()
+
+    # Run every day to check for new banners, as Discord doesn't say when they change
+    @tasks.loop(hours=24)
+    async def banner_checker(self):
+        try:
+            for member in self._get_tracked_members():
+                # Give up on just this one if it fails
+                try:
+                    await self._check_banner(member)
+                except Exception as e:
+                    Logger.warning(f"\"{member.name}\" (ID: {member.id}) could not have their banner checked. Check log.", str(e), task=True)
+
+                # Avoid getting rate limited
+                await asyncio.sleep(2)
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst checking banners, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @banner_checker.before_loop
+    async def before_banner_checker(self):
         await self.bot.wait_until_ready()
 
     # ================
@@ -656,7 +852,7 @@ class Logs(commands.Cog):
     async def _check_log_channels(self, guild: discord.Guild):
         channels = logs.get_log_channels(guild.id)
 
-        for category in ("bot", "messages", "members", "moderation", "server", "voice"):
+        for category in ("bot", "messages", "members", "moderation", "server", "voice", "activity"):
             channel_id = channels.get(category)
 
             if not channel_id:
@@ -770,6 +966,89 @@ class Logs(commands.Cog):
             embed.set_footer(text=f"User ID: {user.id}")
             post_log("members", embed, mutual_guild_id)
 
+    # Logs a change to someone's profile that would only be an ID, so there is nothing to show for before & after
+    async def _log_other_change(self, user: discord.User | discord.Member, action: str, before, after, guild_id: int = None):
+        guild_ids = [guild.id for guild in user.mutual_guilds if logs.is_logged(guild.id) and guild_id in (None, guild.id)]
+
+        if not guild_ids:
+            return
+
+        await logs.save_event("profiles", action, guild_id, user.id, details={"before": before, "after": after})
+
+        for mutual_guild_id in guild_ids:
+            embed = Embeds.info(f"<@{user.id}> {"changed" if after else "removed"} their {action.replace("_", " ")}.")
+            embed.set_footer(text=f"User ID: {user.id}")
+            post_log("members", embed, mutual_guild_id)
+
+    # Logs someone being given or losing a badge
+    async def _log_badges(self, before: discord.User, after: discord.User):
+        guild_ids = [guild.id for guild in after.mutual_guilds if logs.is_logged(guild.id)]
+
+        if not guild_ids:
+            return
+
+        # Discord has every badge listed, along with whether they have it
+        old = [name for name, enabled in before.public_flags if enabled]
+        new = [name for name, enabled in after.public_flags if enabled]
+        await logs.save_event("members", "badges", user_id=after.id, details={"badges": new})
+
+        for guild_id in guild_ids:
+            embed = Embeds.info(f"<@{after.id}>'s badges changed.")
+            embed.add_field(name="Before", value=", ".join(old).replace("_", " ") or "None")
+            embed.add_field(name="After", value=", ".join(new).replace("_", " ") or "None")
+            embed.set_footer(text=f"User ID: {after.id}")
+            post_log("members", embed, guild_id)
+
+    # Turns an invite into what's needed to tell if it has been used
+    def _get_invite_data(self, invite: discord.Invite) -> dict:
+        return {
+            "uses": invite.uses or 0,
+            "max_uses": invite.max_uses or 0,
+            "inviter_id": invite.inviter.id if invite.inviter else None
+        }
+
+    # Fetch the invite that has been used since this was last checked, or None if that can't be worked out
+    async def _find_used_invite(self, guild: discord.Guild) -> dict | None:
+        if not logs.is_logged(guild.id):
+            return None
+
+        # Only one at a time, or two people joining at once could both get the same one
+        async with self.invite_lock:
+            try:
+                invites = {invite.code: self._get_invite_data(invite) for invite in await guild.invites()}
+
+                # The server's own link isn't included with the rest
+                vanity = await guild.vanity_invite() if "VANITY_URL" in guild.features else None
+
+                if vanity:
+                    invites[vanity.code] = self._get_invite_data(vanity)
+            except Exception as e:
+                Logger.warning(f"Failed to fetch invites for \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
+                return None
+
+            previous = self.invites.get(guild.id)
+            self.invites[guild.id] = invites
+
+            # There is nothing to compare them to the first time
+            if previous is None:
+                return None
+
+            used = [code for code, invite in invites.items() if invite.get("uses") > previous.get(code, {}).get("uses", 0)]
+
+            # Invites disappear once they've been used as many times as they can be
+            used += [code for code, invite in previous.items() if code not in invites and invite.get("max_uses") - invite.get("uses") == 1]
+
+            # More than one means someone else joined whilst the bot was checking
+            if len(used) != 1:
+                return None
+
+            invite = invites.get(used[0]) or previous.get(used[0])
+
+            return {
+                "code": used[0],
+                "inviter_id": invite.get("inviter_id")
+            }
+
     # Logs a change to someone's profile picture, which is saved by its key as that's what the copy in Backblaze is named after
     async def _log_avatar_change(self, user: discord.User | discord.Member, action: str, before: discord.Asset | None, after: discord.Asset | None, guild_id: int = None):
         guild_ids = [guild.id for guild in user.mutual_guilds if logs.is_logged(guild.id) and guild_id in (None, guild.id)]
@@ -784,6 +1063,57 @@ class Logs(commands.Cog):
             embed.set_thumbnail(url=user.display_avatar.url)
             embed.set_footer(text=f"User ID: {user.id}")
             post_log("members", embed, mutual_guild_id, view=create_media_view("user", user.id) if media.is_enabled() else None)
+
+    # Checks if someone has changed their banner, which isn't included in what the bot remembers about them
+    async def _check_banner(self, member: discord.Member):
+        user = await self.bot.fetch_user(member.id)
+
+        # Save a copy, as it might disappear when it's changed again
+        await media.queue_banner(user)
+        changed = await activity.save_banner(user)
+
+        if not changed:
+            return
+
+        for guild in member.mutual_guilds:
+            if not logs.is_logged(guild.id):
+                continue
+
+            embed = Embeds.info(f"<@{user.id}> changed their {changed}.")
+            embed.set_footer(text=f"User ID: {user.id}")
+
+            if user.banner:
+                embed.set_image(url=user.banner.url)
+            post_log("members", embed, guild.id, view=create_media_view("user", user.id) if media.is_enabled() else None)
+
+    # Posts something that someone did
+    def _post_action(self, category: str, guild_id: int, user_id: int | None, description: str):
+        embed = Embeds.info(f"{f"<@{user_id}>" if user_id else "Someone"} {description}.")
+
+        if user_id:
+            embed.set_footer(text=f"User ID: {user_id}")
+        post_log(category, embed, guild_id)
+
+    # Check if a member's activity should be saved. Discord sends it once for every server they're in, so only use one of them
+    def _is_tracked(self, member: discord.Member) -> bool:
+        if member.bot:
+            return False
+
+        guild_ids = [guild.id for guild in member.mutual_guilds if logs.is_logged(guild.id)]
+
+        return bool(guild_ids) and member.guild.id == min(guild_ids)
+
+    # Fetch everyone whose activity should be saved
+    def _get_tracked_members(self) -> list:
+        members = []
+
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                members += [member for member in guild.members if self._is_tracked(member)]
+
+        return members
 
     # Fetch the channel everyone in voice is currently in
     def _get_voice_members(self, guild: discord.Guild) -> dict:
