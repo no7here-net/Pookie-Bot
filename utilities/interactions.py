@@ -191,7 +191,7 @@ class MediaButton(discord.ui.DynamicItem[discord.ui.Button], template=r"media:(?
     def __init__(self, kind: str, reference_id: int):
         super().__init__(discord.ui.Button(
             style=discord.ButtonStyle.gray,
-            label="View media" if kind == "message" else "View profile pictures",
+            label="View media" if kind == "message" else "View profile images",
             custom_id=f"media:{kind}:{reference_id}"
         ))
         self.kind = kind
@@ -402,7 +402,7 @@ def create_offline_view(user_id: int, channel_id: int, message_id: int) -> disco
     view.add_item(OfflineButton("no", user_id, channel_id, message_id))
     return view
 
-# Shows saved media from a message, or someone's saved profile pictures. The interaction must already be deferred
+# Shows saved media from a message, or someone's saved profile pictures & banners. The interaction must already be deferred
 async def send_media(interaction: discord.Interaction, kind: str, reference_id: int):
     try:
         entries = await media.fetch_media(kind, reference_id)

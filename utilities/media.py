@@ -17,7 +17,7 @@
 # ========================================================================
 
 # Handles saving copies of media posted on Discord
-# - Finding media in messages, profile pictures & emojis
+# - Finding media in messages, profile pictures, banners & emojis
 # - Downloading to local disk, then uploading to Backblaze
 # - Keeping images on local disk until they've been scanned
 # - Viewing & removing what has been saved
@@ -184,7 +184,7 @@ async def queue_emoji(emoji_id: int, name: str, animated: bool):
 
     await _queue("emoji", emoji_id, 0, f"emoji:{emoji_id}", f"https://cdn.discordapp.com/emojis/{emoji_id}.{extension}", f"{name}.{extension}")
 
-# Queues someone's profile picture, along with their server one if they have it
+# Queues someone's profile picture, along with their server one & server banner if they have them
 async def queue_avatars(user: discord.User | discord.Member):
     if not is_enabled():
         return
@@ -192,28 +192,35 @@ async def queue_avatars(user: discord.User | discord.Member):
     if user.avatar:
         await _queue_avatar("avatar", user.id, user.avatar)
 
-    if isinstance(user, discord.Member) and user.guild_avatar:
+    # Users don't have anything specific to a server
+    if not isinstance(user, discord.Member):
+        return
+
+    if user.guild_avatar:
         await _queue_avatar("server_avatar", user.id, user.guild_avatar, user.guild.id)
+
+    if user.guild_banner:
+        await _queue_avatar("server_banner", user.id, user.guild_banner, user.guild.id)
 
 # Queues someone's banner, which is only included if they were fetched from Discord rather than the bot's memory
 async def queue_banner(user: discord.User):
     if is_enabled() and user.banner:
         await _queue_avatar("banner", user.id, user.banner)
 
-# Queues the profile picture of everyone who doesn't have theirs saved
+# Queues the profile picture & server banner of everyone who doesn't have theirs saved
 async def queue_missing_avatars(guild: discord.Guild):
     if not is_enabled():
         return
 
     try:
-        saved = {row[0] for row in await fetch_rows("SELECT original_filename FROM media_history WHERE context IN ('avatar', 'server_avatar')")}
+        saved = {row[0] for row in await fetch_rows("SELECT original_filename FROM media_history WHERE context IN ('avatar', 'server_avatar', 'server_banner')")}
     except Exception as e:
         Logger.warning(f"Failed to check which profile pictures are saved for \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
         return
 
     for member in guild.members:
-        for avatar in (member.avatar, member.guild_avatar):
-            if avatar and f"{avatar.key}.{"gif" if avatar.is_animated() else "png"}" not in saved:
+        for image in (member.avatar, member.guild_avatar, member.guild_banner):
+            if image and f"{image.key}.{"gif" if image.is_animated() else "png"}" not in saved:
                 await queue_avatars(member)
 
 # Waits for the attachments in a message to be downloaded before it's deleted, as Discord removes them along with it. Returns whether they all were in time
@@ -244,10 +251,10 @@ async def cancel_messages(message_ids: list):
 # VIEWING
 # =======
 
-# Fetch all media from a message, or every saved profile picture for a user
+# Fetch all media from a message, or every saved profile picture & banner for a user
 async def fetch_media(kind: str, reference_id: int) -> list:
     # Emojis are left out, as they aren't really part of a message
-    contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar', 'banner'"
+    contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar', 'banner', 'server_banner'"
 
     rows = await fetch_rows(f"""
         SELECT h.original_filename, h.status, h.error, h.file_hash, f.status, f.size
@@ -436,7 +443,7 @@ def _is_discord_url(url: str) -> bool:
 
     return parts.scheme == "https" and (host == "cdn.discordapp.com" or host.endswith(".discordapp.net"))
 
-# Queues a single profile picture
+# Queues a single profile picture or banner
 async def _queue_avatar(context: str, user_id: int, avatar: discord.Asset, guild_id: int = None):
     extension = "gif" if avatar.is_animated() else "png"
     url = avatar.replace(size=4096, format=extension).url
