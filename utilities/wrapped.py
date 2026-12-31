@@ -192,7 +192,7 @@ def _add_habits(embed: discord.Embed, guild: discord.Guild, person: dict):
     if person.get("deleted"):
         lines.append(f"Deleted {_count(person.get("deleted"), "message")}")
     if person.get("edited"):
-        lines.append(f"Edited {_count(person.get("edited"), "message")}")
+        lines.append(f"Edited messages {_count(person.get("edited"), "time")}")
     if person.get("profile_changes"):
         lines.append(f"Changed profile {_count(person.get("profile_changes").total(), "time")}")
     _add_field(embed, "Changes", lines)
@@ -283,7 +283,7 @@ def _add_leaderboards(embed: discord.Embed, users: dict, server: dict):
 # Adds an award for whoever does something the most
 def _add_awards(embed: discord.Embed, users: dict):
     _add_award(embed, "Most deleted messages", {user_id: person.get("deleted") for user_id, person in users.items()}, "of their own")
-    _add_award(embed, "Most edited messages", {user_id: person.get("edited") for user_id, person in users.items()}, "edited")
+    _add_award(embed, "Most edits", {user_id: person.get("edited") for user_id, person in users.items()}, "edits")
     _add_award(embed, "Most replies", {user_id: person.get("replied_to").total() for user_id, person in users.items()}, "replies")
     _add_award(embed, "Most reactions given", {user_id: person.get("reactions") for user_id, person in users.items()}, "reactions")
     _add_award(embed, "Most reactions received", {user_id: person.get("reacted_by").total() for user_id, person in users.items()}, "reactions")
