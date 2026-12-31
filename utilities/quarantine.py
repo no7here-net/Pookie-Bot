@@ -185,20 +185,6 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         "forgotten": forgotten
     }
 
-# Times everyone who is still quarantined out again before it ends, as a channel can have permissions of its own for someone
-async def renew_timeouts(guild: discord.Guild):
-    rows = await fetch_rows("SELECT user_id FROM quarantine WHERE guild_id = %s", (guild.id,))
-
-    for row in rows:
-        member = guild.get_member(row[0])
-
-        # Leave anyone who isn't timed out, as someone must have removed it by hand
-        if not member or not member.is_timed_out():
-            continue
-
-        if member.timed_out_until - discord.utils.utcnow() < datetime.timedelta(days=1):
-            await _time_out(member, "Still quarantined.")
-
 # Fetch everyone who is quarantined in a guild, oldest first
 async def quarantine_list(guild_id: int) -> dict:
     try:
