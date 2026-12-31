@@ -46,6 +46,10 @@ from utilities.posts import shorten
 def is_bot_admin(interaction: discord.Interaction) -> bool:
     return is_admin(interaction.user.id)
 
+# Require bot admin / server admin perms for echo & quarantine
+def is_any_admin(interaction: discord.Interaction) -> bool:
+    return is_server_admin(interaction.user)
+
 class Moderation(commands.Cog):
     scam_group = app_commands.Group(name="scam", description="Manage the scams Pookie Bot recognises.")
 
@@ -64,14 +68,8 @@ class Moderation(commands.Cog):
     @app_commands.command(name="echo", description="Echoes a message as Pookie Bot.")
     @app_commands.describe(message="What message you want Pookie Bot to send.", channel="Which channel you want Pookie Bot to send it in.", enable_embed="Whether you want Pookie Bot to place it in an embed.")
     @app_commands.rename(enable_embed="embed")
+    @app_commands.check(is_any_admin)
     async def echo(self, interaction: discord.Interaction, message: str, channel: discord.TextChannel, enable_embed: bool = True):
-        # Require bot admin / server admin perms to run echo command
-        if not is_server_admin(interaction.user):
-            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to send an echo but was blocked as they do not have permission.")
-            embed = Embeds.error("You don't have permission to do that.")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
-
         # Defer response so Discord gives us more time to respond
         await interaction.response.defer(ephemeral=True)
 
@@ -98,14 +96,8 @@ class Moderation(commands.Cog):
 
     @app_commands.command(name="quarantine", description="Lock a compromised account out of the server or let it back in.")
     @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also forgets any scam images learnt from it.")
+    @app_commands.check(is_any_admin)
     async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = "No reason given.", mistake: bool = False):
-        # Require bot admin / server admin perms to manage quarantines
-        if not is_server_admin(interaction.user):
-            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to {action} a quarantine but was blocked as they do not have permission.")
-            embed = Embeds.error("You don't have permission to do that.")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
-
         # Add & remove target a specific user, so one must be provided
         if action in ("add", "remove") and user is None:
             embed = Embeds.error("You must provide a user for this action.")
