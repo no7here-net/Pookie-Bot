@@ -366,6 +366,10 @@ async def fetch_state(name: str) -> str | None:
 
     return rows[0][0] if rows else None
 
+# Remembers which message to catch up from. An older one is kept, as that means catching up from it never finished
+async def save_catch_up_point(message_id: int):
+    await save("INSERT INTO log_state (name, value) VALUES ('catch_up', %s) ON DUPLICATE KEY UPDATE value = LEAST(CAST(value AS UNSIGNED), CAST(VALUES(value) AS UNSIGNED))", (str(message_id),))
+
 # Fetch every channel that was skipped whilst catching up, along with which message to start from
 async def fetch_skipped_channels() -> dict:
     rows = await fetch_rows("SELECT name, value FROM log_state WHERE LEFT(name, 8) = 'skipped_'")

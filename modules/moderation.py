@@ -251,7 +251,8 @@ class Moderation(commands.Cog):
         for server_config in config.get("servers") or []:
             guild = self.bot.get_guild(server_config.get("guild_id"))
 
-            if guild:
+            # Discord can take longer to send the server if it's having problems
+            if guild and not guild.unavailable:
                 self._check_permissions(guild)
 
     @commands.Cog.listener()

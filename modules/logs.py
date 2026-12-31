@@ -59,6 +59,9 @@ class Logs(commands.Cog):
         # When the connection to Discord was lost, or None whilst connected
         self.disconnected_at = None
 
+        # Whether Discord hasn't sent the server yet
+        self.is_waiting = False
+
         # Voice events have to be saved in order, or leaving quickly after joining could end up the wrong way round
         self.voice_lock = asyncio.Lock()
 
@@ -234,6 +237,19 @@ class Logs(commands.Cog):
         # Save anything still waiting first, or the open voice sessions would be out of date
         await logs.retry_unsaved()
 
+        # Remember where to catch up from before anything else, in case something goes wrong before then
+        if points:
+            await logs.save_catch_up_point(min(points))
+
+        # Discord can take longer to send the server if it's having problems. Nothing can be checked until then, so on_guild_available() starts this again
+        guilds = [self.bot.get_guild(server_config.get("guild_id")) for server_config in config.get("servers") or []]
+        self.is_waiting = any(guild and guild.unavailable for guild in guilds)
+
+        if self.is_waiting:
+            self.catch_up_point = min(points, default=None)
+            Logger.warning("Discord hasn't sent the server yet. Logging will start once it does.")
+            return
+
         for server_config in config.get("servers") or []:
             guild = self.bot.get_guild(server_config.get("guild_id"))
 
@@ -260,6 +276,12 @@ class Logs(commands.Cog):
 
             if guild:
                 await media.queue_missing_avatars(guild)
+
+    # Runs for every server when connecting, so only do something if on_ready() was too early
+    @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild):
+        if self.is_waiting:
+            await self.on_ready()
 
     @commands.Cog.listener()
     async def on_disconnect(self):
@@ -863,8 +885,8 @@ class Logs(commands.Cog):
     @tasks.loop(minutes=1)
     async def session_refresher(self):
         try:
-            # What the bot remembers is out of date whilst it's disconnected
-            if self.disconnected_at:
+            # What the bot remembers is out of date whilst it's disconnected, and there's nothing to go by until the server has loaded
+            if self.disconnected_at or self.is_waiting:
                 return
 
             for server_config in config.get("servers") or []:
@@ -1296,7 +1318,13 @@ class Logs(commands.Cog):
     async def _catch_up(self, message_id: int):
         async with self.catch_up_lock:
             # Remember where it's up to, as newer messages will already be saved if it's interrupted
-            await logs.save_state("catch_up", str(message_id))
+            await logs.save_catch_up_point(message_id)
+
+            # Start from further back if the last time didn't finish
+            try:
+                message_id = min(message_id, int(await logs.fetch_state("catch_up") or message_id))
+            except Exception as e:
+                Logger.warning("Failed to check if catching up finished last time. Check log.", str(e))
 
             # Go back an extra 5 minutes, as messages aren't always saved in the order they were sent
             after = discord.Object(id=discord.utils.time_snowflake(discord.utils.snowflake_time(message_id) - datetime.timedelta(minutes=5)))
