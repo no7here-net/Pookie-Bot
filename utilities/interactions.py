@@ -491,8 +491,11 @@ class WrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrappe
 
     @handle_errors
     async def callback(self, interaction: discord.Interaction):
-        # Prevent Discord timing out
-        await interaction.response.defer()
+        # Prevent Discord timing out. Shared ones open a private copy, or it would change page for everyone else
+        if interaction.message.flags.ephemeral:
+            await interaction.response.defer()
+        else:
+            await interaction.response.defer(ephemeral=True, thinking=True)
 
         await send_wrapped(interaction, self.year, self.user_id, self.page)
 

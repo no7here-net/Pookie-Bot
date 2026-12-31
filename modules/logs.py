@@ -193,7 +193,7 @@ class Logs(commands.Cog):
         deleted = await logs.delete_user_logs(user.id) + await media.delete_user_media(user.id)
 
         # Remove them from wrapped too
-        clear_cache()
+        await clear_cache()
 
         Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) deleted all data logged about \"{user.name}\" (ID: {user.id}).")
         embed = Embeds.success(f"Deleted {deleted} entries about <@{user.id}>. Anything already posted to a log channel has to be deleted by hand.")

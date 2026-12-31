@@ -125,7 +125,7 @@ class Stats(commands.Cog):
 
                 # Someone might have looked at it right before midnight, so work it out again
                 await update_deletion_counts(guild)
-                clear_cache()
+                await clear_cache()
                 embed = await build_page(self.bot, guild, year, 0, "overview")
 
                 if embed:
