@@ -243,6 +243,36 @@ class Invites(commands.Cog):
 
         Logger.info(f"\"{member.name}\" (ID: {member.id}) left \"{member.guild.name}\" (ID: {member.guild.id}) whilst pending verification. The gatekeeper timer still applies.")
 
+    # Stops waiting for a pending member once they're given the verified role by hand, or they'd still be banned if they left
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        server_config = get_guild_config(after.guild.id)
+        role = after.guild.get_role(((server_config or {}).get("roles") or {}).get("verified"))
+
+        if not role or role in before.roles or role not in after.roles:
+            return
+
+        # The bot removes anyone it verifies itself & writes its own message, so give it a moment to do that first
+        await asyncio.sleep(5)
+        member = after.guild.get_member(after.id)
+
+        # They might have left or lost the role again since
+        if not member or role not in member.roles:
+            return
+
+        join_state = await fetch_join_state(member.guild.id, member.id)
+
+        if not join_state.get("pending_join_time"):
+            return
+
+        try:
+            await clear_verification_state(member.guild.id, member.id)
+        except Exception as e:
+            Logger.warning(f"\"{member.name}\" (ID: {member.id}) was verified by hand but could not be removed from pending verifications. It will be tried again within the hour. Check log.", str(e))
+            return
+
+        await self._retire_join_message(member.guild, server_config, join_state.get("pending_message_id"), Embeds.info(f"<@{member.id}> was verified by hand."))
+        Logger.info(f"\"{member.name}\" (ID: {member.id}) was verified by hand in \"{member.guild.name}\" (ID: {member.guild.id}).")
 
     # Stops waiting for a pending member once they're banned, whoever it was done by
     @commands.Cog.listener()
