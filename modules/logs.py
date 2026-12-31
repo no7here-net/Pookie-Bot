@@ -236,7 +236,7 @@ class Logs(commands.Cog):
             if guild:
                 await self._check_access(guild, min(points, default=None))
 
-        # Save everyone's profile picture, as the old one might disappear when it's changed
+        # Save everyone's profile picture & server banner, as the old one might disappear when it's changed
         for server_config in config.get("servers") or []:
             guild = self.bot.get_guild(server_config.get("guild_id"))
 
@@ -454,9 +454,12 @@ class Logs(commands.Cog):
             await self._log_avatar_change(after, "server_avatar", before.guild_avatar, after.guild_avatar, after.guild.id)
 
         if before.guild_banner != after.guild_banner:
-            old_banner = before.guild_banner.key if before.guild_banner else None
-            new_banner = after.guild_banner.key if after.guild_banner else None
-            await self._log_other_change(after, "server_banner", old_banner, new_banner, after.guild.id)
+            await media.queue_avatars(after)
+            await logs.save_event("profiles", "server_banner", after.guild.id, after.id, details={
+                "before": before.guild_banner.key if before.guild_banner else None,
+                "after": after.guild_banner.key if after.guild_banner else None
+            })
+            self._post_banner(after, "server banner", after.guild_banner, after.guild.id)
 
         if before.pending and not after.pending:
             await logs.save_event("members", "accepted_rules", after.guild.id, after.id)
@@ -1098,15 +1101,21 @@ class Logs(commands.Cog):
             return
 
         for guild in member.mutual_guilds:
-            if not logs.is_logged(guild.id):
-                continue
+            if logs.is_logged(guild.id):
+                self._post_banner(user, changed, user.banner, guild.id)
 
-            embed = Embeds.info(f"<@{user.id}> changed their {changed}.")
-            embed.set_footer(text=f"User ID: {user.id}")
+    # Posts someone's new banner, which is None if they removed it
+    def _post_banner(self, user: discord.User | discord.Member, name: str, banner: discord.Asset | None, guild_id: int):
+        # Having no banner doesn't mean they removed it if only their profile colour changed
+        is_removed = not banner and name != "profile colour"
 
-            if user.banner:
-                embed.set_image(url=user.banner.url)
-            post_log("members", embed, guild.id, view=create_media_view("user", user.id) if media.is_enabled() else None)
+        embed = Embeds.info(f"<@{user.id}> {"removed" if is_removed else "changed"} their {name}.")
+        embed.set_footer(text=f"User ID: {user.id}")
+
+        if banner:
+            embed.set_image(url=banner.url)
+
+        post_log("members", embed, guild_id, view=create_media_view("user", user.id) if media.is_enabled() else None)
 
     # Posts something that someone did
     def _post_action(self, category: str, guild_id: int, user_id: int | None, description: str):
