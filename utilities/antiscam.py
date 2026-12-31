@@ -137,7 +137,7 @@ def check_message(message: discord.Message) -> dict | None:
         }
 
     # Short messages without anything attached could easily be the same by accident
-    if not message.attachments and not has_text:
+    if not message.attachments and not has_text and not _has_gif(message.content):
         return None
 
     # There's no reason to send something short to several channels & edit all of them to say the same thing, so this only has to be quick if they're different
@@ -157,8 +157,8 @@ def check_message(message: discord.Message) -> dict | None:
 
     duplicate_limit = antiscam.get("duplicate_channels") or 3
 
-    # Every screenshot from the same device has the same dimensions, so images without any text have to be in more channels too
-    if not has_text and not _is_same_file(duplicates):
+    # Every screenshot from the same device has the same dimensions & anyone could have a favourite GIF, so these have to be in more channels
+    if not has_text and (not message.attachments or not _is_same_file(duplicates)):
         duplicate_limit += 1
 
     if len(channels) >= duplicate_limit:
@@ -697,12 +697,17 @@ def _is_triggered(message: discord.Message) -> bool:
     # Anything else could be an answer to what someone has just said in the same channel
     return any(other.channel.id == message.channel.id and not other.author.bot and 0 <= (message.created_at - other.created_at).total_seconds() <= 10 for other in _recent)
 
+# Check if a message has a GIF from Discord's GIF picker in it
+def _has_gif(content: str) -> bool:
+    return bool(re.search(r"https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/", content))
+
 # Check if a message has enough text in it to mean something
 def _has_text(content: str) -> bool:
-    # Anyone could use the same emoji, mention or GIF in several channels
+    # Leave out emojis, mentions of one person & GIFs, as anyone could use the same one in several channels
     content = re.sub(r"<a?:\w+:\d+>|<@!?\d+>|https?://(www\.)?(tenor\.com/view|giphy\.com/gifs|klipy\.com/gifs?)/\S+", "", content)
     content = " ".join(content.split())
 
+    # Mentions of everyone, here & roles still count, as scams use them a lot
     return "@" in content or len(content) >= 10
 
 # Fetch when a message last changed, as an edited one is treated as if it had only just been sent. Bots edit theirs all the time, so that doesn't count
