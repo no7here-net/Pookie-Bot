@@ -36,6 +36,10 @@ from utilities.helpers import is_admin
 from utilities.database import fetch_linked_users
 from utilities.minecraft import whitelist_logic, blacklist_logic, check_rcon, unwhitelist_user
 
+# Require bot admin / user ban perms for the blacklist
+def can_blacklist(interaction: discord.Interaction) -> bool:
+    return interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)
+
 class Minecraft(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -98,45 +102,39 @@ class Minecraft(commands.Cog):
     @app_commands.command(name="blacklist", description="Add or remove an account from the Minecraft server blacklist.")
     @app_commands.describe(mc_username="Minecraft username to target.", action="Whether to add or remove the account from the blacklist.", reason="Why you're taking this action.")
     @app_commands.rename(mc_username="username")
+    @app_commands.check(can_blacklist)
     async def blacklist(self, interaction: discord.Interaction, action: Literal["add", "remove"], mc_username: str, reason: str):
-        # Require bot admin / user ban perms to run ban action
-        if not (interaction.user.guild_permissions.ban_members or is_admin(interaction.user.id)):
-            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to {action.lower()} the Minecraft account \"{mc_username}\" for the reason \"{reason}\" but was blocked as they do not have permission.")
-            embed = Embeds.error("You don't have permission to do that.")
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-            return
-        else:
-            # Prevent Discord timing out
-            await interaction.response.defer(ephemeral=True)
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
 
-            # Send info to logic
-            result = await blacklist_logic(self.bot, action, interaction.guild.id, interaction.user.id, mc_username, reason)
+        # Send info to logic
+        result = await blacklist_logic(self.bot, action, interaction.guild.id, interaction.user.id, mc_username, reason)
 
-            if not result.get("success"):
-                # Error message already ends with a full stop
-                embed = Embeds.error(result.get("error"))
-
-                await interaction.followup.send(embed=embed, ephemeral=True)
-                return
-
-            # Build description per action to make wording match what happened
-            if action == "add":
-                discord_link = f" Linked Discord account <@{result.get('user_id')}> was unlinked & removed from the whitelist." if result.get("user_id") else ""
-
-                description = f"`{mc_username}` (`{result.get('uuid')}`) blacklisted.{discord_link}"
-            else:
-                discord_link = f" The ban was linked to <@{result.get('user_id')}>." if result.get("user_id") else ""
-                banned_by = f" Originally banned by <@{result.get('added_by_id')}>." if result.get("added_by_id") else ""
-
-                description = f"`{mc_username}` (`{result.get('uuid')}`) removed from the blacklist.{discord_link}{banned_by}"
-
-            embed = Embeds.success(description)
-
-            # Catch incase unable to find avatar of skin from either API
-            if result.get("avatar"):
-                embed.set_thumbnail(url=result.get("avatar"))
+        if not result.get("success"):
+            # Error message already ends with a full stop
+            embed = Embeds.error(result.get("error"))
 
             await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        # Build description per action to make wording match what happened
+        if action == "add":
+            discord_link = f" Linked Discord account <@{result.get('user_id')}> was unlinked & removed from the whitelist." if result.get("user_id") else ""
+
+            description = f"`{mc_username}` (`{result.get('uuid')}`) blacklisted.{discord_link}"
+        else:
+            discord_link = f" The ban was linked to <@{result.get('user_id')}>." if result.get("user_id") else ""
+            banned_by = f" Originally banned by <@{result.get('added_by_id')}>." if result.get("added_by_id") else ""
+
+            description = f"`{mc_username}` (`{result.get('uuid')}`) removed from the blacklist.{discord_link}{banned_by}"
+
+        embed = Embeds.success(description)
+
+        # Catch incase unable to find avatar of skin from either API
+        if result.get("avatar"):
+            embed.set_thumbnail(url=result.get("avatar"))
+
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
     # Clean up the whitelist when a member leaves, is kicked or banned
     @commands.Cog.listener()
@@ -341,9 +339,11 @@ class Minecraft(commands.Cog):
                 history = [stamp for stamp in self.rename_history.get(channel_id, []) if now - stamp < 600]
 
                 if len(history) < 2:
+                    # Failed ones count too, or it would be tried again every 30 seconds
+                    history.append(now)
+
                     try:
                         await channel.edit(name=new_status)
-                        history.append(now)
                     except Exception:
                         Logger.warning(f"Minecraft server VC status update failed for channel (ID: {channel_id}).", task=True)
 

@@ -122,9 +122,12 @@ class Logger:
 
         # Pass it on to Discord, unless it's about posting to Discord failing as that would never end
         if post:
-            if cls._listener:
+            # Another thread could remove it at any moment whilst shutting down
+            listener = cls._listener
+
+            if listener:
                 try:
-                    cls._listener(label, message, output)
+                    listener(label, message, output)
                 except Exception as e:
                     # Logging something should never be what causes an error, such as another thread doing it whilst shutting down
                     cls._print_fallback("Failed to pass an entry on to Discord.", e)

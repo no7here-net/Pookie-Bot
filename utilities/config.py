@@ -107,6 +107,11 @@ def _validate(new_config: dict) -> str | None:
         if isinstance(servers, dict):
             sections.update({f"minecraft.servers.{name}": server for name, server in servers.items()})
 
+    # These are gone through one at a time
+    for key, value in (("servers", new_config.get("servers")), ("admins", new_config.get("admins")), ("antiscam.automod_rules", (new_config.get("antiscam") or {}).get("automod_rules") if isinstance(new_config.get("antiscam"), dict) else None)):
+        if value is not None and not isinstance(value, list):
+            return f"\"{key}\" must be a list, but was {value!r}"
+
     # Missing sections are fine, but anything else has to be an object
     for key, value in sections.items():
         if value is not None and not isinstance(value, dict):
@@ -117,9 +122,13 @@ def _validate(new_config: dict) -> str | None:
     if error:
         return error
 
-    # These are only needed if Gemini is turned on
     ai = (new_config.get("antiscam") or {}).get("ai") or {}
 
+    for key in ("scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence"):
+        if (ai.get(key) or 0) > 100:
+            return f"\"antiscam.ai.{key}\" can't be more than 100, but was {ai.get(key)!r}"
+
+    # These are only needed if Gemini is turned on
     for key in ("url", "decision_model", "thinking_model"):
         if ai.get("enabled") and (not ai.get(key) or not isinstance(ai.get(key), str)):
             return f"\"antiscam.ai.{key}\" must be text, but was {ai.get(key)!r}"
@@ -138,9 +147,15 @@ def _validate(new_config: dict) -> str | None:
             return f"colour \"{name}\" must be 6 HEX characters in quotes, but was {colour!r}"
 
     # Text such as "false" would otherwise count as being turned on
-    for name, value in ((new_config.get("wrapped") or {}).get("include") or {}).items():
+    switches = {f"wrapped.include.{name}": value for name, value in ((new_config.get("wrapped") or {}).get("include") or {}).items()}
+    switches.update({f"modules.{name}": value for name, value in (new_config.get("modules") or {}).items()})
+
+    if "enabled" in ai:
+        switches["antiscam.ai.enabled"] = ai.get("enabled")
+
+    for key, value in switches.items():
         if not isinstance(value, bool):
-            return f"\"wrapped.include.{name}\" must be true or false, but was {value!r}"
+            return f"\"{key}\" must be true or false, but was {value!r}"
 
     timezone = (new_config.get("wrapped") or {}).get("timezone")
 

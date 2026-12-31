@@ -501,8 +501,8 @@ async def unwhitelist_user(client: discord.Client, user_id: int, context: str, t
                     # Remove the link from the database
                     await cur.execute("DELETE FROM mc_accounts WHERE user_id = %s", (user_id,))
 
-                    # allow_missing tolerates the account already being gone server-side, as the goal state is "not whitelisted"
-                    if not await _execute_list_command("whitelist", "remove", target, allow_missing=True):
+                    # allow_missing tolerates the account already being gone server-side, as the goal state is "not whitelisted". Without a username there's no way of telling if it was found
+                    if not await _execute_list_command("whitelist", "remove", target, allow_missing=bool(mc_username)):
                         Logger.warning(f"\"{username}\" (ID: {user_id}) could not have their Minecraft account \"{mc_username or "unknown"}\" (UUID: {mc_uuid}) removed from the whitelist ({context}). Manual correction required.", task=task)
                         await conn.rollback()
                         return False
@@ -734,11 +734,11 @@ def _sync_check_rcon(host: str, port: int, password: str, command: str = None, t
                 mcr.command(command)
             _rcon_failure_logged.discard(target)
             return True
-    except Exception:
+    except Exception as e:
         if target not in _rcon_failure_logged:
             # Add server to list of failed servers
             _rcon_failure_logged.add(target)
 
             # Send a warning to the log file / terminal
-            Logger.warning(f"RCON check failed for \"{target}\".", task=task)
+            Logger.warning(f"RCON check failed for \"{target}\". Check log.", str(e) or type(e).__name__, task=task)
         return False
