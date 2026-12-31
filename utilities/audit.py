@@ -188,6 +188,8 @@ def _simplify(value):
         return value.to_metadata_dict()
     elif isinstance(value, discord.Asset):
         return value.key
+    elif isinstance(value, discord.PartialEmoji):
+        return value.id or value.name
 
     # Everything else that isn't text or a number has an ID, such as channels & roles
     return getattr(value, "id", value)

@@ -221,7 +221,9 @@ async def queue_missing_avatars(guild: discord.Guild):
     for member in guild.members:
         for image in (member.avatar, member.guild_avatar, member.guild_banner):
             if image and f"{image.key}.{"gif" if image.is_animated() else "png"}" not in saved:
+                # This covers all of them, so there's no need to check the rest
                 await queue_avatars(member)
+                break
 
 # Waits for the attachments in a message to be downloaded before it's deleted, as Discord removes them along with it. Returns whether they all were in time
 async def wait_for_message(message: discord.Message, seconds: int) -> bool:

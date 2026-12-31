@@ -547,6 +547,10 @@ class Logs(commands.Cog):
             changes = {}
             Logger.warning(f"Failed to read what changed in an audit log entry (ID: {entry.id}). Check log.", str(e) or type(e).__name__)
 
+        # Forget invites that were deleted, or they'd look like they had been used
+        if entry.action.name == "invite_delete":
+            self.invites.get(entry.guild.id, {}).pop((changes.get("code") or [None])[0], None)
+
         description = describe_moderation(entry, target_id)
         channel = getattr(entry.extra, "channel", None)
 
@@ -751,12 +755,28 @@ class Logs(commands.Cog):
     # The audit log only has threads that someone archived, not ones that were archived for being inactive
     @commands.Cog.listener()
     async def on_thread_update(self, before: discord.Thread, after: discord.Thread):
-        if before.archived != after.archived and logs.is_logged(after.guild.id) and not logs.is_log_channel(after):
-            await logs.save_event("threads", "archive" if after.archived else "unarchive", after.guild.id, details={"thread_id": after.id})
+        if after.archived and not before.archived and logs.is_logged(after.guild.id) and not logs.is_log_channel(after):
+            await logs.save_event("threads", "archive", after.guild.id, details={"thread_id": after.id})
 
-            embed = Embeds.info(f"The thread <#{after.id}> was {"archived" if after.archived else "reopened"}.")
+            embed = Embeds.info(f"The thread <#{after.id}> was archived.")
             embed.set_footer(text=f"Thread ID: {after.id}")
             post_log("server", embed, after.guild.id)
+
+    # Archived threads aren't kept in memory, so Discord updating one that isn't there means it was reopened
+    @commands.Cog.listener()
+    async def on_raw_thread_update(self, payload: discord.RawThreadUpdateEvent):
+        if payload.thread or (payload.data.get("thread_metadata") or {}).get("archived"):
+            return
+
+        # Skip threads in log channels
+        if not logs.is_logged(payload.guild_id, payload.thread_id) or not logs.is_logged(payload.guild_id, payload.parent_id):
+            return
+
+        await logs.save_event("threads", "unarchive", payload.guild_id, details={"thread_id": payload.thread_id})
+
+        embed = Embeds.info(f"The thread <#{payload.thread_id}> was reopened.")
+        embed.set_footer(text=f"Thread ID: {payload.thread_id}")
+        post_log("server", embed, payload.guild_id)
 
     # Someone marked themselves as interested in an event
     @commands.Cog.listener()
@@ -1000,8 +1020,11 @@ class Logs(commands.Cog):
 
         await logs.save_event("profiles", action, guild_id, user.id, details={"before": before, "after": after})
 
+        # Someone else can change a nickname, and this doesn't say who did
+        description = f"<@{user.id}>'s nickname was changed." if action == "nickname" else f"<@{user.id}> changed their {action.replace("_", " ")}."
+
         for mutual_guild_id in guild_ids:
-            embed = Embeds.info(f"<@{user.id}> changed their {action.replace("_", " ")}.")
+            embed = Embeds.info(description)
             embed.add_field(name="Before", value=discord.utils.escape_markdown(before or "None"))
             embed.add_field(name="After", value=discord.utils.escape_markdown(after or "None"))
             embed.set_footer(text=f"User ID: {user.id}")
@@ -1045,7 +1068,8 @@ class Logs(commands.Cog):
         return {
             "uses": invite.uses or 0,
             "max_uses": invite.max_uses or 0,
-            "inviter_id": invite.inviter.id if invite.inviter else None
+            "inviter_id": invite.inviter.id if invite.inviter else None,
+            "expires_at": invite.expires_at
         }
 
     # Fetch the invite that has been used since this was last checked, or None if that can't be worked out
@@ -1076,8 +1100,10 @@ class Logs(commands.Cog):
 
             used = [code for code, invite in invites.items() if invite.get("uses") > previous.get(code, {}).get("uses", 0)]
 
-            # Invites disappear once they've been used as many times as they can be
-            used += [code for code, invite in previous.items() if code not in invites and invite.get("max_uses") - invite.get("uses") == 1]
+            # Invites disappear once they've been used as many times as they can be, but also when they expire
+            now = discord.utils.utcnow()
+            gone = {code: invite for code, invite in previous.items() if code not in invites and not (invite.get("expires_at") and invite.get("expires_at") <= now)}
+            used += [code for code, invite in gone.items() if invite.get("max_uses") - invite.get("uses") == 1]
 
             # More than one means someone else joined whilst the bot was checking
             if len(used) != 1:
