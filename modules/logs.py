@@ -72,6 +72,9 @@ class Logs(commands.Cog):
         # Starts keeping voice & activity sessions up to date when cog starts
         self.session_refresher.start()
 
+        # Starts updating how many messages moderators deleted when cog starts
+        self.deletion_counter.start()
+
         # Starts checking for new banners when cog starts
         self.banner_checker.start()
 
@@ -91,6 +94,7 @@ class Logs(commands.Cog):
     async def cog_unload(self):
         self.unsaved_retry.cancel()
         self.session_refresher.cancel()
+        self.deletion_counter.cancel()
         self.banner_checker.cancel()
         await media.stop()
 
@@ -842,6 +846,24 @@ class Logs(commands.Cog):
     # Ensure bot & cache is ready first before task starts
     @banner_checker.before_loop
     async def before_banner_checker(self):
+        await self.bot.wait_until_ready()
+
+    # Run every half hour to finish counting moderator deletions, as Discord doesn't say when it adds more to one
+    @tasks.loop(minutes=30)
+    async def deletion_counter(self):
+        try:
+            for server_config in config.get("servers") or []:
+                guild = self.bot.get_guild(server_config.get("guild_id"))
+
+                # Check everything the first time in case the bot was offline, which is 45 days as that's how long Discord keeps them
+                if guild:
+                    await logs.update_deletion_counts(guild, 45 if self.deletion_counter.current_loop == 0 else 1)
+        except Exception as e:
+            Logger.warning("A critical error occurred whilst counting moderator deletions, but was caught by the global task exception capture to prevent the task stopping.", str(e), task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @deletion_counter.before_loop
+    async def before_deletion_counter(self):
         await self.bot.wait_until_ready()
 
     # ================

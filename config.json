@@ -96,7 +96,24 @@
     "wrapped": {
         "timezone": "Europe/London",
         "first_year": 2027,
-        "cache_minutes": 10
+        "cache_minutes": 10,
+        "include": {
+            "messages": true,
+            "channels": true,
+            "words": true,
+            "emojis": true,
+            "gifs": true,
+            "files": true,
+            "people": true,
+            "reactions": true,
+            "voice": true,
+            "commands": true,
+            "active_times": true,
+            "deleted_messages": true,
+            "edited_messages": true,
+            "profile_changes": true,
+            "members": true
+        }
     },
     "customisation": {
         "colours": {

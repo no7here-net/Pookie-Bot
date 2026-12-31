@@ -31,7 +31,7 @@ from discord.ext import commands, tasks
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config
-from utilities.logs import fetch_state, save_state
+from utilities.logs import fetch_state, save_state, update_deletion_counts
 from utilities.stats import clear_cache, get_current_year, get_first_year, get_timezone, get_year_start
 from utilities.wrapped import build_page
 from utilities.interactions import WrappedButton, MyWrappedButton, create_wrapped_view, send_wrapped
@@ -124,6 +124,7 @@ class Stats(commands.Cog):
                     continue
 
                 # Someone might have looked at it right before midnight, so work it out again
+                await update_deletion_counts(guild)
                 clear_cache()
                 embed = await build_page(self.bot, guild, year, 0, "overview")
 

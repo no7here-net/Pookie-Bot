@@ -93,6 +93,9 @@ def _validate(new_config: dict) -> str | None:
     customisation = new_config.get("customisation") or {}
     sections = {key: new_config.get(key) for key in ("auth", "modules", "minecraft", "media", "quarantine", "antiscam", "wrapped", "customisation")}
 
+    if isinstance(new_config.get("wrapped"), dict):
+        sections["wrapped.include"] = new_config.get("wrapped").get("include")
+
     if isinstance(customisation, dict):
         sections.update({key: customisation.get(key) for key in ("emojis", "colours")})
     if isinstance(new_config.get("antiscam"), dict):
@@ -133,6 +136,11 @@ def _validate(new_config: dict) -> str | None:
         # Colours are optional, as there's a default
         if colour and not (isinstance(colour, str) and re.fullmatch(r"[0-9a-fA-F]{6}", colour)):
             return f"colour \"{name}\" must be 6 HEX characters in quotes, but was {colour!r}"
+
+    # Text such as "false" would otherwise count as being turned on
+    for name, value in ((new_config.get("wrapped") or {}).get("include") or {}).items():
+        if not isinstance(value, bool):
+            return f"\"wrapped.include.{name}\" must be true or false, but was {value!r}"
 
     timezone = (new_config.get("wrapped") or {}).get("timezone")
 

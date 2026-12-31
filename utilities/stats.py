@@ -178,17 +178,20 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     if channel_id not in hidden:
                         users[user_id]["edited"] += count
 
-                # Fetch how many of their own messages people deleted. Discord only logs it when someone else did it, so leave out anything within 10 seconds of that
+                # Fetch how many messages moderators deleted from each person
+                await cur.execute("""
+                    SELECT user_id, CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED), CAST(SUM(JSON_VALUE(details, '$.count')) AS UNSIGNED)
+                    FROM event_logs
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND category = 'moderation' AND action = 'message_delete'
+                    GROUP BY user_id, JSON_VALUE(details, '$.channel_id')
+                """, (guild.id, start, end,))
+                moderated = {(user_id, channel_id): count for user_id, channel_id, count in await cur.fetchall()}
+
+                # Fetch every message that was deleted, besides bulk deletions & ones removed by a ban
                 await cur.execute("""
                     SELECT d.user_id, d.channel_id, COUNT(*)
                     FROM message_logs d
                     WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.is_bot = FALSE AND d.user_id != 0
-                    AND NOT EXISTS (
-                        SELECT 1 FROM event_logs e
-                        WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_delete' AND e.user_id = d.user_id
-                        AND CAST(JSON_VALUE(e.details, '$.channel_id') AS UNSIGNED) = d.channel_id
-                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
-                    )
                     AND NOT EXISTS (
                         SELECT 1 FROM event_logs e
                         WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_bulk_delete' AND e.user_id = d.channel_id
@@ -203,8 +206,9 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                 """, (guild.id, start, end,))
 
                 for user_id, channel_id, count in await cur.fetchall():
+                    # Discord doesn't say when someone deletes their own message, so it's whatever is left over
                     if channel_id not in hidden:
-                        users[user_id]["deleted"] += count
+                        users[user_id]["deleted"] += max(count - moderated.get((user_id, channel_id), 0), 0)
 
                 # Fetch commands, besides the admin ones for logs
                 await cur.execute("""
@@ -245,6 +249,10 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         server["member_changes"][action] += count
                     elif user_id not in bots:
                         users[user_id]["profile_changes"][action] += count
+
+        # Empty anything that's turned off, as wrapped leaves out whatever is empty
+        for stats in (server, *users.values()):
+            _remove_excluded(stats)
 
         result = {
             "worked_out_at": time.monotonic(),
@@ -293,6 +301,47 @@ def get_top_words(words: Counter, amount: int) -> list:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Empties anything that's turned off for wrapped in config.json
+def _remove_excluded(stats: dict):
+    include = (config.get("wrapped") or {}).get("include") or {}
+    empty = _create_stats()
+    keys = []
+
+    # Anything that isn't in the config is included
+    if not include.get("messages", True):
+        keys += ["messages", "days", "weekdays", "hours", "months", "longest_message", "first_message"]
+    if not include.get("channels", True):
+        keys += ["channels"]
+    if not include.get("words", True):
+        keys += ["words", "questions", "laughs", "shouts", "links", "longest_message"]
+    if not include.get("emojis", True):
+        keys += ["emojis"]
+    if not include.get("gifs", True):
+        keys += ["gifs"]
+    if not include.get("files", True):
+        keys += ["files"]
+    if not include.get("people", True):
+        keys += ["replied_to", "replied_by", "reply_pairs", "reacted_to", "reacted_by", "voice_with", "voice_pairs"]
+    if not include.get("reactions", True):
+        keys += ["reactions", "reacted_to", "reacted_by", "top_message"]
+    if not include.get("voice", True):
+        keys += ["voice", "voice_channels", "voice_with", "voice_pairs", "voice_actions", "longest_call"]
+    if not include.get("commands", True):
+        keys += ["commands"]
+    if not include.get("active_times", True):
+        keys += ["days", "weekdays", "hours", "months"]
+    if not include.get("deleted_messages", True):
+        keys += ["deleted"]
+    if not include.get("edited_messages", True):
+        keys += ["edited"]
+    if not include.get("profile_changes", True):
+        keys += ["profile_changes"]
+    if not include.get("members", True):
+        keys += ["member_changes"]
+
+    for key in keys:
+        stats[key] = empty.get(key)
 
 # Creates empty stats for a person or the server
 def _create_stats() -> dict:
