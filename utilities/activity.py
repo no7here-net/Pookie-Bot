@@ -39,6 +39,9 @@ _current = {}
 # Whether that matches the database, nothing is saved until it does
 _is_synced = False
 
+# Whether an activity that couldn't be read has already been logged, so it isn't repeated
+_failure_logged = False
+
 # Changes have to be saved in order, or something could be closed before it was opened
 _lock = asyncio.Lock()
 
@@ -53,58 +56,19 @@ def get_status(member: discord.Member) -> dict:
 
 # Fetch everything someone is doing, by what tells each one apart from the others
 def get_activities(member: discord.Member) -> dict:
+    global _failure_logged
+
     activities = {}
 
     for activity in member.activities:
-        # Each song is its own session
-        if isinstance(activity, discord.Spotify):
-            # Discord doesn't always say when it started or ends
-            try:
-                duration = activity.duration.total_seconds()
-            except KeyError:
-                duration = None
-
-            kind = "listening"
-            name = "Spotify"
-            source = f"spotify:{activity.track_id}"
-            details = {
-                "track_id": activity.track_id,
-                "title": activity.title,
-                "artists": activity.artists,
-                "album": activity.album,
-                "cover_url": activity.album_cover_url,
-                "duration": duration
-            }
-
-        # Custom statuses can be only an emoji or only text
-        elif isinstance(activity, discord.CustomActivity):
-            kind = "custom"
-            name = activity.name or ""
-            source = f"custom:{name}:{activity.emoji}"
-            details = {
-                "emoji": activity.emoji.name if activity.emoji else None,
-                "emoji_id": activity.emoji.id if activity.emoji else None
-            }
-
-        # Games & everything else, leaving out details when telling them apart as those can change every few seconds
-        else:
-            kind = activity.type.name
-            name = activity.name or "Unknown"
-            source = f"{kind}:{name}"
-            details = {
-                "details": getattr(activity, "details", None),
-                "state": getattr(activity, "state", None),
-                "platform": getattr(activity, "platform", None),
-                "url": getattr(activity, "url", None),
-                "game": getattr(activity, "game", None),
-                "application_id": getattr(activity, "application_id", None)
-            }
-
-        activities[hashlib.sha256(source.encode()).hexdigest()] = {
-            "type": kind,
-            "name": name[:255],
-            "details": details
-        }
+        # Skip any that can't be read, as one person's shouldn't stop everyone else's from being saved
+        try:
+            key, details = _read_activity(activity)
+            activities[key] = details
+        except Exception as e:
+            if not _failure_logged:
+                _failure_logged = True
+                Logger.warning(f"Failed to read what \"{member.name}\" (ID: {member.id}) is doing, so it was skipped. Any others will be skipped without a warning. Check log.", str(e) or type(e).__name__)
 
     return activities
 
@@ -394,6 +358,66 @@ async def fetch_open_activities() -> list:
 # INTERNAL HELPERS
 # ================
 
+# Reads one thing someone is doing, returning what tells it apart from the others along with its details
+def _read_activity(activity: discord.BaseActivity | discord.Spotify) -> tuple:
+    # Each song is its own session
+    if isinstance(activity, discord.Spotify):
+        # Discord doesn't always say when it started or ends
+        try:
+            duration = activity.duration.total_seconds()
+        except KeyError:
+            duration = None
+
+        # It doesn't always say who it's by either
+        try:
+            artists = activity.artists
+        except AttributeError:
+            artists = []
+
+        kind = "listening"
+        name = "Spotify"
+        source = f"spotify:{activity.track_id}"
+        details = {
+            "track_id": activity.track_id,
+            "title": activity.title,
+            "artists": artists,
+            "album": activity.album,
+            "cover_url": activity.album_cover_url,
+            "duration": duration
+        }
+
+    # Custom statuses can be only an emoji or only text
+    elif isinstance(activity, discord.CustomActivity):
+        kind = "custom"
+        name = activity.name or ""
+        source = f"custom:{name}:{activity.emoji}"
+        details = {
+            "emoji": activity.emoji.name if activity.emoji else None,
+            "emoji_id": activity.emoji.id if activity.emoji else None
+        }
+
+    # Games & everything else, leaving out details when telling them apart as those can change every few seconds
+    else:
+        kind = activity.type.name
+        name = activity.name or "Unknown"
+        source = f"{kind}:{name}"
+        details = {
+            "details": getattr(activity, "details", None),
+            "state": getattr(activity, "state", None),
+            "platform": getattr(activity, "platform", None),
+            "url": getattr(activity, "url", None),
+            "game": getattr(activity, "game", None),
+            "application_id": getattr(activity, "application_id", None)
+        }
+
+    key = hashlib.sha256(source.encode()).hexdigest()
+
+    return key, {
+        "type": kind,
+        "name": name[:255],
+        "details": details
+    }
+
 # Describes a single activity
 def _describe_activity(activity: dict) -> str:
     name = discord.utils.escape_markdown(activity.get("name"))
@@ -401,7 +425,8 @@ def _describe_activity(activity: dict) -> str:
     kind = activity.get("type")
 
     if name == "Spotify" and details.get("title"):
-        return f"listening to **{discord.utils.escape_markdown(details.get("title"))}** by {discord.utils.escape_markdown(", ".join(details.get("artists")))}"
+        artists = discord.utils.escape_markdown(", ".join(details.get("artists")))
+        return f"listening to **{discord.utils.escape_markdown(details.get("title"))}**{f" by {artists}" if artists else ""}"
     elif kind == "listening":
         return f"listening to **{name}**"
     elif kind == "competing":
