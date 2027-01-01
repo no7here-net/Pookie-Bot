@@ -277,6 +277,22 @@ def _validate(new_config: dict) -> str | None:
         if (ai.get(key) or 0) > 100:
             return f"\"antiscam.ai.{key}\" can't be more than 100, but was {ai.get(key)!r}"
 
+    # This is out of 64, and anything higher would match normal images
+    if (antiscam.get("image_distance") or 8) > 12:
+        return f"\"antiscam.image_distance\" can't be more than 12, but was {antiscam.get("image_distance")!r}"
+
+    # Dates only go up to the year 9999, and it needs to know when the next one starts
+    if ((new_config.get("wrapped") or {}).get("first_year") or 2027) > 9998:
+        return f"\"wrapped.first_year\" can't be more than 9998, but was {new_config.get("wrapped").get("first_year")!r}"
+
+    # These all have to be text
+    texts = {f"auth.database.{key}": value for key, value in ((new_config.get("auth") or {}).get("database") or {}).items()}
+    texts["antiscam.models_url"] = antiscam.get("models_url")
+
+    for key, value in texts.items():
+        if value is not None and not isinstance(value, str):
+            return f"\"{key}\" must be text, but was {value!r}"
+
     # Nothing would ever be sent to the thinking model
     if (ai.get("unsure_confidence") or 35) > (ai.get("scam_confidence") or 85):
         return "\"antiscam.ai.unsure_confidence\" can't be higher than \"scam_confidence\""
