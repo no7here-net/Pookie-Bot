@@ -477,7 +477,7 @@ async def _load_images(file_hashes: list) -> dict:
             # Only log the first time, as an outage would log every image
             if not _is_backblaze_down:
                 _is_backblaze_down = True
-                Logger.warning("Failed to download an image to check with Gemini. Any that aren't in the cache will be held until it works again. Check log.", result.get("error"), task=True)
+                Logger.warning(f"Failed to download an image to check with Gemini (File: {file_hash}). Any that aren't in the cache will be held until it works again. Check log.", result.get("error"), task=True)
 
             return {
                 "success": False,
