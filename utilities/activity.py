@@ -29,12 +29,22 @@ import datetime
 import hashlib
 import json
 
+from utilities.config import get_emoji
 from utilities.database import fetch_rows, run_query
 from utilities.logs import count_unsaved, fetch_state, save, save_event, save_state, utc_now
 from utilities.output import Logger
 
 # What was last saved for each person, as several changes at once would otherwise look like the same one
 _current = {}
+
+# Keeps every client that someone is on, as discord.py leaves out anything besides desktop, mobile & web
+class _ClientStatus(discord.ClientStatus):
+    def __init__(self, *, status: str = "offline", data: dict = None):
+        super().__init__(status=status, data=data)
+        self.others = [name for name in data or {} if name not in ("desktop", "mobile", "web")]
+
+# Use it for everything Discord sends about what people are doing
+discord.presences.ClientStatus = _ClientStatus
 
 # Whether that matches the database, nothing is saved until it does
 _is_synced = False
@@ -47,11 +57,15 @@ _lock = asyncio.Lock()
 
 # Fetch someone's status, along with what it is on each type of device
 def get_status(member: discord.Member) -> dict:
+    # Discord hasn't said anything yet about anyone who has been offline the whole time
+    others = getattr(member.client_status, "others", [])
+
     return {
         "status": str(member.raw_status),
         "desktop": str(member.desktop_status),
         "mobile": str(member.mobile_status),
-        "web": str(member.web_status)
+        "web": str(member.web_status),
+        "others": ", ".join(sorted(others))
     }
 
 # Fetch everything someone is doing, by what tells each one apart from the others
@@ -61,6 +75,10 @@ def get_activities(member: discord.Member) -> dict:
     activities = {}
 
     for activity in member.activities:
+        # Discord can send an empty custom status whilst someone is changing theirs
+        if isinstance(activity, discord.CustomActivity) and not activity.emoji and not _get_custom_text(activity):
+            continue
+
         # Skip any that can't be read, as one person's shouldn't stop everyone else's from being saved
         try:
             key, details = _read_activity(activity)
@@ -79,8 +97,18 @@ def describe_changes(old: dict, new: dict) -> list:
 
     if status != old.get("status"):
         devices = [device for device in ("desktop", "mobile", "web") if status.get(device) != "offline"]
+
+        # Discord has its own names for these
+        names = {"embedded": "console", "vr": "VR"}
+        devices += [names.get(name, name) for name in status.get("others").split(", ") if name]
+
+        if not devices and status.get("status") != "offline":
+            devices = ["another device"]
+
         name = "do not disturb" if status.get("status") == "dnd" else status.get("status")
-        lines.append(f"Now **{name}**{f" on {" & ".join(devices)}" if devices else ""}")
+        line = f"Now **{name}**{f" on {" & ".join(devices)}" if devices else ""}"
+        emoji = get_emoji(status.get("status"))
+        lines.append(f"{emoji} {line}" if emoji else line)
 
     started = {key: activity for key, activity in new.get("activities").items() if key not in old.get("activities")}
     stopped = {key: activity for key, activity in old.get("activities").items() if key not in new.get("activities")}
@@ -92,11 +120,17 @@ def describe_changes(old: dict, new: dict) -> list:
                 continue
 
         if activity.get("type") == "custom":
-            lines.append("Removed their custom status")
+            # Nobody can see it whilst they're offline, but they still have it
+            if status.get("status") != "offline":
+                lines.append("Removed their custom status")
         else:
             lines.append(f"Stopped {_describe_activity(activity)}")
 
-    for activity in started.values():
+    for key, activity in started.items():
+        # They already had it before going offline
+        if key == old.get("custom_status"):
+            continue
+
         if activity.get("type") == "custom":
             emoji = activity.get("details").get("emoji")
 
@@ -141,10 +175,13 @@ async def sync_sessions(members: list):
         _current.clear()
 
         for member in members:
-            _current[member.id] = {
+            current = {
                 "status": get_status(member),
                 "activities": get_activities(member)
             }
+
+            current["custom_status"] = _find_custom_status({}, current)
+            _current[member.id] = current
 
         # Anything from here on comes from Discord as it changes
         _is_synced = True
@@ -199,6 +236,7 @@ async def save_changes(member: discord.Member) -> list:
     async with _lock:
         is_new = member.id not in _current
         old = _current.get(member.id) or {"status": None, "activities": {}}
+        new["custom_status"] = _find_custom_status(old, new)
         _current[member.id] = new
 
         if new.get("status") != old.get("status"):
@@ -278,10 +316,10 @@ async def save_banner(user: discord.User) -> str | None:
 # Opens a status session when someone's status changes
 async def open_status(user_id: int, status: dict, timestamp: datetime.datetime):
     await save("""
-        INSERT INTO status_sessions (user_id, status, desktop, mobile, web, started_at, last_seen_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO status_sessions (user_id, status, desktop, mobile, web, others, started_at, last_seen_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE session_id = session_id
-    """, (user_id, status.get("status"), status.get("desktop"), status.get("mobile"), status.get("web"), timestamp, timestamp,))
+    """, (user_id, status.get("status"), status.get("desktop"), status.get("mobile"), status.get("web"), status.get("others"), timestamp, timestamp,))
 
 # Closes someone's status session
 async def close_status(user_id: int, timestamp: datetime.datetime):
@@ -321,18 +359,19 @@ async def save_typing(user_id: int, guild_id: int | None, channel_id: int, times
 
 # Fetch every status session that hasn't been closed
 async def fetch_open_statuses() -> list:
-    rows = await fetch_rows("SELECT user_id, status, desktop, mobile, web, last_seen_at FROM status_sessions WHERE ended_at IS NULL")
+    rows = await fetch_rows("SELECT user_id, status, desktop, mobile, web, others, last_seen_at FROM status_sessions WHERE ended_at IS NULL")
 
     sessions = []
 
-    for user_id, status, desktop, mobile, web, last_seen_at in rows:
+    for user_id, status, desktop, mobile, web, others, last_seen_at in rows:
         sessions.append({
             "user_id": user_id,
             "status": {
                 "status": status,
                 "desktop": desktop,
                 "mobile": mobile,
-                "web": web
+                "web": web,
+                "others": others
             },
             "last_seen_at": last_seen_at
         })
@@ -357,6 +396,24 @@ async def fetch_open_activities() -> list:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Works out which custom status someone has, which is the last one they had if they're offline as nobody can see it
+def _find_custom_status(old: dict, new: dict) -> str | None:
+    for key, activity in new.get("activities").items():
+        if activity.get("type") == "custom":
+            return key
+
+    was_visible = any(activity.get("type") == "custom" for activity in (old.get("activities") or {}).values())
+
+    # They must have removed it, as it was there a moment ago
+    if was_visible and new.get("status").get("status") != "offline":
+        return None
+
+    return old.get("custom_status")
+
+# Fetch the text in a custom status. Discord leaves it out if there's only an emoji, and discord.py replaces that with "Custom Status"
+def _get_custom_text(activity: discord.CustomActivity) -> str:
+    return "" if activity.name == "Custom Status" else activity.name or ""
 
 # Reads one thing someone is doing, returning what tells it apart from the others along with its details
 def _read_activity(activity: discord.BaseActivity | discord.Spotify) -> tuple:
@@ -389,7 +446,7 @@ def _read_activity(activity: discord.BaseActivity | discord.Spotify) -> tuple:
     # Custom statuses can be only an emoji or only text
     elif isinstance(activity, discord.CustomActivity):
         kind = "custom"
-        name = activity.name or ""
+        name = _get_custom_text(activity)
         source = f"custom:{name}:{activity.emoji}"
         details = {
             "emoji": activity.emoji.name if activity.emoji else None,

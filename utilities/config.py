@@ -36,7 +36,7 @@ from utilities.output import Logger
 # Load static config
 def load_config():
     path = os.environ.get("POOKIE_CONFIG", "config.json")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 config = load_config()
@@ -213,6 +213,13 @@ def _validate(new_config: dict) -> str | None:
         # Colours are optional, as there's a default
         if colour and not (isinstance(colour, str) and re.fullmatch(r"[0-9a-fA-F]{6}", colour)):
             return f"colour \"{name}\" must be 6 HEX characters in quotes, but was {colour!r}"
+
+    # The ones for each status are optional
+    for name in ("online", "idle", "dnd", "offline"):
+        emoji = (customisation.get("emojis") or {}).get(name)
+
+        if emoji is not None and not isinstance(emoji, str):
+            return f"emoji \"{name}\" must be text, but was {emoji!r}"
 
     # Find everything that can be turned on or off
     switches = {"antiscam.ai.enabled": ai.get("enabled", False)}
