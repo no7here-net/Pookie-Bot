@@ -208,7 +208,7 @@ async def review_message(message_id: int) -> dict:
     return {
         "images": sum(is_known or row[1] is not None for is_known, row in zip(known, rows, strict=True)),
         "known": sum(known),
-        "is_scam": any(known) or bool(await _judge_message(message_id))
+        "is_scam": any(known) or bool((await _judge_message(message_id)).get("scam"))
     }
 
 # Quarantines a compromised account & deletes everything it sent recently. Webhooks & apps that aren't in the server only have their messages deleted
@@ -342,7 +342,7 @@ async def _skip_images():
 # Scans the newest image that's waiting, returning whether there was one. Text is only read once everything has been compared to known scams, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, COALESCE(h.content_type, f.content_type), s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
             EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), h.is_offline OR h.timestamp < %s, s.error
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
@@ -401,9 +401,8 @@ async def _scan_next(bot: discord.Client) -> bool:
         next_status = "done" if scan_status == "reading" else "failed"
         Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
-    if next_status == "done" and scan_status == "reading":
-        scam = await _check_text(message_id)
-    elif next_status == "done":
+    if next_status == "done":
+        # Checked again after reading the text, as someone else could've been quarantined for it in the meantime
         name = find_scam_image(file_hash, phash, dhash)
 
         if name:
@@ -413,6 +412,8 @@ async def _scan_next(bot: discord.Client) -> bool:
                 "image": name,
                 "confidence": get_image_confidence(file_hash, phash, dhash)
             }
+        elif scan_status == "reading":
+            scam = await _check_text(message_id)
         elif phash is not None and scanner.can_read() and not is_forgotten(file_hash, phash, dhash):
             next_status = "reading"
 
@@ -432,11 +433,7 @@ async def _scan_next(bot: discord.Client) -> bool:
     if scam:
         await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
     elif scan_error and next_status != "failed" and scan_status == "pending" and not is_review and not is_backlog and message_id not in _handled:
-        # Someone could do this on purpose, so leave it for a moderator to look at
-        embed = Embeds.warning(f"<@{user_id}> sent an image in <#{channel_id}> that couldn't be checked for scams.")
-        embed.add_field(name="Reason", value=scan_error, inline=False)
-        embed.set_footer(text=f"User ID: {user_id} | Message ID: {message_id}")
-        post_log("moderation", embed, guild_id, view=interactions.create_media_view("message", message_id))
+        _log_unchecked(guild_id, channel_id, message_id, user_id, scan_error)
 
     return True
 
@@ -468,14 +465,16 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
     try:
         # More could be added by an edit in the meantime, so only finish the ones that are there now
         rows = await fetch_rows("SELECT event_uuid, file_hash FROM media_history WHERE reference_id = %s AND scan_status = 'checking'", (message_id,))
-        scam = await _judge_message(message_id) if message_id not in _handled else None
+        result = await _judge_message(message_id) if message_id not in _handled else {}
 
         for event_uuid, file_hash in rows:
             await run_query("UPDATE media_history SET scan_status = 'done' WHERE event_uuid = %s", (event_uuid,))
             await media.release_file(file_hash)
 
-        if scam:
-            await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
+        if result.get("scam"):
+            await _act(bot, result.get("scam"), guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
+        elif result.get("error") and not is_review and not is_backlog:
+            _log_unchecked(guild_id, channel_id, message_id, user_id, result.get("error"))
     except Exception as e:
         # It's still in the database, so it will be tried again
         Logger.warning(f"Failed to check the images in a message (Message ID: {message_id}). Check log.", str(e) or type(e).__name__, task=True)
@@ -484,8 +483,8 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
         _checking.pop(message_id, None)
         _wake_event.set()
 
-# Decides if the images in a message are a scam using Gemini, or only their text if it can't be asked
-async def _judge_message(message_id: int) -> dict | None:
+# Decides if the images in a message are a scam using Gemini, or only their text if it can't be asked. Includes an error if Gemini refused to look at them
+async def _judge_message(message_id: int) -> dict:
     scam = await _check_text(message_id)
 
     # Fetch every image in the message that could be opened, starting with any that have suspicious text in case there are too many to send
@@ -506,20 +505,37 @@ async def _judge_message(message_id: int) -> dict | None:
 
     # Gemini couldn't be used, so go by the text
     if not result:
-        return scam
+        return { "scam": scam }
+
+    if result.get("is_refused"):
+        Logger.warning(f"Gemini refused to check the images in a message (Message ID: {message_id}). Check log.", result.get("error"), task=True)
+
+        return {
+            "scam": scam,
+            "error": "Gemini refused to look at it."
+        }
 
     # Gemini has the final say
     if not result.get("is_scam"):
         if scam:
             Logger.info(f"Images with text from known scams were left alone, as Gemini doesn't think they're one (Message ID: {message_id}). {result.get("description")}", task=True)
-        return None
+        return { "scam": None }
 
     return {
-        "reason": "Sent images that look like a scam.",
-        **(scam or {}),
-        "confidence": max(result.get("confidence"), (scam or {}).get("confidence", 0)),
-        "ai": result.get("description")
+        "scam": {
+            "reason": "Sent images that look like a scam.",
+            **(scam or {}),
+            "confidence": max(result.get("confidence"), (scam or {}).get("confidence", 0)),
+            "ai": result.get("description")
+        }
     }
+
+# Logs an image that couldn't be checked. Someone could do this on purpose, so it's left for a moderator to look at
+def _log_unchecked(guild_id: int, channel_id: int, message_id: int, user_id: int, reason: str):
+    embed = Embeds.warning(f"<@{user_id}> sent an image in <#{channel_id}> that couldn't be checked for scams.")
+    embed.add_field(name="Reason", value=reason, inline=False)
+    embed.set_footer(text=f"User ID: {user_id} | Message ID: {message_id}")
+    post_log("moderation", embed, guild_id, view=interactions.create_media_view("message", message_id))
 
 # Deals with whoever sent a scam image, depending on when & why it was scanned
 async def _act(bot: discord.Client, scam: dict, guild_id: int, channel_id: int, message_id: int, user_id: int, is_review: bool, is_backlog: bool, is_bot: bool, is_offline: bool):
@@ -735,9 +751,9 @@ def _is_triggered(message: discord.Message) -> bool:
     # Anything else could be an answer to what someone has just said in the same channel
     return any(other.channel.id == message.channel.id and not other.author.bot and 0 <= (message.created_at - other.created_at).total_seconds() <= 10 for other in _recent)
 
-# Removes links to GIFs, including ones from Discord's GIF picker
+# Removes links to GIFs, including ones from Discord's GIF picker. It has to be a file, as websites can end in ".gift"
 def _remove_gifs(content: str) -> str:
-    return re.sub(r"https?://(\w+\.)?(tenor|giphy|klipy)\.com/\S+|https?://\S+\.gif\S*", "", content)
+    return re.sub(r"https?://(\w+\.)?(tenor|giphy|klipy)\.com/\S+|https?://[^\s/]+/\S+\.gifv?\b\S*", "", content)
 
 # Check if a message has a GIF in it
 def _has_gif(content: str) -> bool:

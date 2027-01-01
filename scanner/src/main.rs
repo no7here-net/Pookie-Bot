@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Pixel, Rgb, RgbImage, RgbaImage};
 use image_hasher::{HashAlg, HasherConfig};
 use ocrs::{ImageSource, OcrEngine, OcrEngineParams};
 use rten::Model;
@@ -129,7 +129,7 @@ fn reply(value: Value) -> Result<()> {
 
 // Works out what an image looks like
 fn look(file: &[u8]) -> Result<Value> {
-    let image = open(file)?;
+    let (image, _) = open(file)?;
 
     Ok(json!({
         "phash": hash(&image, HashAlg::Median, true),
@@ -141,13 +141,27 @@ fn look(file: &[u8]) -> Result<Value> {
 fn read(file: &[u8], reader: Option<&OcrEngine>) -> Result<Value> {
     let reader = reader.ok_or("There are no models for reading text.")?;
     let started_at = Instant::now();
-    let image = open(file)?;
+    let (image, other) = open(file)?;
+    let mut text = read_image(&image, reader, started_at)?;
+
+    // Any text that's the same colour as the first background can only be seen on the other one
+    if let Some(other) = other {
+        text.push('\n');
+        text.push_str(&read_image(&other, reader, started_at)?);
+    }
+
+    let text: String = text.chars().take(MAX_TEXT_LENGTH).collect();
+
+    Ok(json!({"text": text}))
+}
+
+fn read_image(image: &RgbImage, reader: &OcrEngine, started_at: Instant) -> Result<String> {
     let (width, height) = image.dimensions();
-    let mut text = read_piece(&resize(&image, MAX_TEXT_DIMENSION / f64::from(width.max(height))), reader)?;
+    let mut text = read_piece(&resize(image, MAX_TEXT_DIMENSION / f64::from(width.max(height))), reader)?;
 
     // Go over it again in pieces if any small text could have been missed
     if width > MAX_WHOLE_WIDTH || height > MAX_WHOLE_HEIGHT {
-        let image = resize(&image, (MAX_PIECES_PIXELS / (f64::from(width) * f64::from(height))).sqrt());
+        let image = resize(image, (MAX_PIECES_PIXELS / (f64::from(width) * f64::from(height))).sqrt());
 
         for y in split(image.height(), PIECE_HEIGHT) {
             for x in split(image.width(), PIECE_WIDTH) {
@@ -163,9 +177,7 @@ fn read(file: &[u8], reader: Option<&OcrEngine>) -> Result<Value> {
         }
     }
 
-    let text: String = text.chars().take(MAX_TEXT_LENGTH).collect();
-
-    Ok(json!({"text": text}))
+    Ok(text)
 }
 
 fn read_piece(image: &RgbImage, reader: &OcrEngine) -> Result<String> {
@@ -186,7 +198,7 @@ fn split(length: u32, piece: u32) -> Vec<u32> {
 fn shrink(request: &[u8]) -> Result<Value> {
     let (limit, file) = request.split_first_chunk().ok_or("There's nothing to shrink.")?;
     let limit = u32::from_be_bytes(*limit) as usize;
-    let mut image = open(file)?;
+    let (mut image, _) = open(file)?;
 
     loop {
         let mut jpeg = Vec::new();
@@ -226,8 +238,8 @@ fn load_reader(detection: &str, recognition: &str) -> Result<OcrEngine> {
     Ok(engine)
 }
 
-// Opens an image based on what's in it rather than what it says it is
-fn open(file: &[u8]) -> Result<RgbImage> {
+// Opens an image based on what's in it rather than what it says it is. See-through ones also come with a second copy on a different background
+fn open(file: &[u8]) -> Result<(RgbImage, Option<RgbImage>)> {
     let format = image::guess_format(file)?;
 
     if !matches!(format, ImageFormat::Gif | ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP) {
@@ -247,7 +259,38 @@ fn open(file: &[u8]) -> Result<RgbImage> {
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
 
-    Ok(image.into_rgb8())
+    if !image.color().has_alpha() {
+        return Ok((image.into_rgb8(), None));
+    }
+
+    let image = image.into_rgba8();
+
+    // Most images that could be see-through aren't
+    if image.pixels().all(|pixel| pixel[3] == 255) {
+        return Ok((fill_in(&image, 0), None));
+    }
+
+    // Add up how bright everything is, as dark images show up best on white & light ones on black
+    let (mut brightness, mut visible) = (0, 0);
+
+    for pixel in image.pixels() {
+        brightness += u64::from(pixel.to_luma()[0]) * u64::from(pixel[3]);
+        visible += u64::from(pixel[3]);
+    }
+
+    let (first, second) = if brightness < visible * 128 { (255, 0) } else { (0, 255) };
+
+    Ok((fill_in(&image, first), Some(fill_in(&image, second))))
+}
+
+// Puts an image on a plain background, which can be seen through any part of it that's see-through
+fn fill_in(image: &RgbaImage, background: u32) -> RgbImage {
+    RgbImage::from_fn(image.width(), image.height(), |x, y| {
+        let [colours @ .., alpha] = image.get_pixel(x, y).0;
+        let alpha = u32::from(alpha);
+
+        Rgb(colours.map(|colour| ((u32::from(colour) * alpha + background * (255 - alpha)) / 255) as u8))
+    })
 }
 
 // Turns what an image looks like into 64 bits, which stay nearly the same if it's resized or saved again
