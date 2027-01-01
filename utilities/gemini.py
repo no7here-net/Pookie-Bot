@@ -83,8 +83,7 @@ async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
                 "description": "Every image has already been checked before."
             }
 
-        result = await _check(file_hashes, has_scam_text)
-
+        result = await _check_all(file_hashes, has_scam_text)
         sent = result.get("sent") or []
 
         # One could be a scam that was missed amongst the others, so it has to have been looked at by itself
@@ -156,6 +155,22 @@ async def _remove_cleared(file_hashes: list) -> list:
 # Remembers that an image isn't a scam
 async def _save_cleared(file_hash: str):
     await run_query("UPDATE image_scans SET cleared_check = %s WHERE file_hash = %s", (_get_cleared_hash(), file_hash,))
+
+# Checks 10 images at a time, stopping once any of them are a scam
+async def _check_all(file_hashes: list, has_scam_text: bool) -> dict:
+    results = []
+
+    for start in range(0, len(file_hashes), 10):
+        result = await _check(file_hashes[start:start + 10], has_scam_text)
+
+        # Answers are saved, so the ones before this aren't paid for again if it's tried later
+        if result.get("is_scam") or result.get("is_down"):
+            return result
+
+        results.append(result)
+
+    # Any that couldn't be checked matter more than ones that are fine
+    return next((result for result in results if not result.get("success") or result.get("skipped")), results[0])
 
 # Asks each model in turn, using saved answers if there are any
 async def _check(file_hashes: list, has_scam_text: bool) -> dict:

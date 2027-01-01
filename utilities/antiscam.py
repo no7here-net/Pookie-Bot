@@ -596,7 +596,7 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
 async def _judge_message(message_id: int) -> dict:
     scam = await _check_text(message_id)
 
-    # Fetch every image in the message that could be opened, starting with any that have suspicious text in case there are too many to send
+    # Fetch every image in the message that could be opened, starting with any that have suspicious text
     rows = await fetch_rows("""
         SELECT h.file_hash, s.phash, s.dhash
         FROM media_history h
@@ -605,7 +605,7 @@ async def _judge_message(message_id: int) -> dict:
         GROUP BY h.file_hash, s.phash, s.dhash
         ORDER BY MAX(s.text IS NOT NULL) DESC, MIN(h.timestamp)
     """, (message_id,))
-    file_hashes = [row[0] for row in rows if not is_forgotten(*row)][:10]
+    file_hashes = [row[0] for row in rows if not is_forgotten(*row)]
     result = await gemini.check_images(file_hashes, bool(scam))
 
     # They might have had to be downloaded again
