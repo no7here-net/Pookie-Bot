@@ -289,6 +289,59 @@ def create_media_view(kind: str, reference_id: int) -> discord.ui.View:
     view.add_item(MediaButton(kind, reference_id))
     return view
 
+# Button for trying to save a file again after it failed
+class RetryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"retry:(?P<id>[0-9a-f-]{36})"):
+    def __init__(self, event_uuid: str):
+        super().__init__(discord.ui.Button(
+            style=discord.ButtonStyle.gray,
+            label="Try again",
+            custom_id=f"retry:{event_uuid}"
+        ))
+        self.event_uuid = event_uuid
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(match["id"])
+
+    @handle_errors
+    @one_at_a_time
+    async def callback(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user.id):
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
+        event_uuids = await media.retry_failed(event_uuid=self.event_uuid)
+        original = interaction.message.embeds[0]
+
+        if not event_uuids and await media.is_pending(self.event_uuid):
+            embed = Embeds.info("This is already being tried. Check again in a minute.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        # It could have been saved when the bot started, or by using the command
+        if not event_uuids:
+            embed = Embeds.info("There's nothing to try again, as it has been saved or removed since.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            await update_message(interaction, original)
+            return
+
+        result = await send_retry(interaction, event_uuids)
+
+        # Leave the button there if it might be needed again
+        if result.get("saved"):
+            original.add_field(name="Tried again", value="It's saved now.")
+            await update_message(interaction, original)
+
+# Creates a view with just the button for trying again
+def create_retry_view(event_uuid: str) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    view.add_item(RetryButton(event_uuid))
+    return view
+
 # Buttons for saying whether something forwarded to the bot is being reported, which also carry on working after a restart
 class ReportButton(discord.ui.DynamicItem[discord.ui.Button], template=r"report:(?P<answer>yes|no):(?P<id>\d+)"):
     def __init__(self, answer: str, message_id: int):
@@ -473,6 +526,32 @@ def create_offline_view(user_id: int, channel_id: int, message_id: int) -> disco
     view.add_item(OfflineButton("yes", user_id, channel_id, message_id))
     view.add_item(OfflineButton("no", user_id, channel_id, message_id))
     return view
+
+# Waits for files that are being tried again & says how each of them went
+async def send_retry(interaction: discord.Interaction, event_uuids: list) -> dict:
+    Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) is trying to save {len(event_uuids)} file(s) again that failed before.")
+    result = await media.wait_for_retry(event_uuids)
+    failed = result.get("failed")
+    description = f"Saved {result.get("saved")} of {len(event_uuids)} file(s)."
+
+    if result.get("pending"):
+        description += f" {result.get("pending")} are still being tried, and will be logged once they're saved."
+
+    if result.get("purged"):
+        description += f" {result.get("purged")} won't be, as what's in them was purged."
+
+    for item in failed[:10]:
+        description += f"\n- **{discord.utils.escape_markdown(item.get("filename")[:80])}** from {item.get("source")} - {shorten(item.get("error") or "Unknown error.", 200)}"
+
+    if len(failed) > 10:
+        description += f"\n...and {len(failed) - 10} more that failed."
+
+    # Names & errors can be long
+    description = shorten(description, 4000)
+    embed = Embeds.warning(description) if failed or result.get("purged") else Embeds.success(description)
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
+    return result
 
 # Shows saved media from a message, or someone's saved profile pictures & banners. The interaction must already be deferred
 async def send_media(interaction: discord.Interaction, kind: str, reference_id: int):

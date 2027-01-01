@@ -50,12 +50,16 @@ from utilities.config import config
 from utilities.database import fetch_rows, run_query
 from utilities.logs import get_guild_id, save, save_event, utc_now
 from utilities.output import Logger
+from utilities.posts import post_entry
 
 # Used to fetch messages again once the link to an attachment stops working
 _bot = None
 
 # Everything that can be in a link as it is. Anything else has to be escaped first, such as letters with accents
 _URL_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
+
+# Creates the button for trying a file again, given when starting as that file needs this one first
+_create_retry_view = None
 
 # Shared HTTP session for all downloads
 _http_session = None
@@ -106,14 +110,15 @@ def is_enabled() -> bool:
     return bool(backblaze.get("bucket") and os.environ.get(backblaze.get("key_id") or "") and os.environ.get(backblaze.get("application_key") or ""))
 
 # Starts downloading & uploading anything that's waiting
-async def start(bot: discord.Client):
-    global _bot, _http_session
+async def start(bot: discord.Client, create_retry_view):
+    global _bot, _http_session, _create_retry_view
 
     if not is_enabled():
         Logger.warning("Backblaze is missing from config.json or the environment. Media won't be saved.")
         return
 
     _bot = bot
+    _create_retry_view = create_retry_view
     _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=30, sock_read=60))
 
     try:
@@ -122,10 +127,10 @@ async def start(bot: discord.Client):
         Logger.warning("Failed to clean up the media cache. Check log.", str(e))
 
     try:
-        count = await _retry_failed()
+        event_uuids = await retry_failed()
 
-        if count:
-            Logger.info(f"Trying to save {count} file(s) again that failed before.")
+        if event_uuids:
+            Logger.info(f"Trying to save {len(event_uuids)} file(s) again that failed before.")
     except Exception as e:
         Logger.warning("Failed to check for any media to try again. Check log.", str(e))
 
@@ -261,6 +266,58 @@ async def cancel_messages(message_ids: list):
 
     if message_ids:
         await run_query(f"UPDATE media_history SET status = 'failed', error = 'The message was deleted by anti-scam.' WHERE reference_id IN ({", ".join(["%s"] * len(message_ids))}) AND context IN ('attachment', 'forward', 'sticker', 'embed') AND status = 'pending'", tuple(message_ids))
+
+# Gives everything that failed one more try, or only one file or what's in one message, as whatever went wrong could have been fixed since. Returns which ones they are
+async def retry_failed(message_id: int = None, event_uuid: str = None) -> list:
+    conditions = "status = 'failed' AND COALESCE(error, '') != 'The message was deleted by anti-scam.'"
+    params = ()
+
+    if event_uuid:
+        conditions += " AND event_uuid = %s"
+        params = (event_uuid,)
+    elif message_id:
+        conditions += " AND reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed')"
+        params = (message_id,)
+    else:
+        # These are gone for good, so it's only worth trying if someone asks for that message
+        conditions += " AND COALESCE(error, '') NOT LIKE %s"
+        params = ("Discord no longer has this file%",)
+
+    rows = await fetch_rows(f"SELECT event_uuid FROM media_history WHERE {conditions}", params)
+    event_uuids = [row[0] for row in rows]
+
+    if event_uuids:
+        await run_query(f"UPDATE media_history SET status = 'pending', attempts = 8, next_attempt_at = NULL WHERE status = 'failed' AND event_uuid IN ({", ".join(["%s"] * len(event_uuids))})", tuple(event_uuids))
+        _wake_workers()
+
+    return event_uuids
+
+# Check if a file is being tried right now
+async def is_pending(event_uuid: str) -> bool:
+    return bool(await fetch_rows("SELECT 1 FROM media_history WHERE event_uuid = %s AND status = 'pending'", (event_uuid,)))
+
+# Waits up to a minute for files that are being tried again, returning how each of them went
+async def wait_for_retry(event_uuids: list) -> dict:
+    placeholders = ", ".join(["%s"] * len(event_uuids))
+    rows = []
+
+    for _ in range(60):
+        rows = await fetch_rows(f"SELECT original_filename, status, error, context, guild_id, channel_id, reference_id FROM media_history WHERE event_uuid IN ({placeholders})", tuple(event_uuids))
+
+        if not any(row[1] == "pending" for row in rows):
+            break
+        await asyncio.sleep(1)
+
+    return {
+        "saved": sum(row[1] == "done" for row in rows),
+        "pending": sum(row[1] == "pending" for row in rows),
+        "purged": sum(row[1] in ("purged", "blocked") for row in rows),
+        "failed": [{
+            "filename": filename,
+            "error": error,
+            "source": _describe_source({ "context": context, "guild_id": guild_id, "channel_id": channel_id, "message_id": reference_id })
+        } for filename, status, error, context, guild_id, channel_id, reference_id in rows if status == "failed"]
+    }
 
 # =======
 # VIEWING
@@ -560,14 +617,14 @@ async def _run_worker(work, large: bool, event: asyncio.Event):
 # Downloads the next file in the queue starting with anything that has to be scanned, returning whether there was one
 async def _download_next(large: bool) -> bool:
     rows = await fetch_rows(f"""
-        SELECT event_uuid, context, reference_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
+        SELECT event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
         FROM media_history
         WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s
         ORDER BY scan_status = 'pending' DESC, timestamp
         LIMIT 20
     """, (utc_now(), _get_large_size(),))
 
-    for event_uuid, context, reference_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
+    for event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
         # If the same GIF was sent twice, wait for the first one so it doesn't have to be downloaded again
         if source_key in _in_progress:
             continue
@@ -577,6 +634,7 @@ async def _download_next(large: bool) -> bool:
             "event_uuid": event_uuid,
             "context": context,
             "message_id": reference_id,
+            "guild_id": guild_id,
             "channel_id": channel_id,
             "source_key": source_key,
             "attachment_id": source_id if context in ("attachment", "forward") else None,
@@ -611,14 +669,6 @@ async def _download_next(large: bool) -> bool:
 
     return False
 
-# Gives everything that failed one more try, as whatever went wrong could have been fixed since. Returns how many there are
-async def _retry_failed() -> int:
-    # These are gone for good, so trying again won't help
-    return await run_query("""
-        UPDATE media_history SET status = 'pending', attempts = 8, next_attempt_at = NULL
-        WHERE status = 'failed' AND COALESCE(error, '') != 'The message was deleted by anti-scam.' AND COALESCE(error, '') NOT LIKE 'Discord no longer has this file%%'
-    """)
-
 # Logs that a file which failed before has been saved, and has it scanned if the message is still there
 async def _finish_retry(item: dict):
     rows = await fetch_rows("SELECT 1 FROM media_history WHERE event_uuid = %s AND status = 'done'", (item.get("event_uuid"),))
@@ -627,7 +677,7 @@ async def _finish_retry(item: dict):
     if not rows:
         return
 
-    Logger.info(f"Saved \"{item.get("filename")}\" from {item.get("context")} (ID: {item.get("message_id")}), which failed before.", task=True)
+    Logger.info(f"Saved \"{item.get("filename")}\" from {_describe_source(item)}, which failed before.", task=True)
 
     # It would be kept in the cache forever if nothing is going to scan it
     if not _is_scanning_used() or scanner.has_failed():
@@ -667,7 +717,11 @@ async def _handle_failure(item: dict, result: dict):
 
     # It isn't worth a warning if it was cancelled, even if that was before it had been queued. There was already one if this was from trying it again
     if is_updated and message_id not in _cancelled and attempts <= 8:
-        Logger.warning(f"Failed to save \"{item.get("filename")}\" from {item.get("context")} (ID: {message_id}). Check log.", error, task=True)
+        text = f"Failed to save \"{item.get("filename")}\" from {_describe_source(item)}. Check log."
+        Logger.warning(text, error, task=True, post=False)
+
+        # Posted from here instead, so it can have a button
+        post_entry("W", text, error, _create_retry_view(event_uuid) if _create_retry_view else None)
 
 # Check if what's at a link never changes. Discord gives each of its own files a new one & so do the GIF sites, but anything could be swapped on other websites
 def _is_permanent(item: dict) -> bool:
@@ -984,6 +1038,14 @@ async def _get_bucket():
             _b2_bucket = await asyncio.to_thread(api.get_bucket_by_name, backblaze.get("bucket"))
 
     return _b2_bucket
+
+# Describes where a file came from, which is a link if it was in a message. The brackets stop Discord from adding a full stop to it
+def _describe_source(item: dict) -> str:
+    if item.get("context") in ("attachment", "forward", "sticker", "embed") and item.get("channel_id"):
+        return f"<https://discord.com/channels/{item.get("guild_id") or "@me"}/{item.get("channel_id")}/{item.get("message_id")}>"
+
+    # These belong to a person, or an emoji that anyone could have used
+    return f"{item.get("context").replace("_", " ")} (ID: {item.get("message_id")})"
 
 # Check if anything is going to scan images, even if the scanner hasn't started yet as media starts first
 def _is_scanning_used() -> bool:

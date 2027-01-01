@@ -41,7 +41,7 @@ from utilities.audit import create_moderation_embed, create_server_embed, descri
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import get_message_id, is_admin
-from utilities.interactions import MediaButton, create_media_view, send_media
+from utilities.interactions import MediaButton, RetryButton, create_media_view, create_retry_view, send_media, send_retry
 from utilities.output import Logger
 from utilities.posts import post_log, shorten, start_posting
 from utilities.stats import clear_cache, get_visible_channels
@@ -107,14 +107,14 @@ class Logs(commands.Cog):
         start_posting(self.bot)
 
         # Keeps the buttons on old logs working after a restart
-        self.bot.add_dynamic_items(MediaButton)
+        self.bot.add_dynamic_items(MediaButton, RetryButton)
 
         try:
             self.catch_up_point = await logs.fetch_catch_up_point()
         except Exception as e:
             Logger.warning("Failed to fetch the last logged message. Any sent whilst offline will be missed. Check log.", str(e))
 
-        await media.start(self.bot)
+        await media.start(self.bot, create_retry_view)
 
     async def cog_unload(self):
         self.unsaved_retry.cancel()
@@ -205,6 +205,33 @@ class Logs(commands.Cog):
             return
 
         await send_media(interaction, "message", message_id)
+
+    @logs_group.command(name="retry", description="Try to save any media that failed before. This also happens each time the bot starts.")
+    @app_commands.describe(message="Link to or ID of a message to only try what's in that one.")
+    async def retry_media(self, interaction: discord.Interaction, message: str = None):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        if not media.is_enabled():
+            embed = Embeds.error("Media isn't being saved, as Backblaze isn't set up.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        message_id = get_message_id(message) if message else None
+
+        if message and not message_id:
+            embed = Embeds.error("That isn't a valid message link or ID.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        event_uuids = await media.retry_failed(message_id)
+
+        if not event_uuids:
+            embed = Embeds.info(f"There's nothing to try again{" in that message" if message_id else ""}.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        await send_retry(interaction, event_uuids)
 
     @logs_group.command(name="purge", description="Permanently remove all saved media from a message & refuse it if it's posted again.")
     @app_commands.describe(message="Link to or ID of the message.", confirm="This can't be undone, and applies to every message the same files were posted in.")
