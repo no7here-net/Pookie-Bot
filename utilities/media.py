@@ -616,16 +616,20 @@ async def _run_worker(work, large: bool, event: asyncio.Event):
 
 # Downloads the next file in the queue starting with anything that has to be scanned, returning whether there was one
 async def _download_next(large: bool) -> bool:
+    # If the same GIF was sent a lot, wait for the first one so it doesn't have to be downloaded again. Everything else can carry on
+    in_progress = list(_in_progress)
+    skipped = f"AND source_key NOT IN ({", ".join(["%s"] * len(in_progress))})" if in_progress else ""
+
     rows = await fetch_rows(f"""
         SELECT event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
         FROM media_history
-        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s
+        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s {skipped}
         ORDER BY scan_status = 'pending' DESC, timestamp
         LIMIT 20
-    """, (utc_now(), _get_large_size(),))
+    """, (utc_now(), _get_large_size(), *in_progress,))
 
     for event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
-        # If the same GIF was sent twice, wait for the first one so it doesn't have to be downloaded again
+        # Another worker could have started on it since
         if source_key in _in_progress:
             continue
 
