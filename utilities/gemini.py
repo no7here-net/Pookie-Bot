@@ -78,8 +78,11 @@ async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
 
         result = await _check(file_hashes, has_scam_text)
 
-        if result.get("success") and not result.get("is_scam"):
-            await _save_cleared(result.get("sent"))
+        sent = result.get("sent") or []
+
+        # One could be a scam that was missed amongst the others, so it has to have been looked at by itself
+        if result.get("is_clear") and len(sent) == 1:
+            await _save_cleared(sent[0])
     except Exception as e:
         result = {
             "success": False,
@@ -117,21 +120,21 @@ def _get_check_hash(file_hashes: list) -> str:
 
     return hashlib.sha256(json.dumps(check).encode()).hexdigest()
 
-# Leaves out images that were in a message which wasn't a scam
+# Names the check for images that were looked at by themselves
+def _get_cleared_hash() -> str:
+    return _get_check_hash(["alone"])
+
+# Leaves out images that Gemini has already looked at by themselves & said are fine
 async def _remove_cleared(file_hashes: list) -> list:
     placeholders = ", ".join(["%s"] * len(file_hashes))
-    rows = await fetch_rows(f"SELECT file_hash FROM image_scans WHERE file_hash IN ({placeholders}) AND cleared_check = %s", (*file_hashes, _get_check_hash([]),))
+    rows = await fetch_rows(f"SELECT file_hash FROM image_scans WHERE file_hash IN ({placeholders}) AND cleared_check = %s", (*file_hashes, _get_cleared_hash(),))
     cleared = {row[0] for row in rows}
 
     return [file_hash for file_hash in file_hashes if file_hash not in cleared]
 
-# Remembers that images aren't a scam
-async def _save_cleared(file_hashes: list):
-    if not file_hashes:
-        return
-
-    placeholders = ", ".join(["%s"] * len(file_hashes))
-    await run_query(f"UPDATE image_scans SET cleared_check = %s WHERE file_hash IN ({placeholders})", (_get_check_hash([]), *file_hashes,))
+# Remembers that an image isn't a scam
+async def _save_cleared(file_hash: str):
+    await run_query("UPDATE image_scans SET cleared_check = %s WHERE file_hash = %s", (_get_cleared_hash(), file_hash,))
 
 # Asks each model in turn, using saved answers if there are any
 async def _check(file_hashes: list, has_scam_text: bool) -> dict:
@@ -141,8 +144,8 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
 
     check_hash = _get_check_hash(file_hashes)
 
-    # Which images were actually sent, as some could be too large
-    sent = []
+    # Which images were actually sent, as some could be too large. A saved answer doesn't say, unless there was only one
+    sent = file_hashes if len(file_hashes) == 1 else []
 
     # Fetch any saved answers
     rows = await fetch_rows("SELECT decision, thinking FROM ai_checks WHERE check_hash = %s", (check_hash,))
@@ -224,6 +227,7 @@ def _create_result(is_scam: bool, model: str, image_type: str, confidence: float
     return {
         "success": True,
         "is_scam": is_scam,
+        "is_clear": image_type not in ("scam", "phishing"),
         "confidence": round(confidence),
         "description": description
     }
