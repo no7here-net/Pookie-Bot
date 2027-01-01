@@ -42,6 +42,9 @@ _waiting = {}
 # Task sending the posts for each channel
 _tasks = {}
 
+# The last message in each channel that more can still be added to, along with the embeds already in it
+_open_messages = {}
+
 # Channels that couldn't be posted to, so it's only logged once
 _failed_channels = set()
 
@@ -83,6 +86,7 @@ async def stop_posting():
     _bot = None
     _waiting.clear()
     _tasks.clear()
+    _open_messages.clear()
 
 # Queues a log to be posted, or posts it in every server if it isn't about one
 def post_log(category: str, embed: discord.Embed, guild_id: int = None, view: discord.ui.View = None, file: discord.File = None):
@@ -106,7 +110,7 @@ def post_log(category: str, embed: discord.Embed, guild_id: int = None, view: di
 
         # The task stops once there is nothing left to send
         if channel_id not in _tasks or _tasks[channel_id].done():
-            _tasks[channel_id] = asyncio.create_task(_send_posts(_bot, channel_id))
+            _tasks[channel_id] = asyncio.create_task(_send_posts(_bot, channel_id, category == "activity"))
 
 # Cuts text down to fit in an embed
 def shorten(text: str, length: int) -> str:
@@ -116,8 +120,8 @@ def shorten(text: str, length: int) -> str:
 # INTERNAL HELPERS
 # ================
 
-# Sends everything waiting for a channel
-async def _send_posts(bot: discord.Client, channel_id: int):
+# Sends everything waiting for a channel. Batched ones are added to the last message until there are 10 in it
+async def _send_posts(bot: discord.Client, channel_id: int, is_batched: bool):
     global _last_posted_at
 
     await bot.wait_until_ready()
@@ -127,16 +131,22 @@ async def _send_posts(bot: discord.Client, channel_id: int):
     is_separate = False
 
     while waiting:
+        message, embeds = _open_messages.get(channel_id) or (None, [])
+        length = sum(len(embed) for embed in embeds)
+
+        # Start a new one if the next post wouldn't fit
+        if length + len(waiting[0][0]) > 6000:
+            message, embeds, length = None, [], 0
+
         # Combine up to 10 embeds or 6000 characters into one message, as that's Discord's limit
         posts = []
-        length = 0
 
         for post in waiting:
             embed, view, file = post
             length += len(embed)
 
             # Anything with a button or file is sent by itself, so it's clear which log it belongs to
-            if posts and (is_separate or view or file or posts[0][1] or posts[0][2] or length > 6000 or len(posts) == 10):
+            if posts and (is_separate or view or file or posts[0][1] or posts[0][2] or length > 6000 or len(embeds) + len(posts) == 10):
                 break
             posts.append(post)
 
@@ -144,7 +154,23 @@ async def _send_posts(bot: discord.Client, channel_id: int):
             channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
 
             try:
-                await _send(channel, posts)
+                embeds = [*embeds, *[post[0] for post in posts]]
+
+                if message:
+                    await message.edit(embeds=embeds)
+                else:
+                    message = await _send(channel, posts)
+
+                # There's no room for any more once it has 10
+                if is_batched and len(embeds) < 10:
+                    _open_messages[channel_id] = (message, embeds)
+                else:
+                    _open_messages.pop(channel_id, None)
+            except discord.NotFound:
+                # Someone deleted it, so start a new one. Anything else not being found is a problem with the channel
+                if not _open_messages.pop(channel_id, None):
+                    raise
+                continue
             except discord.HTTPException as e:
                 # Discord refuses the whole message if there's something wrong with one of them
                 if e.status != 400 or len(posts) == 1:
@@ -196,14 +222,14 @@ async def _send_posts(bot: discord.Client, channel_id: int):
             is_separate = False
 
 # Sends several posts as one message
-async def _send(channel: discord.abc.Messageable, posts: list):
+async def _send(channel: discord.abc.Messageable, posts: list) -> discord.Message:
     file = posts[0][2]
 
     # Files can only be sent once, so use a copy in case it has to be tried again
     if file:
         file = discord.File(io.BytesIO(file.fp.getvalue()), filename=file.filename)
 
-    await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=file, allowed_mentions=discord.AllowedMentions.none(), silent=True)
+    return await channel.send(embeds=[post[0] for post in posts], view=posts[0][1], file=file, allowed_mentions=discord.AllowedMentions.none(), silent=True)
 
 # Sends posts one at a time, so only the ones that Discord refuses are lost
 async def _send_separately(channel: discord.abc.Messageable, posts: list, waiting: deque):
