@@ -355,6 +355,17 @@ async def fetch_original(message_id: int) -> dict | None:
         "extras": json.loads(rows[0][1] or "{}")
     }
 
+# Fetch the ID of every message saved in a channel between two others, besides any that were already deleted
+async def fetch_saved_ids(channel_id: int, after_id: int, before_id: int) -> set:
+    rows = await fetch_rows("""
+        SELECT m.message_id
+        FROM message_logs m
+        LEFT JOIN message_logs d ON d.message_id = m.message_id AND d.action = 'delete'
+        WHERE m.channel_id = %s AND m.message_id > %s AND m.message_id < %s AND m.action = 'create' AND d.message_id IS NULL
+    """, (channel_id, after_id, before_id,))
+
+    return {row[0] for row in rows}
+
 # Fetch the last message that was saved, or where it was up to if it was interrupted whilst catching up
 async def fetch_catch_up_point() -> int | None:
     unfinished = await fetch_state("catch_up")
