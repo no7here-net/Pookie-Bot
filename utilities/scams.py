@@ -180,9 +180,13 @@ async def learn_waiting() -> int:
         is_known = find_scam_image(file_hash, phash, dhash) or is_forgotten(file_hash, phash, dhash)
         is_scam = False if is_known else await _is_scam(file_hash, text)
 
-        # It's still down, so the rest would fail too
         if is_scam is None:
-            break
+            # The rest would fail too
+            if gemini.is_down():
+                break
+
+            # Only this one couldn't be downloaded, so it stays where it is
+            continue
 
         # They could have been released by mistake whilst it was being checked
         is_removed = await run_query("DELETE FROM waiting_scams WHERE file_hash = %s AND guild_id = %s AND user_id = %s", (file_hash, guild_id, user_id,))
