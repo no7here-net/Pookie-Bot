@@ -239,8 +239,8 @@ class Logs(commands.Cog):
         if result.get("pending"):
             description += f" {result.get("pending")} are still being tried, and will be logged once they're saved."
 
-        for filename, error in failed[:10]:
-            description += f"\n- **{discord.utils.escape_markdown(filename[:80])}** - {shorten(error or "Unknown error.", 200)}"
+        for item in failed[:10]:
+            description += f"\n- **{discord.utils.escape_markdown(item.get("filename")[:80])}** from {item.get("source")} - {shorten(item.get("error") or "Unknown error.", 200)}"
 
         if len(failed) > 10:
             description += f"\n...and {len(failed) - 10} more that failed."

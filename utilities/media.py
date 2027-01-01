@@ -290,16 +290,20 @@ async def wait_for_retry(event_uuids: list) -> dict:
     rows = []
 
     for _ in range(60):
-        rows = await fetch_rows(f"SELECT original_filename, status, error FROM media_history WHERE event_uuid IN ({placeholders})", tuple(event_uuids))
+        rows = await fetch_rows(f"SELECT original_filename, status, error, context, guild_id, channel_id, reference_id FROM media_history WHERE event_uuid IN ({placeholders})", tuple(event_uuids))
 
-        if not any(status == "pending" for _, status, _ in rows):
+        if not any(row[1] == "pending" for row in rows):
             break
         await asyncio.sleep(1)
 
     return {
-        "saved": sum(status == "done" for _, status, _ in rows),
-        "pending": sum(status == "pending" for _, status, _ in rows),
-        "failed": [(filename, error) for filename, status, error in rows if status == "failed"]
+        "saved": sum(row[1] == "done" for row in rows),
+        "pending": sum(row[1] == "pending" for row in rows),
+        "failed": [{
+            "filename": filename,
+            "error": error,
+            "source": _describe_source({ "context": context, "guild_id": guild_id, "channel_id": channel_id, "message_id": reference_id })
+        } for filename, status, error, context, guild_id, channel_id, reference_id in rows if status == "failed"]
     }
 
 # =======
@@ -600,14 +604,14 @@ async def _run_worker(work, large: bool, event: asyncio.Event):
 # Downloads the next file in the queue starting with anything that has to be scanned, returning whether there was one
 async def _download_next(large: bool) -> bool:
     rows = await fetch_rows(f"""
-        SELECT event_uuid, context, reference_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
+        SELECT event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
         FROM media_history
         WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s
         ORDER BY scan_status = 'pending' DESC, timestamp
         LIMIT 20
     """, (utc_now(), _get_large_size(),))
 
-    for event_uuid, context, reference_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
+    for event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
         # If the same GIF was sent twice, wait for the first one so it doesn't have to be downloaded again
         if source_key in _in_progress:
             continue
@@ -617,6 +621,7 @@ async def _download_next(large: bool) -> bool:
             "event_uuid": event_uuid,
             "context": context,
             "message_id": reference_id,
+            "guild_id": guild_id,
             "channel_id": channel_id,
             "source_key": source_key,
             "attachment_id": source_id if context in ("attachment", "forward") else None,
@@ -659,7 +664,7 @@ async def _finish_retry(item: dict):
     if not rows:
         return
 
-    Logger.info(f"Saved \"{item.get("filename")}\" from {item.get("context")} (ID: {item.get("message_id")}), which failed before.", task=True)
+    Logger.info(f"Saved \"{item.get("filename")}\" from {_describe_source(item)}, which failed before.", task=True)
 
     # It would be kept in the cache forever if nothing is going to scan it
     if not _is_scanning_used() or scanner.has_failed():
@@ -699,7 +704,7 @@ async def _handle_failure(item: dict, result: dict):
 
     # It isn't worth a warning if it was cancelled, even if that was before it had been queued. There was already one if this was from trying it again
     if is_updated and message_id not in _cancelled and attempts <= 8:
-        Logger.warning(f"Failed to save \"{item.get("filename")}\" from {item.get("context")} (ID: {message_id}). Check log.", error, task=True)
+        Logger.warning(f"Failed to save \"{item.get("filename")}\" from {_describe_source(item)}. Check log.", error, task=True)
 
 # Check if what's at a link never changes. Discord gives each of its own files a new one & so do the GIF sites, but anything could be swapped on other websites
 def _is_permanent(item: dict) -> bool:
@@ -1016,6 +1021,14 @@ async def _get_bucket():
             _b2_bucket = await asyncio.to_thread(api.get_bucket_by_name, backblaze.get("bucket"))
 
     return _b2_bucket
+
+# Describes where a file came from, which is a link if it was in a message. The brackets stop Discord from adding a full stop to it
+def _describe_source(item: dict) -> str:
+    if item.get("context") in ("attachment", "forward", "sticker", "embed") and item.get("channel_id"):
+        return f"<https://discord.com/channels/{item.get("guild_id") or "@me"}/{item.get("channel_id")}/{item.get("message_id")}>"
+
+    # These belong to a person, or an emoji that anyone could have used
+    return f"{item.get("context").replace("_", " ")} (ID: {item.get("message_id")})"
 
 # Check if anything is going to scan images, even if the scanner hasn't started yet as media starts first
 def _is_scanning_used() -> bool:
