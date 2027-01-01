@@ -690,9 +690,13 @@ class Invites(commands.Cog):
     async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
         role = guild.get_role((server_config.get("roles") or {}).get("verified"))
 
-        # Without either of these there's no way of telling who has been missed, so try again next time
-        if not role or not guild.chunked:
+        # Nobody is banned without this either
+        if not role:
             return
+
+        # There's no way of telling who has been missed, so nobody can be banned until there is
+        if not guild.chunked:
+            raise RuntimeError("Discord hasn't sent the full member list.")
 
         state_name = f"gatekeeper_{guild.id}"
         started_at = int(time.time())
@@ -713,9 +717,14 @@ class Invites(commands.Cog):
 
             # Try again next time, rather than risk missing someone or asking about them twice
             if quarantine is None or not join_state.get("success"):
-                return
+                raise RuntimeError("The database couldn't be checked.")
 
             join_time = join_state.get("pending_join_time")
+            message_id = join_state.get("pending_message_id")
+
+            # That moves forward after the bot was offline, so go by when their join message was posted if there is one
+            if join_time and message_id:
+                join_time = discord.utils.snowflake_time(message_id).timestamp()
 
             # An entry from before they joined is left over from last time, so it doesn't count
             if quarantine or (join_time and join_time >= member.joined_at.timestamp() - 60):
