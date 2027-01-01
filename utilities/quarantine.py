@@ -149,11 +149,13 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
 
         # Some or all of it could be in the local file instead, if the database was down at the time
         unsaved = _get_unsaved(guild.id, user_id)
+        quarantined_at = quarantined_at or unsaved.get("quarantined_at")
+        member = guild.get_member(user_id)
 
-        if unsaved:
+        # Having the verified role means that someone has given them back by hand since, so only what's in the database still counts
+        if unsaved and not (member and _get_verified_role(guild) in member.roles):
             role_ids = sorted({*role_ids, *unsaved.get("roles")})
             permissions = permissions or unsaved.get("permissions")
-            quarantined_at = quarantined_at or unsaved.get("quarantined_at")
 
         quarantined_at = datetime.datetime.fromtimestamp(quarantined_at, datetime.UTC).replace(tzinfo=None) if quarantined_at else None
 
@@ -176,7 +178,6 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
     _set_unsaved(guild.id, user_id, None)
     await log_action(guild.id, user_id, released_by_id, "unquarantine", "Quarantined by mistake." if is_mistake else "Released from quarantine.")
 
-    member = guild.get_member(user_id)
     failed = []
     is_waiting = False
 
