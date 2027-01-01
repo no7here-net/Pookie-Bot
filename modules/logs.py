@@ -358,6 +358,11 @@ class Logs(commands.Cog):
             self.disconnected_at = discord.utils.utcnow()
             Logger.warning("Lost connection to Discord. Reconnecting.")
 
+    # Runs for everything Discord sends, before discord.py has done anything with it
+    @commands.Cog.listener()
+    async def on_socket_raw_receive(self, text: str):
+        activity.read_clients(text)
+
     # Only runs for a new connection rather than one that's resumed, so changes could have been missed. Nothing is compared until on_ready()
     @commands.Cog.listener()
     async def on_connect(self):

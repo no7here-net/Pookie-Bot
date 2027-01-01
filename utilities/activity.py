@@ -37,14 +37,8 @@ from utilities.output import Logger
 # What was last saved for each person, as several changes at once would otherwise look like the same one
 _current = {}
 
-# Keeps every client that someone is on, as discord.py leaves out anything besides desktop, mobile & web
-class _ClientStatus(discord.ClientStatus):
-    def __init__(self, *, status: str = "offline", data: dict = None):
-        super().__init__(status=status, data=data)
-        self.others = [name for name in data or {} if name not in ("desktop", "mobile", "web")]
-
-# Use it for everything Discord sends about what people are doing
-discord.presences.ClientStatus = _ClientStatus
+# Any other clients that each person is on, such as a console or VR, as discord.py only keeps desktop, mobile & web
+_other_clients = {}
 
 # Whether that matches the database, nothing is saved until it does
 _is_synced = False
@@ -55,10 +49,30 @@ _failure_logged = False
 # Changes have to be saved in order, or something could be closed before it was opened
 _lock = asyncio.Lock()
 
+# Reads which clients people are on straight from what Discord sent, which is either one person's status or a server with everyone who's online
+def read_clients(text: str):
+    # Nearly everything else can be skipped without reading it properly
+    if "\"PRESENCE_UPDATE\"" not in text and "\"GUILD_CREATE\"" not in text:
+        return
+
+    event = json.loads(text)
+    data = event.get("d")
+
+    if event.get("t") == "PRESENCE_UPDATE":
+        presences = [data]
+    elif event.get("t") == "GUILD_CREATE":
+        presences = data.get("presences") or []
+    else:
+        return
+
+    for presence in presences:
+        user_id = int(presence.get("user").get("id"))
+        _other_clients[user_id] = [name for name in presence.get("client_status") or {} if name not in ("desktop", "mobile", "web")]
+
 # Fetch someone's status, along with what it is on each type of device
 def get_status(member: discord.Member) -> dict:
-    # Discord hasn't said anything yet about anyone who has been offline the whole time
-    others = getattr(member.client_status, "others", [])
+    # Discord only says who's online after reconnecting, so this could be from before they went offline
+    others = _other_clients.get(member.id, []) if str(member.raw_status) != "offline" else []
 
     return {
         "status": str(member.raw_status),

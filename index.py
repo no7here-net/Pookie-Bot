@@ -45,7 +45,8 @@ import utilities.database as db
 class PookieBot(commands.Bot):
     def __init__(self):
         # Prefix doesn't do anything, however prevents performance issues with analysis on every message (which would happen if left blank)
-        super().__init__(command_prefix="//", intents=discord.Intents.all(), help_command=None)
+        # Debug events pass on exactly what Discord sent, as discord.py leaves out some of the clients that people are on
+        super().__init__(command_prefix="//", intents=discord.Intents.all(), help_command=None, enable_debug_events=True)
         self._login_logged = False # Guard flag to prevent multiple on_ready messages
 
     async def setup_hook(self):
