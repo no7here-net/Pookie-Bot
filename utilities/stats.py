@@ -189,13 +189,13 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                 ]
                 await asyncio.to_thread(_count_voice, sessions, server, users, visible)
 
-                # Fetch how many times people muted, streamed & so on
+                # Fetch how many times people muted, streamed & so on, besides in the AFK channel
                 await cur.execute("""
                     SELECT user_id, action, COUNT(*)
                     FROM vc_logs
-                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND channel_id != %s
                     GROUP BY user_id, action
-                """, (guild.id, start, end,))
+                """, (guild.id, start, end, afk_channel_id or 0,))
 
                 for user_id, action, count in await cur.fetchall():
                     if user_id not in bots:
@@ -214,14 +214,14 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     if channel_id not in hidden:
                         users[user_id]["edited"] += count
 
-                # Fetch how many messages moderators deleted from each person
+                # Fetch how many messages moderators deleted from each person, besides the bot as those are already left out below
                 await cur.execute(f"""
                     SELECT user_id, CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED), CAST(SUM(JSON_VALUE(details, '$.count')) AS UNSIGNED)
                     FROM event_logs
-                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND category = 'moderation' AND action = 'message_delete'
+                    WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND category = 'moderation' AND action = 'message_delete' AND COALESCE(actor_id, 0) != %s
                     AND {_filter_archived(archived, "CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED)", "timestamp")}
                     GROUP BY user_id, JSON_VALUE(details, '$.channel_id')
-                """, (guild.id, start, end,))
+                """, (guild.id, start, end, guild.me.id,))
                 moderated = {(user_id, channel_id): count for user_id, channel_id, count in await cur.fetchall()}
 
                 # Fetch every message that was deleted, besides bulk deletions & ones removed by a ban or anti-scam
