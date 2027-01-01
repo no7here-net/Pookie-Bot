@@ -39,7 +39,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, get_image_confidence, import_scams, is_forgotten, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, get_text_limit, import_scams, is_forgotten, learn_images, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -159,8 +159,8 @@ def check_message(message: discord.Message) -> dict | None:
 
     duplicate_limit = antiscam.get("duplicate_channels") or 3
 
-    # Every screenshot from the same device has the same dimensions & anyone could have a favourite GIF, so these have to be in more channels
-    if not has_text and (not message.attachments or _is_gif(message) or not _is_same_file(duplicates)):
+    # Anything that could easily be the same has to be in more channels
+    if not _is_distinct(message, duplicates):
         duplicate_limit += 1
 
     if len(channels) >= duplicate_limit:
@@ -181,6 +181,11 @@ def check_edit(message: discord.Message, original: dict | None) -> dict | None:
         _filled_in.append(message.id)
 
     return check_message(message)
+
+# Forgets what someone sent before they were released, or it could count towards quarantining them again
+def forget_recent(guild_id: int, user_id: int):
+    for message in _get_recent(guild_id, user_id):
+        _recent.remove(message)
 
 # Scans every image saved from a message without doing anything to whoever sent it, returning what was found
 async def review_message(message_id: int) -> dict:
@@ -641,7 +646,7 @@ async def _check_text(message_id: int) -> dict | None:
     rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.phash, s.dhash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
     score, phrases = score_text("\n".join(text for file_hash, phash, dhash, text in rows if not is_forgotten(file_hash, phash, dhash)))
 
-    limit = _get_text_limit()
+    limit = get_text_limit()
 
     if score < limit:
         return None
@@ -656,10 +661,6 @@ async def _check_text(message_id: int) -> dict | None:
 # Fetch how far back messages are deleted from
 def _get_clean_up_time() -> datetime.timedelta:
     return datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
-
-# Fetch how many points text needs to count as a scam
-def _get_text_limit() -> int:
-    return (config.get("antiscam") or {}).get("text_score") or 8
 
 # Tells someone that they've been quarantined & what to do about it, returning whether it could be sent
 async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
@@ -777,12 +778,11 @@ def _get_gap(message: discord.Message, other: discord.Message) -> int:
 # Checks if messages were sent to enough channels to look like a scam, returning which ones or None if they weren't
 def _find_spread(message: discord.Message, messages: list, limit: int, needs_same: bool = False) -> dict | None:
     fingerprint = _get_fingerprint(message)
-    has_text = _has_text(message.content)
     matching = [other for other in messages if _get_fingerprint(other) == fingerprint]
     confidence = 80
 
     # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
-    if (not has_text and (not message.attachments or not _is_same_file(matching))) or len({other.channel.id for other in matching}) < limit:
+    if not _is_distinct(message, matching) or len({other.channel.id for other in matching}) < limit:
         if needs_same:
             return None
 
@@ -807,6 +807,13 @@ def _get_fingerprint(message: discord.Message) -> tuple:
     attachments = [(attachment.width, attachment.height) if attachment.width else attachment.filename for attachment in message.attachments]
 
     return " ".join(message.content.lower().split()), attachments
+
+# Check if it means anything for messages to be the same. Anyone could have a favourite GIF, and every screenshot from the same device has the same dimensions
+def _is_distinct(message: discord.Message, messages: list) -> bool:
+    if _has_text(message.content):
+        return True
+
+    return bool(message.attachments) and not _is_gif(message) and _is_same_file(messages)
 
 # Check if messages all have the exact same files, rather than ones that only have the same dimensions
 def _is_same_file(messages: list) -> bool:

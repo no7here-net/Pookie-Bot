@@ -29,7 +29,7 @@ from typing import Literal
 from discord import app_commands
 from discord.ext import commands
 
-from utilities.antiscam import check_edit, check_message, respond, review_message, start, stop
+from utilities.antiscam import check_edit, check_message, forget_recent, respond, review_message, start, stop
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
@@ -139,6 +139,7 @@ class Moderation(commands.Cog):
                 await interaction.followup.send(embed=embed, ephemeral=True)
                 return
 
+            forget_recent(interaction.guild.id, user.id)
             Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) released \"{user.name}\" (ID: {user.id}) from quarantine{" as it was a mistake" if mistake else ""}.")
 
             description = f"<@{user.id}> has been released from quarantine."
