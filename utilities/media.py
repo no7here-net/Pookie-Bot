@@ -31,12 +31,14 @@ import hashlib
 import os
 import re
 import shutil
+import string
 import time
 import uuid
+import yarl
 
 from collections import deque
 from pathlib import PurePosixPath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from b2sdk.v3 import B2Api, InMemoryAccountInfo
 from b2sdk.v3.exception import ChecksumMismatch, FileNotPresent
@@ -51,6 +53,9 @@ from utilities.output import Logger
 
 # Used to fetch messages again once the link to an attachment stops working
 _bot = None
+
+# Everything that can be in a link as it is. Anything else has to be escaped first, such as letters with accents
+_URL_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
 
 # Shared HTTP session for all downloads
 _http_session = None
@@ -115,6 +120,14 @@ async def start(bot: discord.Client):
         await _clean_cache()
     except Exception as e:
         Logger.warning("Failed to clean up the media cache. Check log.", str(e))
+
+    try:
+        count = await _retry_failed()
+
+        if count:
+            Logger.info(f"Trying to save {count} file(s) again that failed before.")
+    except Exception as e:
+        Logger.warning("Failed to check for any media to try again. Check log.", str(e))
 
     # Large files get their own workers, so one long video doesn't hold up everything else
     for work, large in [(_download_next, False)] * 4 + [(_download_next, True)] + [(_upload_next, False)] * 2 + [(_upload_next, True)]:
@@ -588,6 +601,8 @@ async def _download_next(large: bool) -> bool:
 
             if not result.get("success"):
                 await _handle_failure(item, result)
+            elif attempts >= 8:
+                await _finish_retry(item)
         finally:
             _in_progress.discard(source_key)
             _remove_from_cache(f"{event_uuid}.part")
@@ -595,6 +610,35 @@ async def _download_next(large: bool) -> bool:
         return True
 
     return False
+
+# Gives everything that failed one more try, as whatever went wrong could have been fixed since. Returns how many there are
+async def _retry_failed() -> int:
+    # These are gone for good, so trying again won't help
+    return await run_query("""
+        UPDATE media_history SET status = 'pending', attempts = 8, next_attempt_at = NULL
+        WHERE status = 'failed' AND COALESCE(error, '') != 'The message was deleted by anti-scam.' AND COALESCE(error, '') NOT LIKE 'Discord no longer has this file%%'
+    """)
+
+# Logs that a file which failed before has been saved, and has it scanned if the message is still there
+async def _finish_retry(item: dict):
+    rows = await fetch_rows("SELECT 1 FROM media_history WHERE event_uuid = %s AND status = 'done'", (item.get("event_uuid"),))
+
+    # It was passed on to the worker for large files, or removed in the meantime
+    if not rows:
+        return
+
+    Logger.info(f"Saved \"{item.get("filename")}\" from {item.get("context")} (ID: {item.get("message_id")}), which failed before.", task=True)
+
+    # It would be kept in the cache forever if nothing is going to scan it
+    if not _is_scanning_used() or scanner.has_failed():
+        return
+
+    await run_query("""
+        UPDATE media_history h SET h.scan_status = 'pending'
+        WHERE h.event_uuid = %s AND h.scan_status = 'skipped'
+        AND NOT EXISTS (SELECT 1 FROM message_logs d WHERE d.message_id = h.reference_id AND d.action = 'delete')
+    """, (item.get("event_uuid"),))
+    _wake_workers()
 
 # Tries a download again later, or gives up on it
 async def _handle_failure(item: dict, result: dict):
@@ -621,8 +665,8 @@ async def _handle_failure(item: dict, result: dict):
     # The scanner could be waiting for this one
     _wake_workers()
 
-    # It isn't worth a warning if it was cancelled, even if that was before it had been queued
-    if is_updated and message_id not in _cancelled:
+    # It isn't worth a warning if it was cancelled, even if that was before it had been queued. There was already one if this was from trying it again
+    if is_updated and message_id not in _cancelled and attempts <= 8:
         Logger.warning(f"Failed to save \"{item.get("filename")}\" from {item.get("context")} (ID: {message_id}). Check log.", error, task=True)
 
 # Check if what's at a link never changes. Discord gives each of its own files a new one & so do the GIF sites, but anything could be swapped on other websites
@@ -654,7 +698,8 @@ async def _download(item: dict) -> dict:
         if not result.get("success"):
             return result
 
-    async with _http_session.get(url, allow_redirects=False) as response:
+    # Discord signs its links, so they have to be sent exactly how they are. They'd be tidied up otherwise, which breaks any with a question mark in the original
+    async with _http_session.get(yarl.URL(quote(url, safe=_URL_CHARACTERS), encoded=True), allow_redirects=False) as response:
         status = response.status
 
         if status == 200:
@@ -688,7 +733,7 @@ async def _download(item: dict) -> dict:
             "error": f"Discord responded with an unexpected status ({status})."
         }
 
-    # Links to attachments stop working after a day, so check if the message has a newer one to use next time
+    # Links to attachments stop working after a day, so check if the message has a newer one
     new_url = await _fetch_attachment_url(item) if item.get("attachment_id") else None
 
     if not new_url:
@@ -699,6 +744,10 @@ async def _download(item: dict) -> dict:
         }
 
     await run_query("UPDATE media_history SET source_url = %s WHERE event_uuid = %s", (new_url, item.get("event_uuid"),))
+
+    # Use it straight away, as this could be the last attempt. Only once, or one that never works would go on forever
+    if not item.get("is_new_url"):
+        return await _download({**item, "url": new_url, "is_new_url": True})
 
     return {
         "success": False,
@@ -862,7 +911,7 @@ async def _upload(file_hash: str, size: int, content_type: str):
             if get_cached_file(file_hash):
                 return
 
-            await run_query("UPDATE media_history SET status = 'pending', file_hash = NULL, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
+            await run_query("UPDATE media_history SET status = 'pending', file_hash = NULL, attempts = 0, next_attempt_at = NULL WHERE file_hash = %s AND status = 'done'", (file_hash,))
             await run_query("DELETE FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,))
             _cache_sizes.pop(file_hash, None)
 
