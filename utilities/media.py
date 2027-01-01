@@ -39,7 +39,7 @@ from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from b2sdk.v3 import B2Api, InMemoryAccountInfo
-from b2sdk.v3.exception import FileNotPresent
+from b2sdk.v3.exception import ChecksumMismatch, FileNotPresent
 
 import utilities.database as db
 
@@ -309,15 +309,16 @@ async def fetch_file(file_hash: str) -> dict:
         return result
 
     try:
-        await asyncio.to_thread(_sync_download_file, await _get_bucket(), file_hash, f"media_cache/{name}")
+        bucket = await _get_bucket()
+
+        # It could have only gone wrong on the way here, so make sure by downloading it again
+        if not await asyncio.to_thread(_sync_download_file, bucket, file_hash, f"media_cache/{name}") and not await asyncio.to_thread(_sync_download_file, bucket, file_hash, f"media_cache/{name}"):
+            return await _forget_file(file_hash, "is broken")
+
         os.replace(f"media_cache/{name}", path)
         _cache_sizes[file_hash] = rows[0][0]
     except FileNotPresent:
-        return {
-            "success": False,
-            "error": "This file isn't in Backblaze any more.",
-            "is_missing": True
-        }
+        return await _forget_file(file_hash, "isn't there any more")
     except Exception as e:
         return {
             "success": False,
@@ -624,10 +625,10 @@ async def _download(item: dict) -> dict:
     rows = []
 
     if _is_permanent(item):
-        rows = await fetch_rows("SELECT file_hash FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL LIMIT 1", (item.get("source_key"),))
+        rows = await fetch_rows("SELECT file_hash, content_type FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL ORDER BY content_type IS NULL LIMIT 1", (item.get("source_key"),))
 
     if rows:
-        result = await _finish_download(item, rows[0][0])
+        result = await _finish_download(item, rows[0][0], content_type=rows[0][1])
 
         # Carry on if that one isn't saved any more
         if not result.get("is_missing"):
@@ -776,7 +777,11 @@ async def _finish_download(item: dict, file_hash: str, size: int = None, content
                 _cache_sizes.pop(f"{event_uuid}.part", None)
                 _cache_sizes[file_hash] = size
 
-            await cur.execute("UPDATE media_history SET file_hash = %s, status = %s, error = NULL WHERE event_uuid = %s", (file_hash, "blocked" if file_status == "purged" else "done", event_uuid,))
+            # Links don't say what they are until they've been downloaded, and the same file could have been sent as something else before
+            await cur.execute("""
+                UPDATE media_history SET file_hash = %s, status = %s, error = NULL, content_type = COALESCE(content_type, %s)
+                WHERE event_uuid = %s
+            """, (file_hash, "blocked" if file_status == "purged" else "done", content_type[:100] if content_type else None, event_uuid,))
             await conn.commit()
 
     _wake_workers()
@@ -893,6 +898,18 @@ async def _remove(file_hash: str, status: str):
 # INTERNAL HELPERS
 # ================
 
+# Removes a file that can't be used any more, so it's saved again the next time someone sends it
+async def _forget_file(file_hash: str, problem: str) -> dict:
+    await run_query("UPDATE media_files SET status = 'deleting' WHERE file_hash = %s AND status = 'uploaded'", (file_hash,))
+    _wake_workers()
+    Logger.warning(f"A file in Backblaze {problem}, so it was removed (Hash: {file_hash}). It will be saved again if anyone sends it.", task=True)
+
+    return {
+        "success": False,
+        "error": f"The file in Backblaze {problem}.",
+        "is_missing": True
+    }
+
 # Fetch the Backblaze bucket, logging in if that hasn't been done yet
 async def _get_bucket():
     global _b2_bucket
@@ -979,8 +996,15 @@ async def _clean_cache():
 # These are run in a thread to avoid freezing the bot
 
 # Downloads a file from Backblaze
-def _sync_download_file(bucket, file_hash: str, path: str):
-    bucket.download_file_by_name(file_hash).save_to(path)
+def _sync_download_file(bucket, file_hash: str, path: str) -> bool:
+    try:
+        bucket.download_file_by_name(file_hash).save_to(path)
+    except ChecksumMismatch:
+        return False
+
+    # Files are named after what's in them, which also covers any that Backblaze doesn't check itself
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest() == file_hash
 
 # Fetch every version of a file in Backblaze
 def _sync_get_versions(bucket, file_hash: str) -> list:
