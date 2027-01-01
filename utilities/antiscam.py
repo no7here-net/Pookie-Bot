@@ -39,7 +39,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, get_image_confidence, import_scams, is_forgotten, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, get_text_limit, import_scams, is_forgotten, learn_images, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -646,7 +646,7 @@ async def _check_text(message_id: int) -> dict | None:
     rows = await fetch_rows("SELECT DISTINCT s.file_hash, s.phash, s.dhash, s.text FROM media_history h JOIN image_scans s ON s.file_hash = h.file_hash WHERE h.reference_id = %s AND s.text IS NOT NULL", (message_id,))
     score, phrases = score_text("\n".join(text for file_hash, phash, dhash, text in rows if not is_forgotten(file_hash, phash, dhash)))
 
-    limit = _get_text_limit()
+    limit = get_text_limit()
 
     if score < limit:
         return None
@@ -661,10 +661,6 @@ async def _check_text(message_id: int) -> dict | None:
 # Fetch how far back messages are deleted from
 def _get_clean_up_time() -> datetime.timedelta:
     return datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
-
-# Fetch how many points text needs to count as a scam
-def _get_text_limit() -> int:
-    return (config.get("antiscam") or {}).get("text_score") or 8
 
 # Tells someone that they've been quarantined & what to do about it, returning whether it could be sent
 async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:

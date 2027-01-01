@@ -31,6 +31,7 @@ import unicodedata
 
 from rapidfuzz import fuzz
 
+from utilities import gemini, media
 from utilities.config import config
 from utilities.database import fetch_rows, run_query
 from utilities.logs import utc_now
@@ -112,6 +113,10 @@ def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -
 
     return confidence
 
+# Fetch how many points text needs to count as a scam
+def get_text_limit() -> int:
+    return (config.get("antiscam") or {}).get("text_score") or 8
+
 # Adds up the points for every scam phrase in some text, returning the total & which ones they were
 def score_text(text: str) -> tuple:
     text = _simplify(text)
@@ -135,14 +140,15 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         await asyncio.sleep(0.25)
 
     rows = await fetch_rows("""
-        SELECT DISTINCT s.file_hash, s.phash, s.dhash
+        SELECT DISTINCT s.file_hash, s.phash, s.dhash, s.text
         FROM media_history h
         JOIN image_scans s ON s.file_hash = h.file_hash
         WHERE h.reference_id = %s AND h.scan_status IN ('reading', 'checking', 'done') AND s.phash IS NOT NULL
     """, (message_id,))
+    new = []
     count = 0
 
-    for file_hash, phash, dhash in rows:
+    for file_hash, phash, dhash, text in rows:
         # Plain images all look the same as each other, so learning one would match every other one
         if _is_plain(dhash) or find_scam_image(file_hash, phash, dhash):
             continue
@@ -151,15 +157,25 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         if not by_admin and is_forgotten(file_hash, phash, dhash):
             continue
 
+        new.append((file_hash, phash, dhash, text))
+
+    # Normal images can be sent along with a scam, such as the picture from a link. Bot admins have already looked at theirs
+    if not by_admin:
+        results = await asyncio.gather(*[_is_scam(file_hash, text) for file_hash, _, _, text in new])
+        new = [image for image, is_scam in zip(new, results, strict=True) if is_scam]
+
+    for file_hash, phash, dhash, _ in new:
+        # It could be another copy of the one before it
+        if find_scam_image(file_hash, phash, dhash):
+            continue
+
         await run_query("""
             INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE name = VALUES(name), added_at = VALUES(added_at), is_forgotten = FALSE
         """, (file_hash, guild_id, user_id, phash, dhash, name, utc_now(),))
-        count += 1
-
-        # The next one could be another copy of it
         _images.append((file_hash, phash, dhash, name))
+        count += 1
 
     if count:
         await load_scams()
@@ -222,6 +238,22 @@ def count_phrases() -> int:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Check if an image is a scam by itself, going by its text if Gemini can't be asked
+async def _is_scam(file_hash: str, text: str | None) -> bool:
+    score, _ = score_text(text or "")
+    has_scam_text = score >= get_text_limit()
+
+    try:
+        # The log about whoever sent it is waiting for this
+        result = await asyncio.wait_for(gemini.check_images([file_hash], has_scam_text), timeout=30)
+    except TimeoutError:
+        result = None
+
+    # It might have had to be downloaded again
+    await media.release_file(file_hash)
+
+    return result.get("is_scam") if result else has_scam_text
 
 # Fetch how close an image is to the nearest one that was forgotten, or None if it doesn't match any
 def _find_forgotten(file_hash: str, phash: int | None, dhash: int | None) -> int | None:
