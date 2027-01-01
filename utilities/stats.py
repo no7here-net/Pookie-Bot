@@ -23,6 +23,7 @@
 # - Commands, files & profile changes
 
 import asyncio
+import bisect
 import datetime
 import math
 import re
@@ -142,7 +143,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         LEFT JOIN message_logs reply ON reply.message_id = m.reply_to_id AND reply.action = 'create' AND reply.is_bot = FALSE
                         WHERE m.guild_id = %s AND m.timestamp >= %s AND m.timestamp < %s AND m.event_id > %s
                         AND m.action = 'create' AND m.is_bot = FALSE AND m.message_type IN (0, 19)
-                        AND {_filter_archived(archived, "m.channel_id", "m.timestamp")}
+                        AND {_filter_archived(archived, "m.channel_id", "m.timestamp")} AND {_filter_scams("m.message_id", "m.user_id")}
                         ORDER BY m.event_id
                         LIMIT 5000
                     """, (guild.id, start, end, last_id,))
@@ -206,7 +207,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     SELECT user_id, channel_id, COUNT(*)
                     FROM message_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND action = 'edit' AND is_bot = FALSE
-                    AND {_filter_archived(archived, "channel_id", "timestamp")}
+                    AND {_filter_archived(archived, "channel_id", "timestamp")} AND {_filter_scams("message_logs.message_id", "message_logs.user_id")}
                     GROUP BY user_id, channel_id
                 """, (guild.id, start, end,))
 
@@ -216,13 +217,46 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
 
                 # Fetch how many messages moderators deleted from each person, besides the bot as those are already left out below
                 await cur.execute(f"""
-                    SELECT user_id, CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED), CAST(SUM(JSON_VALUE(details, '$.count')) AS UNSIGNED)
+                    SELECT user_id, CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED), CAST(JSON_VALUE(details, '$.count') AS UNSIGNED), timestamp
                     FROM event_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND category = 'moderation' AND action = 'message_delete' AND COALESCE(actor_id, 0) != %s
                     AND {_filter_archived(archived, "CAST(JSON_VALUE(details, '$.channel_id') AS UNSIGNED)", "timestamp")}
-                    GROUP BY user_id, JSON_VALUE(details, '$.channel_id')
+                    ORDER BY timestamp
                 """, (guild.id, start, end, guild.me.id,))
-                moderated = {(user_id, channel_id): count for user_id, channel_id, count in await cur.fetchall()}
+                actions = await cur.fetchall()
+
+                # Messages from before logging started aren't counted below, as nobody knows who sent them
+                # Any that a moderator deleted have to be left out here too, besides bulk deletions as those aren't in the count
+                await cur.execute(f"""
+                    SELECT d.channel_id, d.timestamp
+                    FROM message_logs d
+                    WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.user_id = 0 AND JSON_VALUE(d.extras, '$.is_missed') IS NULL
+                    AND {_filter_archived(archived, "d.channel_id", "d.timestamp")}
+                    AND NOT EXISTS (
+                        SELECT 1 FROM event_logs e
+                        WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_bulk_delete' AND e.user_id = d.channel_id
+                        AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
+                    )
+                """, (guild.id, start, end,))
+                unknown = await cur.fetchall()
+                known = []
+
+                # Anything that's known to be from that person is already covered, so it can't have been one of those
+                if unknown and actions:
+                    user_ids = list({action[0] for action in actions})
+                    await cur.execute(f"""
+                        SELECT d.user_id, d.channel_id, d.timestamp
+                        FROM message_logs d
+                        WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.user_id IN ({", ".join(["%s"] * len(user_ids))}) AND JSON_VALUE(d.extras, '$.is_missed') IS NULL
+                        AND NOT EXISTS (
+                            SELECT 1 FROM event_logs e
+                            WHERE e.guild_id = d.guild_id AND e.category = 'moderation' AND e.action = 'message_bulk_delete' AND e.user_id = d.channel_id
+                            AND e.timestamp BETWEEN d.timestamp - INTERVAL 10 SECOND AND d.timestamp + INTERVAL 10 SECOND
+                        )
+                    """, (guild.id, start, end, *user_ids,))
+                    known = await cur.fetchall()
+
+                moderated = await asyncio.to_thread(_count_moderated, actions, known, unknown)
 
                 # Fetch every message that was deleted, besides bulk deletions, ones removed by a ban or anti-scam & any from whilst the bot was offline
                 await cur.execute(f"""
@@ -275,7 +309,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     SELECT user_id, channel_id, COUNT(*)
                     FROM media_history
                     WHERE guild_id = %s AND reference_id >= %s AND reference_id < %s AND context = 'attachment'
-                    AND {_filter_archived(archived, "channel_id", sent_at)}
+                    AND {_filter_archived(archived, "channel_id", sent_at)} AND {_filter_scams("reference_id", "media_history.user_id")}
                     GROUP BY user_id, channel_id
                 """, (guild.id, discord.utils.time_snowflake(get_year_start(year)), discord.utils.time_snowflake(get_year_start(year + 1)),))
 
@@ -370,6 +404,63 @@ def _get_archived_channels(guild: discord.Guild, hidden: set, saved: dict) -> di
 
     # It hasn't been saved as hidden yet if the last one is 0, so there's no way of telling when it was
     return {channel_id: message_ids for channel_id, message_ids in archived.items() if message_ids[1]}
+
+# Counts how many messages moderators deleted from each person in each channel, leaving out any that were sent before logging started
+def _count_moderated(actions: tuple, known: tuple, unknown: tuple) -> dict:
+    channels = defaultdict(list)
+
+    for user_id, channel_id, count, timestamp in actions:
+        channels[channel_id].append({ "user_id": user_id, "count": count or 0, "spare": count or 0, "timestamp": timestamp })
+
+    # Kept in order, so the ones from around the same time can be found without going through all of them
+    times = {}
+
+    for channel_id, entries in channels.items():
+        entries.sort(key=lambda action: action.get("timestamp"))
+        times[channel_id] = [action.get("timestamp") for action in entries]
+
+    # Whatever is left over after the ones that are known must be from before logging started
+    for user_id, channel_id, deleted_at in known:
+        action = _find_action(channels[channel_id], times.get(channel_id) or [], deleted_at, user_id)
+
+        if action:
+            action["spare"] -= 1
+
+    for channel_id, deleted_at in unknown:
+        action = _find_action(channels[channel_id], times.get(channel_id) or [], deleted_at)
+
+        if action:
+            action["spare"] -= 1
+            action["count"] -= 1
+
+    moderated = defaultdict(int)
+
+    for channel_id, entries in channels.items():
+        for action in entries:
+            moderated[(action.get("user_id"), channel_id)] += action.get("count")
+
+    return moderated
+
+# Fetch what a moderator did that could have deleted a message, as long as it isn't already covered by others
+def _find_action(actions: list, times: list, deleted_at: datetime.datetime, user_id: int = None) -> dict | None:
+    # Discord adds to the same entry if a moderator carries on deleting someone's messages, so it could have been made a few minutes before
+    first = bisect.bisect_left(times, deleted_at - datetime.timedelta(minutes=10))
+    last = bisect.bisect_right(times, deleted_at + datetime.timedelta(seconds=10))
+
+    for action in reversed(actions[first:last]):
+        if action.get("spare") and user_id in (None, action.get("user_id")):
+            return action
+
+    return None
+
+# Creates the part of a query that leaves out messages that were deleted after an account was compromised, as its owner didn't send them
+def _filter_scams(message_id: str, user_id: str) -> str:
+    return f"""NOT EXISTS (
+        SELECT 1 FROM message_logs removed
+        JOIN event_logs scam ON scam.guild_id = removed.guild_id AND scam.user_id = {user_id} AND scam.category = 'moderation' AND scam.action = 'scam'
+        AND scam.timestamp BETWEEN removed.timestamp - INTERVAL 10 SECOND AND removed.timestamp + INTERVAL 5 MINUTE
+        WHERE removed.message_id = {message_id} AND removed.action = 'delete'
+    )"""
 
 # Creates the part of a query that leaves out anything from an archived channel that not everyone could see
 def _filter_archived(archived: dict, channel: str, timestamp: str) -> str:
