@@ -78,6 +78,9 @@ class Logs(commands.Cog):
         self.invites = {}
         self.invite_lock = asyncio.Lock()
 
+        # Private replies that Discord hasn't said what's in yet, as they start off empty
+        self.loading_replies = set()
+
         # Starts saving events the database missed when cog starts
         self.unsaved_retry.start()
 
@@ -339,12 +342,23 @@ class Logs(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
+        # Discord doesn't say which server these are in, so they would look like DMs
+        if message.flags.ephemeral:
+            await self._log_private_reply(message)
+            return
+
         await self._log_message(message)
 
     # The raw events are used for edits & deletions, as the normal ones only work for messages the bot still has in memory
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
         message = payload.message
+
+        # Only the first one matters, as that's when it finishes loading
+        if message.flags.ephemeral:
+            if message.id in self.loading_replies and not message.flags.loading:
+                await self._log_private_reply(message)
+            return
 
         # Pinning an old message sends this too, so ask first rather than treating it as if it was just sent
         sent_at = message.edited_at or message.created_at
@@ -1003,6 +1017,32 @@ class Logs(commands.Cog):
 
         return True
 
+    # Saves & posts a reply that only whoever used a command or button can see
+    async def _log_private_reply(self, message: discord.Message):
+        if message.flags.loading:
+            self.loading_replies.add(message.id)
+
+            # Discord allows up to 15 minutes to finish one
+            await asyncio.sleep(900)
+
+            # It has finished & been logged since
+            if message.id not in self.loading_replies:
+                return
+
+        self.loading_replies.discard(message.id)
+
+        user = message.interaction_metadata.user if message.interaction_metadata else None
+
+        if not await logs.save_message(message, is_private=True, private_to=user.id if user else None):
+            return
+
+        text = "Discord didn't say what was in it." if message.flags.loading else shorten(self._describe_message(logs.get_private_data(message)), 3500)
+
+        # Any files in it are already saved, as they're either from a log or something that someone else sent
+        embed = Embeds.info(f"Sent a private reply to {f"<@{user.id}>" if user else "someone"} in <#{message.channel.id}>.\n\n{text}")
+        embed.set_footer(text=f"{f"User ID: {user.id} | " if user else ""}Channel ID: {message.channel.id} | Message ID: {message.id}")
+        post_log("bot", embed)
+
     # Saves & posts an edit if what the message says has changed
     async def _log_edit(self, message: discord.Message, cached_message: discord.Message | None, is_offline: bool):
         guild_id = logs.get_guild_id(message)
@@ -1414,8 +1454,10 @@ class Logs(commands.Cog):
                             await self._log_edit(message, None, True)
 
                     # Anything that's saved but wasn't there any more must have been deleted
-                    for missing_id in sorted(await logs.fetch_saved_ids(channel.id, after.id, discord.utils.time_snowflake(started_at)) - seen):
-                        await self._post_deletion(missing_id, channel.guild.id if getattr(channel, "guild", None) else None, channel.id, None, is_missed=True)
+                    guild_id = channel.guild.id if getattr(channel, "guild", None) else None
+
+                    for missing_id in sorted(await logs.fetch_saved_ids(guild_id, channel.id, after.id, discord.utils.time_snowflake(started_at)) - seen):
+                        await self._post_deletion(missing_id, guild_id, channel.id, None, is_missed=True)
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying again won't help, and would mean starting from the same message forever
                     Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
@@ -1586,6 +1628,10 @@ class Logs(commands.Cog):
 
         try:
             for channel_id in await logs.fetch_dm_channels():
+                # Older versions saved private replies as if they were DMs, including in the log channels
+                if any(guild.get_channel_or_thread(channel_id) or channel_id in logs.get_log_channels(guild.id).values() for guild in self.bot.guilds):
+                    continue
+
                 channels.append(self.bot.get_partial_messageable(channel_id, type=discord.ChannelType.private))
         except Exception as e:
             failed = True
