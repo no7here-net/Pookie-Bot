@@ -1051,7 +1051,8 @@ class Logs(commands.Cog):
             viewers = [f"\"{member.name}\"" for member in guild.members if member != guild.me and not is_admin(member.id) and channel.permissions_for(member).view_channel]
 
             if viewers:
-                Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) can be seen by {len(viewers)} people who aren't bot admins: {", ".join(viewers[:5])}{"..." if len(viewers) > 5 else ""}")
+                people = "one person who isn't a bot admin" if len(viewers) == 1 else f"{len(viewers)} people who aren't bot admins"
+                Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) can be seen by {people}: {", ".join(viewers[:5])}{"..." if len(viewers) > 5 else ""}")
 
     # Posts in a log thread if nothing else has been for 5 days, as that restarts how long Discord waits before archiving it
     async def _refresh_thread(self, thread: discord.Thread, category: str):
