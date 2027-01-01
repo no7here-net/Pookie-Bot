@@ -159,8 +159,8 @@ def check_message(message: discord.Message) -> dict | None:
 
     duplicate_limit = antiscam.get("duplicate_channels") or 3
 
-    # Every screenshot from the same device has the same dimensions & anyone could have a favourite GIF, so these have to be in more channels
-    if not has_text and (not message.attachments or _is_gif(message) or not _is_same_file(duplicates)):
+    # Anything that could easily be the same has to be in more channels
+    if not _is_distinct(message, duplicates):
         duplicate_limit += 1
 
     if len(channels) >= duplicate_limit:
@@ -777,12 +777,11 @@ def _get_gap(message: discord.Message, other: discord.Message) -> int:
 # Checks if messages were sent to enough channels to look like a scam, returning which ones or None if they weren't
 def _find_spread(message: discord.Message, messages: list, limit: int, needs_same: bool = False) -> dict | None:
     fingerprint = _get_fingerprint(message)
-    has_text = _has_text(message.content)
     matching = [other for other in messages if _get_fingerprint(other) == fingerprint]
     confidence = 80
 
     # Someone's app can send whatever was waiting all at once after losing connection, so different messages have to be in more channels than the same one
-    if (not has_text and (not message.attachments or not _is_same_file(matching))) or len({other.channel.id for other in matching}) < limit:
+    if not _is_distinct(message, matching) or len({other.channel.id for other in matching}) < limit:
         if needs_same:
             return None
 
@@ -807,6 +806,13 @@ def _get_fingerprint(message: discord.Message) -> tuple:
     attachments = [(attachment.width, attachment.height) if attachment.width else attachment.filename for attachment in message.attachments]
 
     return " ".join(message.content.lower().split()), attachments
+
+# Check if it means anything for messages to be the same. Anyone could have a favourite GIF, and every screenshot from the same device has the same dimensions
+def _is_distinct(message: discord.Message, messages: list) -> bool:
+    if _has_text(message.content):
+        return True
+
+    return bool(message.attachments) and not _is_gif(message) and _is_same_file(messages)
 
 # Check if messages all have the exact same files, rather than ones that only have the same dimensions
 def _is_same_file(messages: list) -> bool:
