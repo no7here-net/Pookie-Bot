@@ -58,7 +58,21 @@ async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
         return None
 
     try:
+        # Every image costs money, so leave out any that it has already said are fine
+        file_hashes = await _remove_cleared(file_hashes)
+
+        if not file_hashes:
+            return {
+                "success": True,
+                "is_scam": False,
+                "confidence": 0,
+                "description": "Every image has already been checked before."
+            }
+
         result = await _check(file_hashes, has_scam_text)
+
+        if result.get("success") and not result.get("is_scam"):
+            await _save_cleared(result.get("sent"))
     except Exception as e:
         result = {
             "success": False,
@@ -87,15 +101,39 @@ def _fetch_key() -> str | None:
     env_key = (config.get("auth") or {}).get("gemini")
     return os.environ.get(env_key) if env_key else None
 
+# Names a check after everything that affects the answer, so changing any of it means checking again
+def _get_check_hash(file_hashes: list) -> str:
+    ai = (config.get("antiscam") or {}).get("ai") or {}
+    check = [ai.get("decision_model"), ai.get("thinking_model"), _get_instructions(), _get_types(), _get_questions(), sorted(set(file_hashes))]
+
+    return hashlib.sha256(json.dumps(check).encode()).hexdigest()
+
+# Leaves out images that were in a message which wasn't a scam
+async def _remove_cleared(file_hashes: list) -> list:
+    placeholders = ", ".join(["%s"] * len(file_hashes))
+    rows = await fetch_rows(f"SELECT file_hash FROM image_scans WHERE file_hash IN ({placeholders}) AND cleared_check = %s", (*file_hashes, _get_check_hash([]),))
+    cleared = {row[0] for row in rows}
+
+    return [file_hash for file_hash in file_hashes if file_hash not in cleared]
+
+# Remembers that images aren't a scam
+async def _save_cleared(file_hashes: list):
+    if not file_hashes:
+        return
+
+    placeholders = ", ".join(["%s"] * len(file_hashes))
+    await run_query(f"UPDATE image_scans SET cleared_check = %s WHERE file_hash IN ({placeholders})", (_get_check_hash([]), *file_hashes,))
+
 # Asks each model in turn, using saved answers if there are any
 async def _check(file_hashes: list, has_scam_text: bool) -> dict:
     ai = (config.get("antiscam") or {}).get("ai") or {}
     decision_model = ai.get("decision_model")
     thinking_model = ai.get("thinking_model")
 
-    # Name the check after everything that affects the answer, so changing any of it means checking again
-    check = [decision_model, thinking_model, _get_instructions(), _get_types(), _get_questions(), sorted(set(file_hashes))]
-    check_hash = hashlib.sha256(json.dumps(check).encode()).hexdigest()
+    check_hash = _get_check_hash(file_hashes)
+
+    # Which images were actually sent, as some could be too large
+    sent = []
 
     # Fetch any saved answers
     rows = await fetch_rows("SELECT decision, thinking FROM ai_checks WHERE check_hash = %s", (check_hash,))
@@ -109,6 +147,7 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
         if not result.get("success"):
             return result
 
+        sent = [image.get("file_hash") for image in result.get("images")]
         decision = await _ask_decision_model(decision_model, result.get("images"))
 
         if not decision.get("success"):
@@ -132,7 +171,7 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
 
     # Definitely not a scam, unless the text in the images says otherwise
     if scam_confidence < (ai.get("unsure_confidence") or 35) and not has_scam_text:
-        return _create_result(False, decision_model, image_type, types.get(image_type), answers)
+        return {**_create_result(False, decision_model, image_type, types.get(image_type), answers), "sent": sent}
 
     # Not sure, so ask the thinking model if it hasn't been asked before
     if not thinking:
@@ -141,6 +180,7 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
         if not result.get("success"):
             return result
 
+        sent = [image.get("file_hash") for image in result.get("images")]
         thinking = await _ask_thinking_model(thinking_model, result.get("images"))
 
         if not thinking.get("success"):
@@ -152,7 +192,7 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
     confidence = thinking.get("confidence")
     is_scam = image_type in ("scam", "phishing") and confidence >= (ai.get("thinking_confidence") or 80)
 
-    return _create_result(is_scam, thinking_model, image_type, confidence, thinking.get("answers"))
+    return {**_create_result(is_scam, thinking_model, image_type, confidence, thinking.get("answers")), "sent": sent}
 
 # Creates the result, including a description for the moderation log
 def _create_result(is_scam: bool, model: str, image_type: str, confidence: float, answers: dict) -> dict:
@@ -341,7 +381,12 @@ def _is_refused(text: str) -> bool:
     if isinstance(reply.get("error"), dict):
         reasons.append(reply.get("error").get("code"))
 
-    return any(str(reason).lower() in ("safety", "image_safety", "prohibited_content", "blocklist", "content_blocked", "other") for reason in reasons)
+    refusals = (
+        "safety", "prohibited_content", "blocklist", "content_blocked", "recitation", "spii", "language", "other",
+        "image_safety", "image_prohibited_content", "image_recitation", "image_other"
+    )
+
+    return any(str(reason).lower() in refusals for reason in reasons)
 
 # Loads images from the cache & converts them to what Gemini accepts
 async def _load_images(file_hashes: list) -> dict:
@@ -383,6 +428,7 @@ async def _load_images(file_hashes: list) -> dict:
 
         total_size += len(file)
         images.append({
+            "file_hash": file_hash,
             "type": image_type,
             "data": (await asyncio.to_thread(base64.b64encode, file)).decode()
         })
