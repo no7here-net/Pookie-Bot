@@ -84,6 +84,10 @@ class Logs(commands.Cog):
         # When each log thread was last refreshed
         self.threads_refreshed_at = {}
 
+        # What everyone's profile was last seen as. Only one change at a time, or it could be logged by both the start-up check & Discord saying so
+        self.profiles = {}
+        self.profile_lock = asyncio.Lock()
+
         # Starts saving events the database missed when cog starts
         self.unsaved_retry.start()
 
@@ -266,6 +270,10 @@ class Logs(commands.Cog):
 
         deleted += await media.delete_user_media(user.id)
 
+        # What they have now is saved again the next time the bot connects
+        for key in [key for key in self.profiles if key[0] == user.id]:
+            del self.profiles[key]
+
         # Remove them from wrapped too
         await clear_cache()
 
@@ -327,6 +335,13 @@ class Logs(commands.Cog):
 
             if guild:
                 await self._check_access(guild, min(points, default=None))
+
+        # Check if anyone changed their profile in the meantime, as Discord only says so whilst the bot is connected
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            if guild:
+                await self._check_profiles(guild)
 
         # Save everyone's profile picture & server banner, as the old one might disappear when it's changed
         for server_config in config.get("servers") or []:
@@ -482,6 +497,11 @@ class Logs(commands.Cog):
         await logs.save_event("members", "join", member.guild.id, member.id, details={"username": member.name, "created_at": member.created_at, "is_bot": member.bot, "invite": invite})
         await media.queue_avatars(member)
 
+        # Anything that changed whilst they weren't here isn't worth logging
+        async with self.profile_lock:
+            await self._save_profile((member.id, 0), activity.get_profile(member, False))
+            await self._save_profile((member.id, member.guild.id), activity.get_profile(member, True))
+
         # Discord only sends changes from here on, so save what they're like to begin with
         if self._is_tracked(member):
             await activity.save_changes(member)
@@ -540,20 +560,7 @@ class Logs(commands.Cog):
         if not logs.is_logged(after.guild.id):
             return
 
-        if before.nick != after.nick:
-            await self._log_profile_change(after, "nickname", before.nick, after.nick, after.guild.id)
-
-        if before.guild_avatar != after.guild_avatar:
-            await media.queue_avatars(after)
-            await self._log_avatar_change(after, "server_avatar", before.guild_avatar, after.guild_avatar, after.guild.id)
-
-        if before.guild_banner != after.guild_banner:
-            await media.queue_avatars(after)
-            await logs.save_event("profiles", "server_banner", after.guild.id, after.id, details={
-                "before": before.guild_banner.key if before.guild_banner else None,
-                "after": after.guild_banner.key if after.guild_banner else None
-            })
-            self._post_banner(after, "server banner", after.guild_banner, after.guild.id)
+        await self._update_profile(after, activity.get_profile(before, True), activity.get_profile(after, True), after.guild.id)
 
         if before.pending and not after.pending:
             await logs.save_event("members", "accepted_rules", after.guild.id, after.id)
@@ -587,25 +594,7 @@ class Logs(commands.Cog):
     # Changes to someone's profile everywhere on Discord
     @commands.Cog.listener()
     async def on_user_update(self, before: discord.User, after: discord.User):
-        if before.name != after.name:
-            await self._log_profile_change(after, "username", before.name, after.name)
-
-        if before.global_name != after.global_name:
-            await self._log_profile_change(after, "display_name", before.global_name, after.global_name)
-
-        if before.avatar != after.avatar:
-            await media.queue_avatars(after)
-            await self._log_avatar_change(after, "avatar", before.avatar, after.avatar)
-
-        if before.avatar_decoration_sku_id != after.avatar_decoration_sku_id:
-            await self._log_other_change(after, "avatar_decoration", before.avatar_decoration_sku_id, after.avatar_decoration_sku_id)
-
-        if before.primary_guild.tag != after.primary_guild.tag:
-            await self._log_profile_change(after, "server_tag", before.primary_guild.tag, after.primary_guild.tag)
-
-        # Discord gives people badges, so it isn't a change they made
-        if before.public_flags != after.public_flags:
-            await self._log_badges(before, after)
+        await self._update_profile(after, activity.get_profile(before, False), activity.get_profile(after, False))
 
     # ===========================
     # MODERATION & SERVER CHANGES
@@ -1256,17 +1245,140 @@ class Logs(commands.Cog):
 
         return media.is_enabled() and bool(extras.get("attachments") or extras.get("stickers") or extras.get("embeds"))
 
+    # Logs anything that changed on someone's profile & remembers what it is now
+    async def _update_profile(self, user: discord.User | discord.Member, old: dict, new: dict, guild_id: int = None):
+        if old == new:
+            return
+
+        async with self.profile_lock:
+            key = (user.id, guild_id or 0)
+
+            # The check on start-up has already logged this
+            if self.profiles.get(key) == new:
+                return
+
+            # They haven't been checked yet, so log anything from whilst the bot was offline first
+            if key not in self.profiles:
+                try:
+                    saved, saved_at = await activity.fetch_profile(*key)
+                except Exception:
+                    saved, saved_at = None, None
+
+                if saved and not self._has_rejoined(user, guild_id, saved_at):
+                    await self._log_profile(user, saved, old, guild_id, is_offline=True)
+
+            await self._log_profile(user, old, new, guild_id)
+            await self._save_profile(key, new)
+
+    # Check if someone left & came back since their profile was saved, as that resets everything in the server rather than it being a change
+    def _has_rejoined(self, user: discord.User | discord.Member, guild_id: int | None, saved_at: datetime.datetime | None) -> bool:
+        return bool(guild_id and saved_at and user.joined_at and user.joined_at.replace(tzinfo=None) > saved_at)
+
+    # Remembers what someone's profile is now
+    async def _save_profile(self, key: tuple, profile: dict):
+        self.profiles[key] = profile
+        await activity.save_profile(*key, profile)
+
+    # Logs each thing that's different on someone's profile
+    async def _log_profile(self, user: discord.User | discord.Member, old: dict, new: dict, guild_id: int = None, is_offline: bool = False):
+        for action, after in new.items():
+            before = old.get(action)
+
+            # It wasn't being saved yet if it's missing, so there's nothing to compare it to
+            if action not in old or before == after:
+                continue
+
+            if action in ("avatar", "server_avatar", "server_banner"):
+                await media.queue_avatars(user)
+
+            if action in ("avatar", "server_avatar"):
+                await self._log_avatar_change(user, action, before, after, guild_id, is_offline)
+            elif action == "server_banner":
+                await logs.save_event("profiles", action, guild_id, user.id, details=self._get_profile_details(before, after, is_offline))
+                self._post_banner(user, "server banner", user.guild_banner, guild_id, is_offline)
+            elif action == "avatar_decoration":
+                await self._log_other_change(user, action, before, after, guild_id, is_offline)
+            elif action == "badges":
+                # Discord gives people badges, so it isn't a change they made
+                await self._log_badges(user, before, after, is_offline)
+            else:
+                await self._log_profile_change(user, action, before, after, guild_id, is_offline)
+
+    # Creates what's saved about a change to someone's profile
+    def _get_profile_details(self, before, after, is_offline: bool) -> dict:
+        details = { "before": before, "after": after }
+
+        # It could have happened at any point, and there's no telling who did it
+        if is_offline:
+            details["is_offline"] = True
+
+        return details
+
+    # Compares everyone's profile to what it was before, or saves what it is now if that isn't known yet
+    async def _check_profiles(self, guild: discord.Guild):
+        # Anything that changes whilst this is running waits for it to finish
+        async with self.profile_lock:
+            try:
+                is_first = not await logs.fetch_state(f"profiles_{guild.id}")
+                saved = await activity.fetch_profiles()
+            except Exception as e:
+                Logger.warning(f"Failed to check if anyone in \"{guild.name}\" (ID: {guild.id}) changed their profile whilst the bot was offline. It will be tried again next time it connects. Check log.", str(e))
+                return
+
+            for member in guild.members:
+                # Anything that isn't specific to this server goes first
+                for guild_id in (0, guild.id):
+                    key = (member.id, guild_id)
+                    new = activity.get_profile(member, bool(guild_id))
+                    old, saved_at = saved.get(key) or (None, None)
+
+                    # This is newer if the database was down
+                    old = self.profiles.get(key) or old
+
+                    if self._has_rejoined(member, guild_id, saved_at):
+                        old = None
+
+                    if old == new:
+                        self.profiles[key] = new
+                        continue
+
+                    if old:
+                        await self._log_profile(member, old, new, guild_id or None, is_offline=True)
+
+                    await self._save_profile(key, new)
+
+            if is_first:
+                self._post_tags(guild)
+                await logs.save_state(f"profiles_{guild.id}", "1")
+
+    # Posts everyone's server tag, which is only done the first time as it's just the changes after that
+    def _post_tags(self, guild: discord.Guild):
+        tagged = [member for member in guild.members if member.primary_guild.tag]
+        lines = [f"<@{member.id}>: **{discord.utils.escape_markdown(member.primary_guild.tag)}**" for member in tagged]
+        description = f"Started checking profiles for changes made whilst the bot is offline. {len(tagged)} member(s) have a server tag & {len(guild.members) - len(tagged)} don't.\n"
+
+        for line in lines:
+            # Carry on in another message if there are too many for one
+            if len(description) + len(line) > 4000:
+                post_log("members", Embeds.info(description), guild.id)
+                description = ""
+
+            description += f"\n{line}"
+
+        post_log("members", Embeds.info(description), guild.id)
+
     # Logs a change to someone's name, in every server they're in unless it only applies to one
-    async def _log_profile_change(self, user: discord.User | discord.Member, action: str, before: str | None, after: str | None, guild_id: int = None):
+    async def _log_profile_change(self, user: discord.User | discord.Member, action: str, before: str | None, after: str | None, guild_id: int = None, is_offline: bool = False):
         guild_ids = [guild.id for guild in user.mutual_guilds if logs.is_logged(guild.id) and guild_id in (None, guild.id)]
 
         if not guild_ids:
             return
 
-        await logs.save_event("profiles", action, guild_id, user.id, details={"before": before, "after": after})
+        await logs.save_event("profiles", action, guild_id, user.id, details=self._get_profile_details(before, after, is_offline))
 
         # Someone else can change a nickname, and this doesn't say who did
-        description = f"<@{user.id}>'s nickname was changed." if action == "nickname" else f"<@{user.id}> changed their {action.replace("_", " ")}."
+        description = f"<@{user.id}>'s nickname was changed" if action == "nickname" else f"<@{user.id}> changed their {action.replace("_", " ")}"
+        description += " whilst the bot was offline." if is_offline else "."
 
         for mutual_guild_id in guild_ids:
             embed = Embeds.info(description)
@@ -1276,36 +1388,33 @@ class Logs(commands.Cog):
             post_log("members", embed, mutual_guild_id)
 
     # Logs a change to someone's profile that would only be an ID, so there is nothing to show for before & after
-    async def _log_other_change(self, user: discord.User | discord.Member, action: str, before, after, guild_id: int = None):
+    async def _log_other_change(self, user: discord.User | discord.Member, action: str, before, after, guild_id: int = None, is_offline: bool = False):
         guild_ids = [guild.id for guild in user.mutual_guilds if logs.is_logged(guild.id) and guild_id in (None, guild.id)]
 
         if not guild_ids:
             return
 
-        await logs.save_event("profiles", action, guild_id, user.id, details={"before": before, "after": after})
+        await logs.save_event("profiles", action, guild_id, user.id, details=self._get_profile_details(before, after, is_offline))
 
         for mutual_guild_id in guild_ids:
-            embed = Embeds.info(f"<@{user.id}> {"changed" if after else "removed"} their {action.replace("_", " ")}.")
+            embed = Embeds.info(f"<@{user.id}> {"changed" if after else "removed"} their {action.replace("_", " ")}{" whilst the bot was offline" if is_offline else ""}.")
             embed.set_footer(text=f"User ID: {user.id}")
             post_log("members", embed, mutual_guild_id)
 
     # Logs someone being given or losing a badge
-    async def _log_badges(self, before: discord.User, after: discord.User):
-        guild_ids = [guild.id for guild in after.mutual_guilds if logs.is_logged(guild.id)]
+    async def _log_badges(self, user: discord.User | discord.Member, old: list, new: list, is_offline: bool = False):
+        guild_ids = [guild.id for guild in user.mutual_guilds if logs.is_logged(guild.id)]
 
         if not guild_ids:
             return
 
-        # Discord has every badge listed, along with whether they have it
-        old = [name for name, enabled in before.public_flags if enabled]
-        new = [name for name, enabled in after.public_flags if enabled]
-        await logs.save_event("members", "badges", user_id=after.id, details={"badges": new})
+        await logs.save_event("members", "badges", user_id=user.id, details={"badges": new})
 
         for guild_id in guild_ids:
-            embed = Embeds.info(f"<@{after.id}>'s badges changed.")
+            embed = Embeds.info(f"<@{user.id}>'s badges changed{" whilst the bot was offline" if is_offline else ""}.")
             embed.add_field(name="Before", value=", ".join(old).replace("_", " ") or "None")
             embed.add_field(name="After", value=", ".join(new).replace("_", " ") or "None")
-            embed.set_footer(text=f"User ID: {after.id}")
+            embed.set_footer(text=f"User ID: {user.id}")
             post_log("members", embed, guild_id)
 
     # Turns an invite into what's needed to tell if it has been used
@@ -1368,16 +1477,16 @@ class Logs(commands.Cog):
             }
 
     # Logs a change to someone's profile picture, which is saved by its key as that's what the copy in Backblaze is named after
-    async def _log_avatar_change(self, user: discord.User | discord.Member, action: str, before: discord.Asset | None, after: discord.Asset | None, guild_id: int = None):
+    async def _log_avatar_change(self, user: discord.User | discord.Member, action: str, before: str | None, after: str | None, guild_id: int = None, is_offline: bool = False):
         guild_ids = [guild.id for guild in user.mutual_guilds if logs.is_logged(guild.id) and guild_id in (None, guild.id)]
 
         if not guild_ids:
             return
 
-        await logs.save_event("profiles", action, guild_id, user.id, details={"before": before.key if before else None, "after": after.key if after else None})
+        await logs.save_event("profiles", action, guild_id, user.id, details=self._get_profile_details(before, after, is_offline))
 
         for mutual_guild_id in guild_ids:
-            embed = Embeds.info(f"<@{user.id}> changed their {"server " if guild_id else ""}profile picture.")
+            embed = Embeds.info(f"<@{user.id}> changed their {"server " if guild_id else ""}profile picture{" whilst the bot was offline" if is_offline else ""}.")
             embed.set_thumbnail(url=user.display_avatar.url)
             embed.set_footer(text=f"User ID: {user.id}")
             post_log("members", embed, mutual_guild_id, view=create_media_view("user", user.id) if media.is_enabled() else None)
@@ -1398,11 +1507,11 @@ class Logs(commands.Cog):
                 self._post_banner(user, changed, user.banner, guild.id)
 
     # Posts someone's new banner, which is None if they removed it
-    def _post_banner(self, user: discord.User | discord.Member, name: str, banner: discord.Asset | None, guild_id: int):
+    def _post_banner(self, user: discord.User | discord.Member, name: str, banner: discord.Asset | None, guild_id: int, is_offline: bool = False):
         # Having no banner doesn't mean they removed it if only their profile colour changed
         is_removed = not banner and name != "profile colour"
 
-        embed = Embeds.info(f"<@{user.id}> {"removed" if is_removed else "changed"} their {name}.")
+        embed = Embeds.info(f"<@{user.id}> {"removed" if is_removed else "changed"} their {name}{" whilst the bot was offline" if is_offline else ""}.")
         embed.set_footer(text=f"User ID: {user.id}")
 
         if banner:
