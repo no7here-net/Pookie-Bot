@@ -200,7 +200,10 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
         # Saved too, as some could have been too large to send
         decision["sent"] = [image.get("file_hash") for image in result.get("images")]
         decision["skipped"] = result.get("skipped")
-        await run_query("INSERT INTO ai_checks (check_hash, decision, checked_at) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE check_hash = check_hash", (check_hash, json.dumps(decision), utc_now(),))
+
+        # One that's missing could be saved again later, so the answer is only worth keeping if they were all there
+        if not result.get("has_missing"):
+            await run_query("INSERT INTO ai_checks (check_hash, decision, checked_at) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE check_hash = check_hash", (check_hash, json.dumps(decision), utc_now(),))
 
     # Older answers don't say what was sent, unless there was only one
     sent = decision.get("sent") or (file_hashes if len(file_hashes) == 1 else [])
@@ -235,7 +238,12 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
         if not thinking.get("success"):
             return thinking
 
-        await run_query("UPDATE ai_checks SET thinking = %s WHERE check_hash = %s", (json.dumps(thinking), check_hash,))
+        sent = [image.get("file_hash") for image in result.get("images")]
+        skipped = result.get("skipped")
+
+        # The same goes for this one
+        if not result.get("has_missing"):
+            await run_query("UPDATE ai_checks SET thinking = %s WHERE check_hash = %s", (json.dumps(thinking), check_hash,))
 
     image_type = thinking.get("type")
     confidence = thinking.get("confidence")
@@ -458,6 +466,7 @@ async def _load_images(file_hashes: list) -> dict:
     max_size = (((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 14) * 1024 * 1024
     total_size = 0
     images = []
+    has_missing = False
     skipped = []
 
     # Everything has to fit in one request, so give each image an equal share of it
@@ -469,6 +478,7 @@ async def _load_images(file_hashes: list) -> dict:
 
         # It's gone for good, so waiting won't help
         if result.get("is_missing"):
+            has_missing = True
             skipped.append(file_hash)
             continue
 
@@ -533,7 +543,8 @@ async def _load_images(file_hashes: list) -> dict:
     return {
         "success": True,
         "images": images,
-        "skipped": skipped
+        "skipped": skipped,
+        "has_missing": has_missing
     }
 
 # Reads a file, run in a thread to avoid freezing the bot
