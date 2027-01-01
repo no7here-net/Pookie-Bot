@@ -39,7 +39,7 @@ from pathlib import PurePosixPath
 from urllib.parse import unquote, urlsplit
 
 from b2sdk.v3 import B2Api, InMemoryAccountInfo
-from b2sdk.v3.exception import FileNotPresent
+from b2sdk.v3.exception import ChecksumMismatch, FileNotPresent
 
 import utilities.database as db
 
@@ -309,15 +309,16 @@ async def fetch_file(file_hash: str) -> dict:
         return result
 
     try:
-        await asyncio.to_thread(_sync_download_file, await _get_bucket(), file_hash, f"media_cache/{name}")
+        bucket = await _get_bucket()
+
+        # It could have only gone wrong on the way here, so make sure by downloading it again
+        if not await asyncio.to_thread(_sync_download_file, bucket, file_hash, f"media_cache/{name}") and not await asyncio.to_thread(_sync_download_file, bucket, file_hash, f"media_cache/{name}"):
+            return await _forget_file(file_hash, "is broken")
+
         os.replace(f"media_cache/{name}", path)
         _cache_sizes[file_hash] = rows[0][0]
     except FileNotPresent:
-        return {
-            "success": False,
-            "error": "This file isn't in Backblaze any more.",
-            "is_missing": True
-        }
+        return await _forget_file(file_hash, "isn't there any more")
     except Exception as e:
         return {
             "success": False,
@@ -893,6 +894,18 @@ async def _remove(file_hash: str, status: str):
 # INTERNAL HELPERS
 # ================
 
+# Removes a file that can't be used any more, so it's saved again the next time someone sends it
+async def _forget_file(file_hash: str, problem: str) -> dict:
+    await run_query("UPDATE media_files SET status = 'deleting' WHERE file_hash = %s AND status = 'uploaded'", (file_hash,))
+    _wake_workers()
+    Logger.warning(f"A file in Backblaze {problem}, so it was removed (Hash: {file_hash}). It will be saved again if anyone sends it.", task=True)
+
+    return {
+        "success": False,
+        "error": f"The file in Backblaze {problem}.",
+        "is_missing": True
+    }
+
 # Fetch the Backblaze bucket, logging in if that hasn't been done yet
 async def _get_bucket():
     global _b2_bucket
@@ -979,8 +992,15 @@ async def _clean_cache():
 # These are run in a thread to avoid freezing the bot
 
 # Downloads a file from Backblaze
-def _sync_download_file(bucket, file_hash: str, path: str):
-    bucket.download_file_by_name(file_hash).save_to(path)
+def _sync_download_file(bucket, file_hash: str, path: str) -> bool:
+    try:
+        bucket.download_file_by_name(file_hash).save_to(path)
+    except ChecksumMismatch:
+        return False
+
+    # Files are named after what's in them, which also covers any that Backblaze doesn't check itself
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest() == file_hash
 
 # Fetch every version of a file in Backblaze
 def _sync_get_versions(bucket, file_hash: str) -> list:

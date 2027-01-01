@@ -25,6 +25,7 @@ import asyncio
 import datetime
 import re
 import time
+import aiomysql
 import discord
 
 from collections import deque
@@ -460,8 +461,35 @@ async def _scan_next(bot: discord.Client) -> bool:
     if not rows:
         return False
 
-    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot, is_offline, scan_error = rows[0]
+    try:
+        return await _scan_image(bot, rows[0])
+    except aiomysql.MySQLError:
+        # There's nothing wrong with the image if the database is down
+        raise
+    except Exception as e:
+        event_uuid, _, _, _, guild_id, channel_id, message_id, user_id = rows[0][:8]
+        _failures[event_uuid] = _failures.get(event_uuid, 0) + 1
+
+        if _failures.get(event_uuid) < 3:
+            Logger.warning(f"Something went wrong with an image from a message (ID: {message_id}). It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+            return False
+
+        # Give up, as nothing else would ever be scanned
+        _failures.pop(event_uuid)
+        await run_query("UPDATE media_history SET scan_status = 'failed' WHERE event_uuid = %s", (event_uuid,))
+        Logger.error(f"Gave up on an image from a message (ID: {message_id}), as something kept going wrong with it. Check log.", str(e) or type(e).__name__, task=True)
+        _log_unchecked(guild_id, channel_id, message_id, user_id, "Something kept going wrong with it.")
+        return True
+
+# Scans one image, returning whether that worked
+async def _scan_image(bot: discord.Client, row: tuple) -> bool:
+    event_uuid, status, scan_status, file_hash, guild_id, channel_id, message_id, user_id, size, content_type, is_scanned, phash, dhash, is_read, is_review, is_backlog, is_bot, is_offline, scan_error = row
     is_image = status == "done" and (content_type or "").startswith("image/")
+
+    # It has been removed since, such as if it was broken, so there's nothing left to open
+    if is_image and size is None:
+        is_image = False
+        scan_error = "The file isn't saved any more."
 
     # The scanner won't open anything too large
     if is_image and not scanner.can_scan(size):
