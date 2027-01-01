@@ -99,7 +99,7 @@ def is_forgotten(file_hash: str, phash: int = None, dhash: int = None) -> bool:
 
 # Works out how close an image is to a known scam as a percentage, which is 100 for the exact same file & 70 if it only just counts
 def get_image_confidence(file_hash: str, phash: int = None, dhash: int = None) -> int:
-    limit = (config.get("antiscam") or {}).get("image_distance") or 13
+    limit = (config.get("antiscam") or {}).get("image_distance") or 8
     confidence = 0
 
     for known_file_hash, known_phash, known_dhash, _ in _images:
@@ -262,7 +262,7 @@ def _is_match(file_hash: str, phash: int | None, dhash: int | None, known_file_h
         return False
 
     # Counts how many of the 64 bits are different. Both have to be close, as one by itself could be a coincidence
-    limit = (config.get("antiscam") or {}).get("image_distance") or 13
+    limit = (config.get("antiscam") or {}).get("image_distance") or 8
 
     return (phash ^ known_phash).bit_count() <= limit and (dhash ^ known_dhash).bit_count() <= limit
 
