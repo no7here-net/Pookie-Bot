@@ -111,7 +111,7 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
         "is_new": is_new
     }
 
-# Lets an account back into the server, which includes verifying it & giving back every role that quarantining took away
+# Lets an account back into the server, which includes giving back every role that quarantining took away. Says if they still have to be verified, as they weren't before
 async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int, is_mistake: bool = False) -> dict:
     try:
         rows = await fetch_rows("SELECT roles, UNIX_TIMESTAMP(timestamp), permissions FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
@@ -139,6 +139,7 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
 
     member = guild.get_member(user_id)
     failed = []
+    is_waiting = False
 
     if member:
         try:
@@ -154,9 +155,15 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         if permissions and not await _restore_permissions(member, permissions):
             failed.append("give its own role's permissions back")
 
-        # Bots don't go through verification, so they only get the role back if they had it
-        if not member.bot and _get_verified_role(guild) not in member.roles and not await verify_member(member):
-            failed.append("verify them")
+        verified_role = _get_verified_role(guild)
+
+        # Bots don't go through verification, so they've already been given the role back if they had it
+        if not member.bot and verified_role not in member.roles:
+            # Skipping the gatekeeper would let in someone who nobody has checked. Older versions didn't save roles, so there's no way of knowing for those
+            if rows[0][0] is not None and verified_role and verified_role.id not in role_ids:
+                is_waiting = True
+            elif not await verify_member(member):
+                failed.append("verify them")
     elif role_ids:
         failed.append("give their roles back, as they aren't in the server")
         Logger.warning(f"\"{username}\" (ID: {user_id}) was released from quarantine but isn't in the server, so their roles will have to be given back by hand (IDs: {", ".join(str(role_id) for role_id in role_ids)}).")
@@ -182,7 +189,8 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         "success": True,
         "error": None,
         "failed": failed,
-        "forgotten": forgotten
+        "forgotten": forgotten,
+        "is_waiting": is_waiting
     }
 
 # Fetch everyone who is quarantined in a guild, oldest first

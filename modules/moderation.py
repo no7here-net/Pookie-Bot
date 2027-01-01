@@ -23,6 +23,7 @@
 # - Anti-scam, which checks messages as they are sent & edited, AutoMod rules that count as a scam & reports through DMs
 
 import datetime
+import time
 import discord
 
 from typing import Literal
@@ -34,7 +35,8 @@ from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, get_message_id, is_admin, is_server_admin, parse_time
-from utilities.interactions import DeleteView, OfflineButton, ReportButton, ReviewButton
+from utilities.interactions import DeleteView, OfflineButton, ReportButton, ReviewButton, VerificationView
+from utilities.invites import get_joins_channel, register_pending
 from utilities.logs import fetch_original, fetch_sent_messages, get_guild_id, get_message_data, is_log_channel
 from utilities.quarantine import quarantine_list, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
@@ -153,6 +155,12 @@ class Moderation(commands.Cog):
             Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) released \"{user.name}\" (ID: {user.id}) from quarantine{" as it was a mistake" if mistake else ""}.")
 
             description = f"<@{user.id}> has been released from quarantine."
+
+            if result.get("is_waiting"):
+                if await self._put_back_in_waiting(interaction.guild, user.id, interaction.user.id):
+                    description += " They weren't verified before, so they're waiting to be verified again."
+                else:
+                    result.get("failed").append("set up verifying them again, so check the bot log")
 
             if mistake:
                 description += f" {result.get("forgotten")} image(s) won't be counted as a scam again."
@@ -326,6 +334,28 @@ class Moderation(commands.Cog):
     # ================
     # INTERNAL HELPERS
     # ================
+
+    # Puts someone back through the gatekeeper with a new join message & another 24 hours, returning whether it worked
+    async def _put_back_in_waiting(self, guild: discord.Guild, user_id: int, released_by_id: int) -> bool:
+        channel = await get_joins_channel(guild, get_guild_config(guild.id))
+        message_id = 0
+
+        if channel:
+            embed = Embeds.info(f"<@{user_id}> was released from quarantine by <@{released_by_id}> and is awaiting verification, as they weren't verified before. They will be banned <t:{int(time.time() + 86400)}:R> unless verified.\n\n**Only verify users if you know who they are.**")
+
+            try:
+                message = await channel.send(embed=embed, view=VerificationView())
+                message_id = message.id
+            except Exception as e:
+                Logger.warning(f"Failed to post that someone is waiting to be verified again (ID: {user_id}). Check log.", str(e) or type(e).__name__)
+
+        # They're still tracked without a message, as the 24 hours applies either way
+        is_registered = await register_pending(guild.id, user_id, message_id)
+
+        if is_registered:
+            Logger.info(f"A released user (ID: {user_id}) was put back to waiting to be verified.")
+
+        return is_registered and bool(message_id)
 
     # Finds what someone sent between two times & asks before deleting any of it
     async def _ask_to_delete(self, interaction: discord.Interaction, user_id: int, delete_from: str | None, delete_until: str | None):
