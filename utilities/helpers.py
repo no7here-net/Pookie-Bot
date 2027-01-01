@@ -120,7 +120,14 @@ async def is_locked_out(interaction: discord.Interaction) -> bool:
     if not interaction.guild:
         return False
 
-    return bool(await is_quarantined(interaction.guild.id, interaction.user.id))
+    quarantine = await is_quarantined(interaction.guild.id, interaction.user.id)
+
+    # The database is down, so go by the verified role as quarantining someone takes it away
+    if quarantine is None:
+        verified_role_id = (get_guild_config(interaction.guild.id).get("roles") or {}).get("verified")
+        return not any(role.id == verified_role_id for role in interaction.user.roles)
+
+    return quarantine
 
 # Globally forces all commands to pass all conditions for each interaction
 async def is_verified(interaction: discord.Interaction) -> bool:
