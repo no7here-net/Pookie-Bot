@@ -133,7 +133,8 @@ def parse_time(text: str, timezone: ZoneInfo, is_end: bool = False) -> datetime.
         for amount, unit in re.findall(r"(\d+) ?([mhdw])", text):
             ago += datetime.timedelta(**{units.get(unit): int(amount)})
 
-        return now - ago
+        # Worked out in UTC, as an hour is skipped or repeated when the clocks change
+        return (now.astimezone(datetime.UTC) - ago).astimezone(timezone)
 
     text = text.replace("today", f"{now:%d/%m/%Y}").replace("yesterday", f"{now - datetime.timedelta(days=1):%d/%m/%Y}")
 
