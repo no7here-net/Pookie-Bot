@@ -418,6 +418,18 @@ async def init_db():
                         )
                     """)
 
+                    # 24. Waiting Scams (images from compromised accounts that are remembered once Gemini can check them)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS waiting_scams (
+                            file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                            guild_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            name VARCHAR(100) NOT NULL,
+                            added_at DATETIME(3) NOT NULL,
+                            PRIMARY KEY (file_hash, guild_id, user_id)
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))

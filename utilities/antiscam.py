@@ -24,6 +24,7 @@
 import asyncio
 import datetime
 import re
+import time
 import discord
 
 from collections import deque
@@ -39,7 +40,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, get_image_confidence, get_text_limit, import_scams, is_forgotten, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, get_text_limit, import_scams, is_forgotten, learn_images, learn_waiting, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -73,6 +74,10 @@ _failures = {}
 
 # Whether this has already been logged, so it isn't repeated
 _error_logged = False
+
+# When images held for Gemini were last checked & whether that's still running
+_held_checked_at = 0
+_is_checking_held = False
 
 # Starts scanning images as they're saved
 async def start(bot: discord.Client):
@@ -117,6 +122,10 @@ def check_message(message: discord.Message) -> dict | None:
         _recent.popleft()
 
     _recent.append(message)
+
+    # Discord lets people forward to several channels at once, so these have their own limit
+    if message.message_snapshots or _is_comment(message):
+        return _check_forward(message)
 
     if not _is_comparable(message):
         return None
@@ -363,6 +372,7 @@ async def _run_worker(bot: discord.Client):
         _wake_event.clear()
 
         try:
+            _start_checking_held()
             found = await _scan_next(bot)
             await _check_waiting(bot)
             _error_logged = False
@@ -382,13 +392,55 @@ async def _run_worker(bot: discord.Client):
 # Lets go of every image that was waiting, as nothing is going to scan them
 async def _skip_images():
     try:
-        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading', 'checking') AND file_hash IS NOT NULL")
-        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading', 'checking')")
+        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading', 'checking', 'held') AND file_hash IS NOT NULL")
+        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading', 'checking', 'held')")
 
         for row in rows:
             await media.release_file(row[0])
     except Exception as e:
         Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
+
+# Checks anything held for Gemini in the background, every 5 minutes if it's down or every minute if it isn't
+def _start_checking_held():
+    global _is_checking_held
+
+    seconds = 300 if gemini.is_down() else 60
+
+    if _is_checking_held or not gemini.is_enabled() or (_held_checked_at and time.monotonic() - _held_checked_at < seconds):
+        return
+
+    _is_checking_held = True
+    _start_response(_check_held())
+
+# Goes back to everything that was held whilst Gemini was down, which is only one message if it still could be
+async def _check_held():
+    global _held_checked_at, _is_checking_held
+
+    try:
+        await _release_held()
+        learnt = await learn_waiting()
+
+        if learnt:
+            Logger.info(f"Learnt {learnt} scam image(s) that were waiting for Gemini.", task=True)
+    except Exception as e:
+        # The worker has already said so if the database is down
+        if not _error_logged:
+            Logger.warning("Failed to check images that were held for Gemini. They will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+    finally:
+        _held_checked_at = time.monotonic()
+        _is_checking_held = False
+
+# Lets images that were held go through everything again, as they could have become known scams in the meantime
+async def _release_held():
+    # Anything that has been deleted since can't trick anyone
+    await run_query("UPDATE media_history h SET h.scan_status = 'done' WHERE h.scan_status = 'held' AND EXISTS (SELECT 1 FROM message_logs d WHERE d.message_id = h.reference_id AND d.action = 'delete')")
+    rows = await fetch_rows("SELECT DISTINCT reference_id FROM media_history WHERE scan_status = 'held' ORDER BY reference_id DESC LIMIT %s", (1 if gemini.is_down() else 50,))
+
+    for row in rows:
+        await run_query("UPDATE media_history SET scan_status = 'pending' WHERE reference_id = %s AND scan_status = 'held'", (row[0],))
+
+    if rows:
+        _wake_event.set()
 
 # Scans the newest image that's waiting, returning whether there was one. Text is only read once everything has been compared to known scams, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
@@ -420,8 +472,8 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     try:
         if scan_status == "reading":
-            # There's no need to read the rest of a message once it has been dealt with
-            if is_image and not is_read and scanner.can_read() and message_id not in _handled:
+            # There's no need to read the rest of a message once it has been dealt with, unless it's the only way of knowing what to learn
+            if is_image and not is_read and scanner.can_read() and (message_id not in _handled or not gemini.is_enabled()):
                 result = await _read_file(file_hash)
 
         # The exact same file doesn't have to be opened, and neither does anything that was scanned before
@@ -450,6 +502,7 @@ async def _scan_next(bot: discord.Client) -> bool:
         # Give up, as it would be kept in the cache forever. Gemini can still check it if only the text couldn't be read
         _failures.pop(file_hash)
         next_status = "done" if scan_status == "reading" else "failed"
+        scan_error = "It couldn't be scanned after 3 tries."
         Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
     if next_status == "done":
@@ -483,7 +536,7 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     if scam:
         await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
-    elif scan_error and next_status != "failed" and scan_status == "pending" and not is_review and not is_backlog and message_id not in _handled:
+    elif scan_error and scan_status == "pending" and not is_review and not is_backlog and message_id not in _handled:
         _log_unchecked(guild_id, channel_id, message_id, user_id, scan_error)
 
     return True
@@ -518,8 +571,11 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
         rows = await fetch_rows("SELECT event_uuid, file_hash FROM media_history WHERE reference_id = %s AND scan_status = 'checking'", (message_id,))
         result = await _judge_message(message_id) if message_id not in _handled else {}
 
+        # Keep them until Gemini is back, unless their text was enough by itself
+        is_held = result.get("is_down") and not result.get("scam") and not is_review
+
         for event_uuid, file_hash in rows:
-            await run_query("UPDATE media_history SET scan_status = 'done' WHERE event_uuid = %s", (event_uuid,))
+            await run_query("UPDATE media_history SET scan_status = %s WHERE event_uuid = %s", ("held" if is_held else "done", event_uuid,))
             await media.release_file(file_hash)
 
         if result.get("scam"):
@@ -555,8 +611,11 @@ async def _judge_message(message_id: int) -> dict:
         await media.release_file(row[0])
 
     # Gemini couldn't be used, so go by the text
-    if not result:
-        return { "scam": scam }
+    if not result or result.get("is_down"):
+        return {
+            "scam": scam,
+            "is_down": bool(result)
+        }
 
     if result.get("is_refused"):
         Logger.warning(f"Gemini refused to check the images in a message (Message ID: {message_id}). Check log.", result.get("error"), task=True)
@@ -783,20 +842,68 @@ def _get_recent(guild_id: int, user_id: int) -> list:
 
     return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id and _get_sent_at(message) >= cutoff]
 
-# Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
+# Forwards are compared separately, and Discord sends a message on someone's behalf when they start a thread or pin something
 def _is_comparable(message: discord.Message) -> bool:
     return not message.message_snapshots and not message.is_system() and not _is_triggered(message) and not _is_comment(message)
 
 # Check if a message was added when forwarding something, as Discord sends it separately to every channel it was forwarded to
 def _is_comment(message: discord.Message) -> bool:
-    for other in _recent:
-        if not other.message_snapshots or other.author.id != message.author.id or other.channel.id != message.channel.id:
+    # Only text can be added to a forward
+    if message.attachments or message.message_snapshots:
+        return False
+
+    # Anything after the first message wasn't part of it
+    earlier = [other for other in _recent if other.author.id == message.author.id and other.channel.id == message.channel.id and other.id < message.id]
+    previous = max(earlier, key=lambda other: other.id, default=None)
+
+    if not previous or not previous.message_snapshots:
+        return False
+
+    return (message.created_at - previous.created_at).total_seconds() <= 5
+
+# Compares a forward to the others someone has just sent, or the comment on one to their other comments
+def _check_forward(message: discord.Message) -> dict | None:
+    antiscam = config.get("antiscam") or {}
+    limit = antiscam.get("forward_channels") or 6
+    seconds = antiscam.get("forward_seconds") or 5
+
+    if message.is_system() or _is_triggered(message):
+        return None
+
+    is_forward = bool(message.message_snapshots)
+    content = _get_forwarded(message)
+    matching = []
+
+    for other in _get_recent(message.guild.id, message.author.id):
+        # Forwards & comments are never the same as each other
+        if bool(other.message_snapshots) != is_forward or (not is_forward and not _is_comment(other)):
             continue
 
-        if 0 <= (message.created_at - other.created_at).total_seconds() <= 5:
-            return True
+        if _get_gap(message, other) <= seconds * 1000 and _get_forwarded(other) == content:
+            matching.append(other)
 
-    return False
+    channels = {other.channel.id for other in matching}
+
+    if len(channels) < limit:
+        return None
+
+    action = "Forwarded the same message to" if is_forward else "Added the same comment to forwards in"
+
+    return {
+        "reason": f"{action} {len(channels)} channels within {max(_get_gap(message, other) for other in matching) / 1000:.1f} seconds.",
+        "confidence": min(80 + 5 * (len(channels) - limit), 95),
+        "messages": {other.id: other.channel.id for other in matching if _has_attachments(other)}
+    }
+
+# Fetch what makes a forward or a comment the same as another
+def _get_forwarded(message: discord.Message) -> list:
+    parts = [_get_fingerprint(part) for part in message.message_snapshots or [message]]
+
+    # Some only have an embed or sticker in them, so go by which message it was
+    if not any(text or attachments for text, attachments in parts):
+        return [message.reference.message_id if message.reference else message.id]
+
+    return parts
 
 # Check if a bot only sent a message because of someone else, as several people could use the same command at once
 def _is_triggered(message: discord.Message) -> bool:
@@ -878,7 +985,7 @@ def _find_spread(message: discord.Message, messages: list, limit: int, needs_sam
     }
 
 # Fetch what makes a message the same as another. Images are compared by their dimensions, as scams save them again each time so the size & name change
-def _get_fingerprint(message: discord.Message) -> tuple:
+def _get_fingerprint(message: discord.Message | discord.MessageSnapshot) -> tuple:
     attachments = [(attachment.width, attachment.height) if attachment.width else attachment.filename for attachment in message.attachments]
 
     return " ".join(message.content.lower().split()), attachments

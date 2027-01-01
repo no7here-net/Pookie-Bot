@@ -37,6 +37,13 @@ from utilities.output import Logger
 # Whether Gemini failing has already been logged, cleared when it works again
 _failure_logged = False
 
+# Whether Gemini couldn't be reached the last time it was asked
+_is_down = False
+
+# Check if Gemini couldn't be reached the last time it was asked
+def is_down() -> bool:
+    return _is_down
+
 # Check if Gemini is turned on and has a key
 def is_enabled() -> bool:
     ai = (config.get("antiscam") or {}).get("ai") or {}
@@ -49,9 +56,9 @@ def check_key():
     if ai.get("enabled") and not _fetch_key():
         Logger.warning("Failed to fetch the Gemini key from config.json / environment variables. Images will only be compared to known scams.")
 
-# Checks all of the images in a message, returning None if Gemini couldn't be used. It can also refuse to look at them
+# Checks all of the images in a message, returning None if Gemini couldn't be used. It can also be down, or refuse to look at them
 async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
-    global _failure_logged
+    global _failure_logged, _is_down
 
     # If it's turned off or there are no images, return nothing
     if not is_enabled() or not file_hashes:
@@ -79,13 +86,15 @@ async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
             "error": str(e) or type(e).__name__
         }
 
+    _is_down = bool(result.get("is_down"))
+
     if not result.get("success") and not result.get("is_refused"):
         # Only log the first time, as an outage would log every image
         if not _failure_logged:
             _failure_logged = True
             Logger.warning("Failed to check images with Gemini. Only known scams will be caught until it works again. Check log.", result.get("error"), task=True)
 
-        return None
+        return result if _is_down else None
 
     # Working again, so a future problem is worth logging
     _failure_logged = False
@@ -324,6 +333,7 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
     ai = (config.get("antiscam") or {}).get("ai") or {}
     timeout = aiohttp.ClientTimeout(total=timeout_seconds)
     error = None
+    is_down = True
 
     # Try up to 3 times, waiting longer after each one
     for delay in (0, 3, 9):
@@ -350,14 +360,19 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
 
                     error = f"Gemini's response was not \"OK\" (Status: {response.status}). {text[:500]}"
 
+                    # There's something wrong with the request, so it would fail at any other time too
+                    is_down = response.status not in (400, 404, 413)
+
                     # Trying again only helps if Gemini is busy or having problems
                     if response.status != 429 and response.status < 500:
                         break
         except Exception as e:
+            is_down = True
             error = f"Failed to reach Gemini ({str(e) or type(e).__name__})."
 
     return {
         "success": False,
+        "is_down": is_down,
         "error": error
     }
 
