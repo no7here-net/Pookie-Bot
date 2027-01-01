@@ -297,7 +297,8 @@ async def fetch_file(file_hash: str) -> dict:
     if not rows:
         return {
             "success": False,
-            "error": "This file isn't saved any more."
+            "error": "This file isn't saved any more.",
+            "is_missing": True
         }
 
     # Use a different name until it has finished, so half a file is never used. Something else could be downloading the same one
@@ -311,6 +312,12 @@ async def fetch_file(file_hash: str) -> dict:
         await asyncio.to_thread(_sync_download_file, await _get_bucket(), file_hash, f"media_cache/{name}")
         os.replace(f"media_cache/{name}", path)
         _cache_sizes[file_hash] = rows[0][0]
+    except FileNotPresent:
+        return {
+            "success": False,
+            "error": "This file isn't in Backblaze any more.",
+            "is_missing": True
+        }
     except Exception as e:
         return {
             "success": False,

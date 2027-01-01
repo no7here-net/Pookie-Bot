@@ -400,11 +400,11 @@ async def _skip_images():
     except Exception as e:
         Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
 
-# Checks anything held for Gemini in the background, every 5 minutes if it's down or every minute if it isn't
+# Checks anything held for Gemini in the background, every 5 minutes if something is down or every minute if it isn't
 def _start_checking_held():
     global _is_checking_held
 
-    seconds = 300 if gemini.is_down() else 60
+    seconds = 300 if gemini.is_down() or gemini.is_backblaze_down() else 60
 
     if _is_checking_held or not gemini.is_enabled() or (_held_checked_at and time.monotonic() - _held_checked_at < seconds):
         return
@@ -434,7 +434,9 @@ async def _check_held():
 async def _release_held():
     # Anything that has been deleted since can't trick anyone
     await run_query("UPDATE media_history h SET h.scan_status = 'done' WHERE h.scan_status = 'held' AND EXISTS (SELECT 1 FROM message_logs d WHERE d.message_id = h.reference_id AND d.action = 'delete')")
-    rows = await fetch_rows("SELECT DISTINCT reference_id FROM media_history WHERE scan_status = 'held' ORDER BY reference_id DESC LIMIT %s", (1 if gemini.is_down() else 50,))
+
+    # Picked at random, as one that never works would stop the rest from being tried
+    rows = await fetch_rows("SELECT reference_id FROM media_history WHERE scan_status = 'held' GROUP BY reference_id ORDER BY RAND() LIMIT %s", (1 if gemini.is_down() else 50,))
 
     for row in rows:
         await run_query("UPDATE media_history SET scan_status = 'pending' WHERE reference_id = %s AND scan_status = 'held'", (row[0],))
@@ -594,7 +596,7 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
 async def _judge_message(message_id: int) -> dict:
     scam = await _check_text(message_id)
 
-    # Fetch every image in the message that could be opened, starting with any that have suspicious text in case there are too many to send
+    # Fetch every image in the message that could be opened, starting with any that have suspicious text
     rows = await fetch_rows("""
         SELECT h.file_hash, s.phash, s.dhash
         FROM media_history h
@@ -603,7 +605,7 @@ async def _judge_message(message_id: int) -> dict:
         GROUP BY h.file_hash, s.phash, s.dhash
         ORDER BY MAX(s.text IS NOT NULL) DESC, MIN(h.timestamp)
     """, (message_id,))
-    file_hashes = [row[0] for row in rows if not is_forgotten(*row)][:10]
+    file_hashes = [row[0] for row in rows if not is_forgotten(*row)]
     result = await gemini.check_images(file_hashes, bool(scam))
 
     # They might have had to be downloaded again
@@ -617,12 +619,12 @@ async def _judge_message(message_id: int) -> dict:
             "is_down": bool(result)
         }
 
-    if result.get("is_refused"):
-        Logger.warning(f"Gemini refused to check the images in a message (Message ID: {message_id}). Check log.", result.get("error"), task=True)
+    if result.get("is_unchecked"):
+        Logger.warning(f"Gemini didn't check all of the images in a message (Message ID: {message_id}). Check log.", result.get("error"), task=True)
 
         return {
             "scam": scam,
-            "error": "Gemini refused to look at it."
+            "error": result.get("reason")
         }
 
     # Gemini has the final say

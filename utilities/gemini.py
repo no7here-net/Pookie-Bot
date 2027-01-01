@@ -40,9 +40,16 @@ _failure_logged = False
 # Whether Gemini couldn't be reached the last time it was asked
 _is_down = False
 
+# Whether the last image that had to be downloaded from Backblaze couldn't be
+_is_backblaze_down = False
+
 # Check if Gemini couldn't be reached the last time it was asked
 def is_down() -> bool:
     return _is_down
+
+# Check if images can't be downloaded from Backblaze to send to Gemini
+def is_backblaze_down() -> bool:
+    return _is_backblaze_down
 
 # Check if Gemini is turned on and has a key
 def is_enabled() -> bool:
@@ -76,25 +83,41 @@ async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
                 "description": "Every image has already been checked before."
             }
 
-        result = await _check(file_hashes, has_scam_text)
+        result = await _check_all(file_hashes, has_scam_text)
+        sent = result.get("sent") or []
 
-        if result.get("success") and not result.get("is_scam"):
-            await _save_cleared(result.get("sent"))
+        # One could be a scam that was missed amongst the others, so it has to have been looked at by itself
+        if result.get("is_clear") and len(sent) == 1:
+            await _save_cleared(sent[0])
     except Exception as e:
         result = {
             "success": False,
+            "is_down": True,
             "error": str(e) or type(e).__name__
         }
 
+    # It can't say anything about images that it wasn't given
+    if result.get("success") and not result.get("is_scam") and result.get("skipped"):
+        result = {
+            "success": False,
+            "is_unchecked": True,
+            "reason": "It couldn't be sent to Gemini.",
+            "error": f"{len(result.get("skipped"))} image(s) couldn't be sent."
+        }
+
+    # Gemini wasn't asked, and this has already been logged
+    if result.get("is_backblaze_down"):
+        return result
+
     _is_down = bool(result.get("is_down"))
 
-    if not result.get("success") and not result.get("is_refused"):
+    if not result.get("success") and not result.get("is_unchecked"):
         # Only log the first time, as an outage would log every image
         if not _failure_logged:
             _failure_logged = True
-            Logger.warning("Failed to check images with Gemini. Only known scams will be caught until it works again. Check log.", result.get("error"), task=True)
+            Logger.warning("Failed to check images with Gemini. They will be held until it works again. Check log.", result.get("error"), task=True)
 
-        return result if _is_down else None
+        return result
 
     # Working again, so a future problem is worth logging
     _failure_logged = False
@@ -117,21 +140,37 @@ def _get_check_hash(file_hashes: list) -> str:
 
     return hashlib.sha256(json.dumps(check).encode()).hexdigest()
 
-# Leaves out images that were in a message which wasn't a scam
+# Names the check for images that were looked at by themselves
+def _get_cleared_hash() -> str:
+    return _get_check_hash(["alone"])
+
+# Leaves out images that Gemini has already looked at by themselves & said are fine
 async def _remove_cleared(file_hashes: list) -> list:
     placeholders = ", ".join(["%s"] * len(file_hashes))
-    rows = await fetch_rows(f"SELECT file_hash FROM image_scans WHERE file_hash IN ({placeholders}) AND cleared_check = %s", (*file_hashes, _get_check_hash([]),))
+    rows = await fetch_rows(f"SELECT file_hash FROM image_scans WHERE file_hash IN ({placeholders}) AND cleared_check = %s", (*file_hashes, _get_cleared_hash(),))
     cleared = {row[0] for row in rows}
 
     return [file_hash for file_hash in file_hashes if file_hash not in cleared]
 
-# Remembers that images aren't a scam
-async def _save_cleared(file_hashes: list):
-    if not file_hashes:
-        return
+# Remembers that an image isn't a scam
+async def _save_cleared(file_hash: str):
+    await run_query("UPDATE image_scans SET cleared_check = %s WHERE file_hash = %s", (_get_cleared_hash(), file_hash,))
 
-    placeholders = ", ".join(["%s"] * len(file_hashes))
-    await run_query(f"UPDATE image_scans SET cleared_check = %s WHERE file_hash IN ({placeholders})", (_get_check_hash([]), *file_hashes,))
+# Checks 10 images at a time, stopping once any of them are a scam
+async def _check_all(file_hashes: list, has_scam_text: bool) -> dict:
+    results = []
+
+    for start in range(0, len(file_hashes), 10):
+        result = await _check(file_hashes[start:start + 10], has_scam_text)
+
+        # Answers are saved, so the ones before this aren't paid for again if it's tried later
+        if result.get("is_scam") or result.get("is_down"):
+            return result
+
+        results.append(result)
+
+    # Any that couldn't be checked matter more than ones that are fine
+    return next((result for result in results if not result.get("success") or result.get("skipped")), results[0])
 
 # Asks each model in turn, using saved answers if there are any
 async def _check(file_hashes: list, has_scam_text: bool) -> dict:
@@ -140,9 +179,6 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
     thinking_model = ai.get("thinking_model")
 
     check_hash = _get_check_hash(file_hashes)
-
-    # Which images were actually sent, as some could be too large
-    sent = []
 
     # Fetch any saved answers
     rows = await fetch_rows("SELECT decision, thinking FROM ai_checks WHERE check_hash = %s", (check_hash,))
@@ -156,14 +192,19 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
         if not result.get("success"):
             return result
 
-        sent = [image.get("file_hash") for image in result.get("images")]
         decision = await _ask_decision_model(decision_model, result.get("images"))
 
         if not decision.get("success"):
             return decision
 
+        # Saved too, as some could have been too large to send
+        decision["sent"] = [image.get("file_hash") for image in result.get("images")]
+        decision["skipped"] = result.get("skipped")
         await run_query("INSERT INTO ai_checks (check_hash, decision, checked_at) VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE check_hash = check_hash", (check_hash, json.dumps(decision), utc_now(),))
 
+    # Older answers don't say what was sent, unless there was only one
+    sent = decision.get("sent") or (file_hashes if len(file_hashes) == 1 else [])
+    skipped = decision.get("skipped")
     types = decision.get("types")
     answers = decision.get("answers")
     image_type = max(types, key=types.get)
@@ -180,7 +221,7 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
 
     # Definitely not a scam, unless the text in the images says otherwise
     if scam_confidence < (ai.get("unsure_confidence") or 35) and not has_scam_text:
-        return {**_create_result(False, decision_model, image_type, types.get(image_type), answers), "sent": sent}
+        return {**_create_result(False, decision_model, image_type, types.get(image_type), answers), "sent": sent, "skipped": skipped}
 
     # Not sure, so ask the thinking model if it hasn't been asked before
     if not thinking:
@@ -189,7 +230,6 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
         if not result.get("success"):
             return result
 
-        sent = [image.get("file_hash") for image in result.get("images")]
         thinking = await _ask_thinking_model(thinking_model, result.get("images"))
 
         if not thinking.get("success"):
@@ -201,7 +241,7 @@ async def _check(file_hashes: list, has_scam_text: bool) -> dict:
     confidence = thinking.get("confidence")
     is_scam = image_type in ("scam", "phishing") and confidence >= (ai.get("thinking_confidence") or 80)
 
-    return {**_create_result(is_scam, thinking_model, image_type, confidence, thinking.get("answers")), "sent": sent}
+    return {**_create_result(is_scam, thinking_model, image_type, confidence, thinking.get("answers")), "sent": sent, "skipped": skipped}
 
 # Creates the result, including a description for the moderation log
 def _create_result(is_scam: bool, model: str, image_type: str, confidence: float, answers: dict) -> dict:
@@ -224,6 +264,7 @@ def _create_result(is_scam: bool, model: str, image_type: str, confidence: float
     return {
         "success": True,
         "is_scam": is_scam,
+        "is_clear": image_type not in ("scam", "phishing"),
         "confidence": round(confidence),
         "description": description
     }
@@ -259,6 +300,8 @@ async def _ask_decision_model(model: str, images: list) -> dict:
         # Nothing is answered if Gemini blocks the images
         return {
             "success": False,
+            "is_unchecked": True,
+            "reason": "Gemini didn't answer properly.",
             "error": f"The decision model didn't answer. {json.dumps(result.get("reply"))[:500]}"
         }
 
@@ -325,6 +368,8 @@ async def _ask_thinking_model(model: str, images: list) -> dict:
         # Nothing is answered if Gemini blocks the images
         return {
             "success": False,
+            "is_unchecked": True,
+            "reason": "Gemini didn't answer properly.",
             "error": f"The thinking model didn't answer. {json.dumps(result.get("reply"))[:500]}"
         }
 
@@ -348,7 +393,8 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
                     if _is_refused(text):
                         return {
                             "success": False,
-                            "is_refused": True,
+                            "is_unchecked": True,
+                            "reason": "Gemini refused to look at it.",
                             "error": f"Gemini refused to look at the images (Status: {response.status}). {text[:500]}"
                         }
 
@@ -360,8 +406,8 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
 
                     error = f"Gemini's response was not \"OK\" (Status: {response.status}). {text[:500]}"
 
-                    # There's something wrong with the request, so it would fail at any other time too
-                    is_down = response.status not in (400, 404, 413)
+                    # There's something wrong with these images, so they would fail at any other time too. A bad key has the same status
+                    is_down = response.status not in (400, 413) or "api key" in text.lower() or "api_key" in text.lower()
 
                     # Trying again only helps if Gemini is busy or having problems
                     if response.status != 429 and response.status < 500:
@@ -373,6 +419,8 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
     return {
         "success": False,
         "is_down": is_down,
+        "is_unchecked": not is_down,
+        "reason": "Gemini couldn't accept it.",
         "error": error
     }
 
@@ -405,18 +453,42 @@ def _is_refused(text: str) -> bool:
 
 # Loads images from the cache & converts them to what Gemini accepts
 async def _load_images(file_hashes: list) -> dict:
+    global _is_backblaze_down
+
     max_size = (((config.get("antiscam") or {}).get("ai") or {}).get("max_size_mb") or 14) * 1024 * 1024
     total_size = 0
     images = []
+    skipped = []
 
     # Everything has to fit in one request, so give each image an equal share of it
     share = max_size // len(file_hashes)
 
     for file_hash in file_hashes:
+        is_cached = media.get_cached_file(file_hash)
         result = await media.fetch_file(file_hash)
 
+        # It's gone for good, so waiting won't help
+        if result.get("is_missing"):
+            skipped.append(file_hash)
+            continue
+
+        # Backblaze could be having problems, so it might work later
         if not result.get("success"):
-            return result
+            # Only log the first time, as an outage would log every image
+            if not _is_backblaze_down:
+                _is_backblaze_down = True
+                Logger.warning("Failed to download an image to check with Gemini. Any that aren't in the cache will be held until it works again. Check log.", result.get("error"), task=True)
+
+            return {
+                "success": False,
+                "is_down": True,
+                "is_backblaze_down": True,
+                "error": result.get("error")
+            }
+
+        # Anything in the cache works either way
+        if not is_cached:
+            _is_backblaze_down = False
 
         file = await asyncio.to_thread(_sync_read_file, result.get("path"))
 
@@ -435,10 +507,12 @@ async def _load_images(file_hashes: list) -> dict:
         elif file.startswith(b"RIFF") and file[8:12] == b"WEBP":
             image_type = "image/webp"
         else:
+            skipped.append(file_hash)
             continue
 
         # Skip any that would go over the limit
         if total_size + len(file) > max_size:
+            skipped.append(file_hash)
             continue
 
         total_size += len(file)
@@ -451,12 +525,15 @@ async def _load_images(file_hashes: list) -> dict:
     if not images:
         return {
             "success": False,
+            "is_unchecked": True,
+            "reason": "It couldn't be sent to Gemini.",
             "error": "None of the images could be sent."
         }
 
     return {
         "success": True,
-        "images": images
+        "images": images,
+        "skipped": skipped
     }
 
 # Reads a file, run in a thread to avoid freezing the bot
