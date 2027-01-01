@@ -169,6 +169,10 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         if find_scam_image(file_hash, phash, dhash):
             continue
 
+        # Bring back any other copies that were forgotten, or some would still be closer to those than this one
+        if by_admin:
+            await _remember_copies(file_hash, phash, dhash, name)
+
         await run_query("""
             INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at)
             VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -238,6 +242,12 @@ def count_phrases() -> int:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Stops an image from being forgotten, along with any that are the same picture. Ones that were never learnt don't have a name yet
+async def _remember_copies(file_hash: str, phash: int, dhash: int, name: str):
+    for forgotten_file_hash, forgotten_phash, forgotten_dhash in _forgotten:
+        if _get_distance(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash) <= 4:
+            await run_query("UPDATE scam_images SET is_forgotten = FALSE, name = IF(name = 'forgotten', %s, name) WHERE file_hash = %s", (name, forgotten_file_hash,))
 
 # Check if an image is a scam by itself, going by its text if Gemini can't be asked
 async def _is_scam(file_hash: str, text: str | None) -> bool:
