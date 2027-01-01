@@ -258,12 +258,15 @@ async def fetch_media(kind: str, reference_id: int) -> list:
     # Emojis are left out, as they aren't really part of a message
     contexts = "'attachment', 'forward', 'sticker', 'embed'" if kind == "message" else "'avatar', 'server_avatar', 'banner', 'server_banner'"
 
+    # Messages go from the original to the latest edit, but the newest profile picture is the most useful
+    order = "ASC" if kind == "message" else "DESC"
+
     rows = await fetch_rows(f"""
-        SELECT h.original_filename, h.status, h.error, h.file_hash, f.status, f.size
+        SELECT h.original_filename, h.status, h.error, h.file_hash, f.status, f.size, h.context, h.source_id, h.source_url, h.timestamp
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
         WHERE h.reference_id = %s AND h.context IN ({contexts})
-        ORDER BY h.timestamp DESC
+        ORDER BY h.timestamp {order}, h.source_id
     """, (reference_id,))
 
     return [{
@@ -272,8 +275,16 @@ async def fetch_media(kind: str, reference_id: int) -> list:
         "error": error,
         "file_hash": file_hash,
         "file_status": file_status,
-        "size": size
-    } for filename, status, error, file_hash, file_status, size in rows]
+        "size": size,
+        "context": context,
+        "source_id": source_id,
+        "url": url,
+        "timestamp": timestamp
+    } for filename, status, error, file_hash, file_status, size, context, source_id, url, timestamp in rows]
+
+# Check if a message has ever had any files, even if they've been edited out since
+async def has_media(message_id: int) -> bool:
+    return bool(await fetch_rows("SELECT 1 FROM media_history WHERE reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed') LIMIT 1", (message_id,)))
 
 # Fetch the path to a file that hasn't been uploaded yet, or None if it isn't there
 def get_cached_file(file_hash: str) -> str | None:
