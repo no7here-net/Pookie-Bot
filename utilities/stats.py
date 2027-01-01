@@ -224,11 +224,11 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                 """, (guild.id, start, end, guild.me.id,))
                 moderated = {(user_id, channel_id): count for user_id, channel_id, count in await cur.fetchall()}
 
-                # Fetch every message that was deleted, besides bulk deletions & ones removed by a ban or anti-scam
+                # Fetch every message that was deleted, besides bulk deletions, ones removed by a ban or anti-scam & any from whilst the bot was offline
                 await cur.execute(f"""
                     SELECT d.user_id, d.channel_id, COUNT(*)
                     FROM message_logs d
-                    WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.is_bot = FALSE AND d.user_id != 0
+                    WHERE d.guild_id = %s AND d.timestamp >= %s AND d.timestamp < %s AND d.action = 'delete' AND d.is_bot = FALSE AND d.user_id != 0 AND JSON_VALUE(d.extras, '$.is_missed') IS NULL
                     AND {_filter_archived(archived, "d.channel_id", "d.timestamp")}
                     AND NOT EXISTS (
                         SELECT 1 FROM event_logs e

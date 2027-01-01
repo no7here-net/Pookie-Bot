@@ -154,12 +154,15 @@ async def save_extras(message: discord.Message):
     await save("UPDATE message_logs SET extras = %s WHERE message_id = %s AND action != 'delete' ORDER BY timestamp DESC, event_id DESC LIMIT 1", (extras, message.id,))
 
 # Saves that a message was deleted, a user ID of 0 means nobody knows who sent it
-async def save_deletion(message_id: int, guild_id: int | None, channel_id: int, user_id: int, is_bot: bool):
+async def save_deletion(message_id: int, guild_id: int | None, channel_id: int, user_id: int, is_bot: bool, is_missed: bool = False):
+    # There's no way of telling who deleted it if the bot was offline
+    extras = json.dumps({"is_missed": True}) if is_missed else None
+
     await save("""
-        INSERT INTO message_logs (message_id, user_id, guild_id, channel_id, action, content, is_bot, timestamp)
-        VALUES (%s, %s, %s, %s, 'delete', '', %s, %s)
+        INSERT INTO message_logs (message_id, user_id, guild_id, channel_id, action, content, extras, is_bot, timestamp)
+        VALUES (%s, %s, %s, %s, 'delete', '', %s, %s, %s)
         ON DUPLICATE KEY UPDATE event_id = event_id
-    """, (message_id, user_id, guild_id, channel_id, is_bot, utc_now(),))
+    """, (message_id, user_id, guild_id, channel_id, extras, is_bot, utc_now(),))
 
 # Saves someone joining, leaving or doing something in a voice channel
 async def save_voice(guild_id: int, user_id: int, channel_id: int, action: str, timestamp: datetime.datetime):
