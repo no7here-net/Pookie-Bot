@@ -30,6 +30,7 @@ import discord
 import functools
 import json
 import time
+import traceback
 
 from utilities import antiscam, media, reports
 from utilities.embeds import Embeds
@@ -47,7 +48,7 @@ _busy_messages = set()
 
 # Logs an error from a button & tells whoever pressed it, as discord.py reports these through the logging module which is disabled
 async def report_error(interaction: discord.Interaction, error: Exception):
-    Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error with the button \"{interaction.data.get("custom_id")}\". Check log.", str(error) or type(error).__name__)
+    Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error with the button \"{interaction.data.get("custom_id")}\". Check log.", "".join(traceback.format_exception(error)))
     embed = Embeds.error("An unexpected error occurred.")
 
     try:
