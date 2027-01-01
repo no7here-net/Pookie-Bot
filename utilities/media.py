@@ -442,6 +442,10 @@ async def release_file(file_hash: str):
     if _is_scanning_used() and await fetch_rows("SELECT 1 FROM media_history WHERE file_hash = %s AND scan_status IN ('pending', 'reading', 'checking') LIMIT 1", (file_hash,)):
         return
 
+    # Something could have started using it whilst the database was being checked
+    if _in_use[file_hash]:
+        return
+
     _remove_from_cache(file_hash)
 
 # Sets something that gets woken up whenever a file is saved

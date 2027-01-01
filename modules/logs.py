@@ -417,6 +417,9 @@ class Logs(commands.Cog):
     async def on_connect(self):
         activity.pause_tracking()
 
+        # Anything could have changed since these were remembered, so go by what's saved instead
+        self.profiles.clear()
+
     # Discord sends everything that was missed when resuming, so there is nothing to catch up on
     @commands.Cog.listener()
     async def on_resumed(self):

@@ -57,7 +57,7 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
     unsaved = fetch_unsaved(guild.id, user_id)
     permissions = permissions or unsaved.get("permissions")
 
-    if _is_released_by_hand(guild, member, unsaved):
+    if await _is_released_by_hand(guild, member, unsaved):
         unsaved = {}
 
     role_ids = {role.id for role in roles} | set(unsaved.get("roles") or [])
@@ -220,7 +220,7 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         permissions = permissions or unsaved.get("permissions")
 
         # Anyone who was let back in by hand already has the roles they should, so only what's in the database still counts
-        if unsaved and not _is_released_by_hand(guild, member, unsaved):
+        if unsaved and not await _is_released_by_hand(guild, member, unsaved):
             role_ids = sorted({*role_ids, *unsaved.get("roles")})
 
         quarantined_at = datetime.datetime.fromtimestamp(quarantined_at, datetime.UTC).replace(tzinfo=None) if quarantined_at else None
@@ -283,6 +283,12 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
     try:
         if is_mistake:
             forgotten = await forget_images(guild.id, user_id, quarantined_at)
+
+            # Wrapped leaves out anything that was deleted as a scam
+            await run_query("""
+                UPDATE event_logs SET details = JSON_SET(details, '$.is_mistake', 1)
+                WHERE guild_id = %s AND user_id = %s AND category = 'moderation' AND action = 'scam' AND timestamp >= %s
+            """, (guild.id, user_id, quarantined_at,))
 
             # The image that caused it could have been learnt from someone else, or not at all
             rows = await fetch_rows("SELECT JSON_VALUE(details, '$.message_id') FROM event_logs WHERE guild_id = %s AND user_id = %s AND category = 'moderation' AND action = 'scam' AND timestamp >= %s", (guild.id, user_id, quarantined_at,))
@@ -363,7 +369,7 @@ async def _release_by_hand(bot: discord.Client):
             unsaved = fetch_unsaved(guild_id, user_id)
             member = guild.get_member(user_id)
 
-            if not _is_released_by_hand(guild, member, unsaved):
+            if not await _is_released_by_hand(guild, member, unsaved):
                 continue
 
             if unsaved.get("permissions"):
@@ -375,7 +381,20 @@ async def _release_by_hand(bot: discord.Client):
             Logger.info(f"\"{member.name}\" (ID: {user_id}) was verified by hand whilst the database was down, so they're no longer quarantined.", task=True)
 
 # Check if someone who couldn't be saved has been given the verified role since, as nobody can be released properly whilst the database is down
-def _is_released_by_hand(guild: discord.Guild, member: discord.Member | None, unsaved: dict) -> bool:
+async def _is_released_by_hand(guild: discord.Guild, member: discord.Member | None, unsaved: dict) -> bool:
+    if not _looks_released(guild, member, unsaved):
+        return False
+
+    # The bot's memory could be out of date if it has lost connection, so make sure
+    try:
+        member = await guild.fetch_member(member.id)
+    except Exception:
+        return False
+
+    return _get_verified_role(guild) in member.roles
+
+# Check if someone who couldn't be saved seems to have the verified role again, going by what the bot remembers
+def _looks_released(guild: discord.Guild, member: discord.Member | None, unsaved: dict) -> bool:
     # Older versions didn't save when it was, and it's empty if their roles couldn't be taken away
     locked_at = unsaved.get("locked_at", 0)
 
