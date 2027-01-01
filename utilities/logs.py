@@ -27,6 +27,7 @@ import asyncio
 import datetime
 import json
 import os
+import re
 import uuid
 
 import utilities.database as db
@@ -120,9 +121,18 @@ async def save(query: str, params: tuple) -> bool:
 
     return await asyncio.shield(task)
 
+# Turns a private reply into what gets saved, without any links to saved media as those work for anyone who has them
+def get_private_data(message: discord.Message) -> dict:
+    text = json.dumps(get_message_data(message), ensure_ascii=False)
+
+    # Keep the name of each file
+    text = re.sub(r"\]\(https?://[^\s)\"\\]*[?&]Authorization=[^\s)\"\\]*\)", "]", text)
+
+    return json.loads(re.sub(r"https?://[^\s)\"\\]*[?&]Authorization=[^\s)\"\\]*", "(link removed)", text))
+
 # Saves a message, an edit is its own row so older versions are kept
 async def save_message(message: discord.Message, action: str = "create", is_private: bool = False, private_to: int = None) -> bool:
-    data = get_message_data(message)
+    data = get_private_data(message) if is_private else get_message_data(message)
 
     # These don't have a server either, so this tells them apart from DMs
     if is_private:

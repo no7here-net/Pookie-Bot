@@ -1036,7 +1036,7 @@ class Logs(commands.Cog):
         if not await logs.save_message(message, is_private=True, private_to=user.id if user else None):
             return
 
-        text = "Discord didn't say what was in it." if message.flags.loading else shorten(self._describe_message(logs.get_message_data(message)), 3500)
+        text = "Discord didn't say what was in it." if message.flags.loading else shorten(self._describe_message(logs.get_private_data(message)), 3500)
 
         # Any files in it are already saved, as they're either from a log or something that someone else sent
         embed = Embeds.info(f"Sent a private reply to {f"<@{user.id}>" if user else "someone"} in <#{message.channel.id}>.\n\n{text}")
