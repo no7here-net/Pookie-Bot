@@ -25,6 +25,7 @@
 
 # Imports nothing from the project except the logger, to avoid circular import issues.
 
+import difflib
 import json
 import os
 import re
@@ -40,6 +41,66 @@ def load_config():
         return json.load(f)
 
 config = load_config()
+
+# Every setting in each section of config.json, where "*" can have any name. Anything that isn't here stops the bot from starting, so new settings have to be added too
+def _get_settings() -> dict:
+    return {
+        "": ["auth", "modules", "minecraft", "logs", "media", "quarantine", "antiscam", "wrapped", "customisation", "servers", "admins"],
+        "auth": ["discord_token", "database", "backblaze", "gemini", "ssh"],
+        "auth.database": ["name", "host", "username", "password"],
+        "auth.backblaze": ["bucket", "key_id", "application_key"],
+        "auth.ssh": ["host", "username", "key"],
+        "modules": ["admin", "general", "invites", "logs", "minecraft", "moderation", "stats"],
+        "minecraft": ["offline_threshold", "servers"],
+        "minecraft.servers.*": ["address", "game_port", "rcon_port", "rcon_password", "health_command", "health_timeout"],
+        "logs": ["activity_minutes"],
+        "media": ["cache_limit_mb", "min_free_disk_mb", "large_file_mb"],
+        "quarantine": ["timeout_days"],
+        "antiscam": ["burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "automod_rules", "image_distance", "text_score", "models_url", "ai"],
+        "antiscam.ai": ["enabled", "url", "decision_model", "thinking_model", "scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence", "max_size_mb"],
+        "wrapped": ["timezone", "first_year", "cache_minutes", "include"],
+        "wrapped.include": ["messages", "channels", "words", "emojis", "gifs", "files", "people", "reactions", "voice", "commands", "active_times", "deleted_messages", "edited_messages", "profile_changes", "members"],
+        "customisation": ["colours", "emojis"],
+        "customisation.colours": ["error", "warning", "success", "info"],
+        "customisation.emojis": ["error", "warning", "success", "info", "online", "idle", "dnd", "offline"],
+        "servers": ["guild_id", "roles", "channels"],
+        "servers.roles": ["verified"],
+        "servers.channels": ["mc_status", "mc_chat", "mc_logs", "joins", "general", "logs"],
+        "servers.channels.logs": ["activity", "bot", "messages", "members", "moderation", "server", "voice"]
+    }
+
+# Finds every section at a path, as there can be more than one server
+def _find_sections(new_config: dict, path: str) -> list:
+    sections = [new_config]
+
+    for name in path.split(".") if path else []:
+        found = []
+
+        for section in sections:
+            values = list(section.values()) if name == "*" else [section.get(name)]
+
+            for value in values:
+                found += value if isinstance(value, list) else [value]
+
+        # Anything that should be a section but isn't has its own error
+        sections = [section for section in found if isinstance(section, dict)]
+
+    return sections
+
+# Checks every name, as a misspelt one would use the default without saying so
+def _validate_names(new_config: dict) -> str | None:
+    for path, names in _get_settings().items():
+        for section in _find_sections(new_config, path):
+            for name in section:
+                if name in names:
+                    continue
+
+                closest = difflib.get_close_matches(name, names, n=1)
+                place = f" in \"{path}\"" if path else ""
+                hint = f" (did you mean \"{closest[0]}\"?)" if closest else ""
+                return f"\"{name}\" isn't a setting{place}{hint}"
+
+    return None
 
 # Checks the numeric values that reach a comparison or a socket timeout at runtime, so a typo is rejected here rather than taking down a task on the next poll
 def _validate_numeric(new_config: dict) -> str | None:
@@ -155,6 +216,11 @@ def _validate_ids(new_config: dict) -> str | None:
 def _validate(new_config: dict) -> str | None:
     if not isinstance(new_config, dict):
         return "config.json has to be an object"
+
+    error = _validate_names(new_config)
+
+    if error:
+        return error
 
     # Find every section, including the ones inside others
     customisation = new_config.get("customisation") or {}
