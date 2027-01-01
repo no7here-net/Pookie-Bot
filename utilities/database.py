@@ -492,6 +492,9 @@ async def _upgrade_tables(cur):
         # Quarantines - what a bot's own role allowed, as that can't be taken away
         await cur.execute("ALTER TABLE quarantine ADD COLUMN IF NOT EXISTS permissions BIGINT UNSIGNED AFTER roles")
 
+        # Statuses - any other clients someone is on, such as a console
+        await cur.execute("ALTER TABLE status_sessions ADD COLUMN IF NOT EXISTS others VARCHAR(100) NOT NULL DEFAULT '' AFTER web")
+
         # Images - text is only kept if there's something suspicious in it
         await cur.execute("""
             ALTER TABLE image_scans
