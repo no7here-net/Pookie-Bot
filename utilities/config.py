@@ -85,6 +85,11 @@ def _validate_numeric(new_config: dict) -> str | None:
         if isinstance(value, bool) or not isinstance(value, int) or value < 1:
             return f"\"{key}\" must be a whole number of at least 1, but was {value!r}"
 
+    # Everyone would be quarantined for their first message if these were 1
+    for key in ("burst_channels", "duplicate_channels"):
+        if antiscam.get(key) == 1:
+            return f"\"antiscam.{key}\" must be at least 2, but was 1"
+
     return None
 
 # Checks every ID, as one in quotes never matches anything & looks fine until something needs it
@@ -101,6 +106,10 @@ def _validate_ids(new_config: dict) -> str | None:
 
         if not isinstance(roles, dict) or not isinstance(channels, dict):
             return "\"roles\" & \"channels\" must be objects"
+
+        # Nobody could be verified or use commands without it
+        if not roles.get("verified"):
+            return f"\"roles.verified\" is missing from the server with ID {server.get("guild_id")}"
 
         log_channels = channels.get("logs") or {}
 
@@ -156,6 +165,8 @@ def _validate(new_config: dict) -> str | None:
 
     if isinstance(customisation, dict):
         sections.update({key: customisation.get(key) for key in ("emojis", "colours")})
+    if isinstance(new_config.get("auth"), dict):
+        sections["auth.backblaze"] = new_config.get("auth").get("backblaze")
     if isinstance(new_config.get("antiscam"), dict):
         sections["antiscam.ai"] = new_config.get("antiscam").get("ai")
     if isinstance(new_config.get("minecraft"), dict):
@@ -198,6 +209,12 @@ def _validate(new_config: dict) -> str | None:
     for key in ("scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence"):
         if (ai.get(key) or 0) > 100:
             return f"\"antiscam.ai.{key}\" can't be more than 100, but was {ai.get(key)!r}"
+
+    gemini_key = (new_config.get("auth") or {}).get("gemini")
+
+    # This is the name of an environment variable
+    if gemini_key is not None and not isinstance(gemini_key, str):
+        return f"\"auth.gemini\" must be text, but was {gemini_key!r}"
 
     # These are only needed if Gemini is turned on
     for key in ("url", "decision_model", "thinking_model"):

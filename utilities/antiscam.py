@@ -722,7 +722,10 @@ async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id:
 
 # Fetch everything someone has sent recently, oldest first
 def _get_recent(guild_id: int, user_id: int) -> list:
-    return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id]
+    # Older ones are only removed once someone sends something else
+    cutoff = discord.utils.utcnow() - _get_clean_up_time()
+
+    return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id and _get_sent_at(message) >= cutoff]
 
 # Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
 def _is_comparable(message: discord.Message) -> bool:
@@ -914,11 +917,6 @@ async def _delete_from_channel(guild: discord.Guild, channel_id: int, message_id
 
     try:
         channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
-
-        # The first message in a forum post has the same ID as the post. Its title would be left behind otherwise
-        if isinstance(channel, discord.Thread) and channel_id in message_ids:
-            await channel.delete(reason="Sent by a compromised account.")
-            return message_ids
 
         # Discord only allows 100 at a time, and anything over 14 days old has to be deleted by itself
         cutoff = discord.utils.time_snowflake(discord.utils.utcnow() - datetime.timedelta(days=13, hours=23))

@@ -262,7 +262,7 @@ class ReportButton(discord.ui.DynamicItem[discord.ui.Button], template=r"report:
             embed = Embeds.error("The message you forwarded could not be found. Try forwarding it again.")
         except Exception as e:
             Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to report a message through DMs but it failed (Message ID: {self.message_id}). Check log.", str(e) or type(e).__name__)
-            embed = Embeds.error("Failed to report the message. Try again shortly.")
+            embed = Embeds.error("Failed to check your report. Try forwarding it again shortly.")
 
         await interaction.edit_original_response(embed=embed)
 
