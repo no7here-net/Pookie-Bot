@@ -121,8 +121,13 @@ async def save(query: str, params: tuple) -> bool:
     return await asyncio.shield(task)
 
 # Saves a message, an edit is its own row so older versions are kept
-async def save_message(message: discord.Message, action: str = "create") -> bool:
+async def save_message(message: discord.Message, action: str = "create", is_private: bool = False) -> bool:
     data = get_message_data(message)
+
+    # These don't have a server either, so this tells them apart from DMs
+    if is_private:
+        data.get("extras")["is_private"] = True
+
     is_forward = bool(message.message_snapshots)
     timestamp = message.edited_at if action == "edit" else message.created_at
 
@@ -358,14 +363,14 @@ async def fetch_original(message_id: int) -> dict | None:
         "extras": json.loads(rows[0][1] or "{}")
     }
 
-# Fetch the ID of every message saved in a channel between two others, besides any that were already deleted
-async def fetch_saved_ids(channel_id: int, after_id: int, before_id: int) -> set:
+# Fetch the ID of every message saved in a channel between two others, besides any that were already deleted. Private replies don't have a server, and can't be found again
+async def fetch_saved_ids(guild_id: int | None, channel_id: int, after_id: int, before_id: int) -> set:
     rows = await fetch_rows("""
         SELECT m.message_id
         FROM message_logs m
         LEFT JOIN message_logs d ON d.message_id = m.message_id AND d.action = 'delete'
-        WHERE m.channel_id = %s AND m.message_id > %s AND m.message_id < %s AND m.action = 'create' AND d.message_id IS NULL
-    """, (channel_id, after_id, before_id,))
+        WHERE m.guild_id <=> %s AND m.channel_id = %s AND m.message_id > %s AND m.message_id < %s AND m.action = 'create' AND d.message_id IS NULL AND JSON_VALUE(m.extras, '$.is_private') IS NULL
+    """, (guild_id, channel_id, after_id, before_id,))
 
     return {row[0] for row in rows}
 
@@ -382,7 +387,7 @@ async def fetch_catch_up_point() -> int | None:
 
 # Fetch every DM channel, as Discord doesn't list them for bots
 async def fetch_dm_channels() -> list:
-    rows = await fetch_rows("SELECT DISTINCT channel_id FROM message_logs WHERE guild_id IS NULL")
+    rows = await fetch_rows("SELECT DISTINCT channel_id FROM message_logs WHERE guild_id IS NULL AND JSON_VALUE(extras, '$.is_private') IS NULL")
 
     return [row[0] for row in rows]
 

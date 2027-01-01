@@ -1031,7 +1031,7 @@ class Logs(commands.Cog):
 
         self.loading_replies.discard(message.id)
 
-        if not await logs.save_message(message):
+        if not await logs.save_message(message, is_private=True):
             return
 
         user = message.interaction_metadata.user if message.interaction_metadata else None
@@ -1453,8 +1453,10 @@ class Logs(commands.Cog):
                             await self._log_edit(message, None, True)
 
                     # Anything that's saved but wasn't there any more must have been deleted
-                    for missing_id in sorted(await logs.fetch_saved_ids(channel.id, after.id, discord.utils.time_snowflake(started_at)) - seen):
-                        await self._post_deletion(missing_id, channel.guild.id if getattr(channel, "guild", None) else None, channel.id, None, is_missed=True)
+                    guild_id = channel.guild.id if getattr(channel, "guild", None) else None
+
+                    for missing_id in sorted(await logs.fetch_saved_ids(guild_id, channel.id, after.id, discord.utils.time_snowflake(started_at)) - seen):
+                        await self._post_deletion(missing_id, guild_id, channel.id, None, is_missed=True)
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying again won't help, and would mean starting from the same message forever
                     Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
@@ -1625,6 +1627,10 @@ class Logs(commands.Cog):
 
         try:
             for channel_id in await logs.fetch_dm_channels():
+                # Older versions saved private replies as if they were DMs, including in the log channels
+                if any(guild.get_channel_or_thread(channel_id) or channel_id in logs.get_log_channels(guild.id).values() for guild in self.bot.guilds):
+                    continue
+
                 channels.append(self.bot.get_partial_messageable(channel_id, type=discord.ChannelType.private))
         except Exception as e:
             failed = True
