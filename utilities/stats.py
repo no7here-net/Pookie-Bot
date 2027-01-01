@@ -142,7 +142,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         LEFT JOIN message_logs reply ON reply.message_id = m.reply_to_id AND reply.action = 'create' AND reply.is_bot = FALSE
                         WHERE m.guild_id = %s AND m.timestamp >= %s AND m.timestamp < %s AND m.event_id > %s
                         AND m.action = 'create' AND m.is_bot = FALSE AND m.message_type IN (0, 19)
-                        AND {_filter_archived(archived, "m.channel_id", "m.timestamp")}
+                        AND {_filter_archived(archived, "m.channel_id", "m.timestamp")} AND {_filter_scams("m.message_id", "m.user_id")}
                         ORDER BY m.event_id
                         LIMIT 5000
                     """, (guild.id, start, end, last_id,))
@@ -206,7 +206,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     SELECT user_id, channel_id, COUNT(*)
                     FROM message_logs
                     WHERE guild_id = %s AND timestamp >= %s AND timestamp < %s AND action = 'edit' AND is_bot = FALSE
-                    AND {_filter_archived(archived, "channel_id", "timestamp")}
+                    AND {_filter_archived(archived, "channel_id", "timestamp")} AND {_filter_scams("message_logs.message_id", "message_logs.user_id")}
                     GROUP BY user_id, channel_id
                 """, (guild.id, start, end,))
 
@@ -275,7 +275,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                     SELECT user_id, channel_id, COUNT(*)
                     FROM media_history
                     WHERE guild_id = %s AND reference_id >= %s AND reference_id < %s AND context = 'attachment'
-                    AND {_filter_archived(archived, "channel_id", sent_at)}
+                    AND {_filter_archived(archived, "channel_id", sent_at)} AND {_filter_scams("reference_id", "media_history.user_id")}
                     GROUP BY user_id, channel_id
                 """, (guild.id, discord.utils.time_snowflake(get_year_start(year)), discord.utils.time_snowflake(get_year_start(year + 1)),))
 
@@ -370,6 +370,15 @@ def _get_archived_channels(guild: discord.Guild, hidden: set, saved: dict) -> di
 
     # It hasn't been saved as hidden yet if the last one is 0, so there's no way of telling when it was
     return {channel_id: message_ids for channel_id, message_ids in archived.items() if message_ids[1]}
+
+# Creates the part of a query that leaves out messages that were deleted after an account was compromised, as its owner didn't send them
+def _filter_scams(message_id: str, user_id: str) -> str:
+    return f"""NOT EXISTS (
+        SELECT 1 FROM message_logs removed
+        JOIN event_logs scam ON scam.guild_id = removed.guild_id AND scam.user_id = {user_id} AND scam.category = 'moderation' AND scam.action = 'scam'
+        AND scam.timestamp BETWEEN removed.timestamp - INTERVAL 10 SECOND AND removed.timestamp + INTERVAL 5 MINUTE
+        WHERE removed.message_id = {message_id} AND removed.action = 'delete'
+    )"""
 
 # Creates the part of a query that leaves out anything from an archived channel that not everyone could see
 def _filter_archived(archived: dict, channel: str, timestamp: str) -> str:
