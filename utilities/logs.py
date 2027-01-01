@@ -379,6 +379,22 @@ async def fetch_original(message_id: int) -> dict | None:
         "extras": json.loads(rows[0][1] or "{}")
     }
 
+# Fetch every version of a message that was saved, starting with the original
+async def fetch_versions(message_id: int) -> list:
+    rows = await fetch_rows("SELECT action, extras, timestamp FROM message_logs WHERE message_id = %s AND action != 'delete' ORDER BY action = 'edit', timestamp, event_id", (message_id,))
+    versions = []
+    edits = 0
+
+    for action, extras, timestamp in rows:
+        edits += action == "edit"
+        versions.append({
+            "number": edits,
+            "extras": json.loads(extras or "{}"),
+            "timestamp": timestamp
+        })
+
+    return versions
+
 # Fetch the ID of every message saved in a channel between two others, besides any that were already deleted. Private replies don't have a server, and can't be found again
 async def fetch_saved_ids(guild_id: int | None, channel_id: int, after_id: int, before_id: int) -> set:
     rows = await fetch_rows("""

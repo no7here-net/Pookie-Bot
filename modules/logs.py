@@ -1179,7 +1179,7 @@ class Logs(commands.Cog):
         embed.add_field(name="Before", value=shorten(self._describe_message(old), 1024) if old else "Sent before logging started.", inline=False)
         embed.add_field(name="After", value=shorten(self._describe_message(new), 1024), inline=False)
         embed.set_footer(text=f"User ID: {message.author.id} | Message ID: {message.id}")
-        post_log("messages" if guild_id else "bot", embed, guild_id)
+        post_log("messages" if guild_id else "bot", embed, guild_id, view=await self._create_view(message.id, old or new))
 
     # Saves & posts that a message was deleted
     async def _post_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None, is_missed: bool = False):
@@ -1192,9 +1192,7 @@ class Logs(commands.Cog):
             embed = Embeds.warning(f"A message from <@{message.get("user_id")}> was deleted in {place}.\n\n{shorten(self._describe_message(message), 3500)}")
             embed.set_footer(text=f"User ID: {message.get("user_id")} | Message ID: {message_id}")
 
-            # Add a button to view files if there were any
-            if self._has_media(message):
-                view = create_media_view("message", message_id)
+            view = await self._create_view(message_id, message)
         else:
             embed = Embeds.warning(f"A message was deleted in {place}, but it was sent before logging started.")
             embed.set_footer(text=f"Message ID: {message_id}")
@@ -1239,6 +1237,19 @@ class Logs(commands.Cog):
                 lines.append(embed.get("description") or embed.get("title") or "Embed")
 
         return "\n".join(lines) or "No text."
+
+    # Creates a button to view the files in a message, or None if it never had any
+    async def _create_view(self, message_id: int, message: dict) -> discord.ui.View | None:
+        if not media.is_enabled():
+            return None
+
+        # They could have been edited out since, but go by what's known about it if the database is down
+        try:
+            has_media = await media.has_media(message_id)
+        except Exception:
+            has_media = self._has_media(message)
+
+        return create_media_view("message", message_id) if has_media else None
 
     # Check if a message has anything that would have been saved to Backblaze
     def _has_media(self, message: dict) -> bool:

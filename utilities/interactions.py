@@ -25,8 +25,10 @@
 # Changes page in wrapped
 # Reports errors from any of them
 
+import datetime
 import discord
 import functools
+import json
 import time
 
 from utilities import antiscam, media, reports
@@ -35,7 +37,8 @@ from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
 from utilities.helpers import fetch_username, has_access, is_admin, is_locked_out, is_server_admin
 from utilities.invites import process_verification, process_ban
-from utilities.logs import fetch_message
+from utilities.logs import fetch_message, fetch_versions
+from utilities.posts import shorten
 from utilities.scams import forget_message, learn_images
 from utilities.wrapped import build_page, get_pages
 
@@ -486,59 +489,70 @@ async def send_media(interaction: discord.Interaction, kind: str, reference_id: 
         await interaction.followup.send(embed=embed, ephemeral=True)
         return
 
-    description = f"Links stop working <t:{int(time.time() + 300)}:R>.\n"
-    files = []
+    versions = []
 
-    attached_size = 0
+    # The files can still be viewed without knowing which edit they're from
+    try:
+        if kind == "message":
+            versions = await fetch_versions(reference_id)
+    except Exception as e:
+        Logger.warning(f"Failed to check which edit some saved media is from (Message ID: {reference_id}). Check log.", str(e))
 
-    for count, entry in enumerate(entries):
-        # Checked before anything is opened, as it wouldn't be shown
-        if count >= 10:
-            description += f"\n...and {len(entries) - count} more."
+    # Put everything from the same version of a message together
+    found = [(entry, _find_version(entry, versions)) for entry in entries]
+
+    if kind == "message":
+        found.sort(key=lambda item: item[1].get("number"))
+
+    pages = [_create_media_page()]
+    last_number = None
+
+    for count, (entry, version) in enumerate(found):
+        # Discord only allows 10 files in each reply
+        if pages[-1].get("count") >= 10:
+            pages.append(_create_media_page())
+            last_number = None
+
+        result = await _describe_media(interaction, entry, pages[-1].get("size"))
+        sent_at = f"<t:{int(version.get("timestamp").replace(tzinfo=datetime.UTC).timestamp())}:f>"
+
+        if kind == "message":
+            line = f"- {result.get("link")} - {result.get("note")}"
+            header = f"\n**{f"Edit {version.get("number")}" if version.get("number") else "Original"}** - {sent_at}\n"
+
+            if version.get("removed_in"):
+                line += f"\n  - Removed in edit {version.get("removed_in")}"
+        else:
+            line = f"- {result.get("link")} - {sent_at} ({result.get("note")})"
+            header = "\n"
+
+        # Links are long, so carry on in another reply if they won't all fit
+        if len(pages[-1].get("text")) + len(header) + len(line) > 3900:
+            pages.append(_create_media_page())
+            last_number = None
+
+        # Nobody is going to look through more than this
+        if len(pages) > 3:
+            pages.pop()
+            pages[-1]["text"] += f"\n...and {len(found) - count} more."
+
+            if result.get("file"):
+                result.get("file").close()
             break
 
-        file = None
-        name = discord.utils.escape_markdown(entry.get("filename")[:80])
-        file_hash = entry.get("file_hash")
-        size = entry.get("size") or 0
+        page = pages[-1]
+        page["text"] += f"{header if version.get("number") != last_number else ""}{line}\n"
+        page["count"] += 1
+        last_number = version.get("number")
 
-        try:
-            if entry.get("status") == "pending":
-                line = f"**{name}** - still being saved, try again shortly."
-            elif entry.get("status") == "failed":
-                line = f"**{name}** - couldn't be saved: {entry.get("error")}"
-            elif entry.get("status") == "done" and entry.get("file_status") == "uploaded":
-                line = f"[{name}]({await media.create_link(file_hash, 300)}) - {size / 1024 ** 2:.2f} MB"
-            elif entry.get("status") == "done" and entry.get("file_status") == "cached":
-                path = media.get_cached_file(file_hash)
-
-                # It isn't in Backblaze yet, so attach it instead if there's enough room along with the others
-                if path and attached_size + size <= interaction.guild.filesize_limit:
-                    file = discord.File(path, filename=entry.get("filename"))
-                    line = f"**{name}** - attached, as it's still being uploaded."
-                else:
-                    line = f"**{name}** - still being uploaded, try again shortly."
-            else:
-                line = f"**{name}** - purged."
-        except Exception as e:
-            Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to view a saved file (Hash: {file_hash}) but it could not be opened. Check log.", str(e))
-            line = f"**{name}** - couldn't be opened right now."
-
-        # Links are long, so cap the output to stop it overflowing the embed description limit
-        if len(description) + len(line) > 3900:
-            if file:
-                file.close()
-            description += f"\n...and {len(entries) - count} more."
-            break
-
-        if file:
-            files.append(file)
-            attached_size += size
-        description += f"\n{line}"
+        if result.get("file"):
+            page["files"].append(result.get("file"))
+            page["size"] += entry.get("size") or 0
 
     Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) viewed saved media (ID: {reference_id}).")
-    embed = Embeds.info(description)
-    await interaction.followup.send(embed=embed, files=files, ephemeral=True)
+
+    for page in pages:
+        await interaction.followup.send(embed=Embeds.info(page.get("text")), files=page.get("files"), ephemeral=True)
 
 # Button for a page of wrapped, a user ID of 0 is the whole server
 class WrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrapped:(?P<year>\d+):(?P<user_id>\d+):(?P<page>\w+)"):
@@ -629,3 +643,85 @@ async def send_wrapped(interaction: discord.Interaction, year: int, user_id: int
         return
 
     await interaction.edit_original_response(embed=embed, view=create_wrapped_view(year, user_id, page), allowed_mentions=discord.AllowedMentions.none())
+
+# ================
+# INTERNAL HELPERS
+# ================
+
+# Creates an empty reply for listing media in
+def _create_media_page() -> dict:
+    return {
+        "text": f"Links stop working <t:{int(time.time() + 300)}:R>.\n",
+        "count": 0,
+        "files": [],
+        "size": 0
+    }
+
+# Fetch a link to a saved file or why there isn't one, attaching it if it's small enough to go along with what's already attached
+async def _describe_media(interaction: discord.Interaction, entry: dict, attached_size: int) -> dict:
+    name = discord.utils.escape_markdown(entry.get("filename")[:80])
+    file_hash = entry.get("file_hash")
+    size = entry.get("size") or 0
+    link = f"**{name}**"
+    file = None
+
+    try:
+        if entry.get("status") == "pending":
+            note = "still being saved, try again shortly"
+        elif entry.get("status") == "failed":
+            note = f"couldn't be saved: {shorten(entry.get("error") or "unknown error", 200).rstrip(".")}"
+        elif entry.get("status") == "done" and entry.get("file_status") == "uploaded":
+            link = f"[{name}]({await media.create_link(file_hash, 300)})"
+            note = f"{size / 1024 ** 2:.2f} MB"
+        elif entry.get("status") == "done" and entry.get("file_status") == "cached":
+            path = media.get_cached_file(file_hash)
+
+            # It isn't in Backblaze yet, so attach it instead if there's enough room along with the others
+            if path and attached_size + size <= interaction.guild.filesize_limit:
+                file = discord.File(path, filename=entry.get("filename"))
+                note = "attached, as it's still being uploaded"
+            else:
+                note = "still being uploaded, try again shortly"
+        elif "purged" in (entry.get("status"), entry.get("file_status")) or entry.get("status") == "blocked" or entry.get("file_status") == "purging":
+            note = "purged"
+        else:
+            note = "isn't saved any more"
+    except Exception as e:
+        Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to view a saved file (Hash: {file_hash}) but it could not be opened. Check log.", str(e))
+        note = "couldn't be opened right now"
+
+    return {
+        "link": link,
+        "note": note,
+        "file": file
+    }
+
+# Works out which version of a message a file was first in & which edit removed it, going by when it was saved if that can't be told from the message
+def _find_version(entry: dict, versions: list) -> dict:
+    def is_in(version: dict) -> bool:
+        extras = version.get("extras")
+
+        if entry.get("context") in ("attachment", "forward"):
+            return any(attachment.get("id") == entry.get("source_id") for attachment in extras.get("attachments") or [])
+
+        if entry.get("context") == "sticker":
+            return any(sticker.get("id") == entry.get("source_id") for sticker in extras.get("stickers") or [])
+
+        # Leave out the signature at the end, as it changes
+        return (entry.get("url") or "").split("?")[0] in json.dumps(extras.get("embeds") or [], ensure_ascii=False)
+
+    first = next((version for version in versions if is_in(version)), None)
+    removed = None
+
+    if first:
+        later = versions[versions.index(first) + 1:]
+        removed = next((version for version in later if not is_in(version)), None)
+    else:
+        earlier = [version for version in versions if version.get("timestamp") <= entry.get("timestamp")]
+        first = earlier[-1] if earlier else { "number": 0, "timestamp": entry.get("timestamp") }
+
+    return {
+        "number": first.get("number"),
+        "timestamp": first.get("timestamp"),
+        "removed_in": removed.get("number") if removed else None
+    }
