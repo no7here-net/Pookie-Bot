@@ -206,6 +206,48 @@ class Logs(commands.Cog):
 
         await send_media(interaction, "message", message_id)
 
+    @logs_group.command(name="retry", description="Try to save any media that failed before. This also happens each time the bot starts.")
+    @app_commands.describe(message="Link to or ID of a message to only try what's in that one.")
+    async def retry_media(self, interaction: discord.Interaction, message: str = None):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        if not media.is_enabled():
+            embed = Embeds.error("Media isn't being saved, as Backblaze isn't set up.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        message_id = get_message_id(message) if message else None
+
+        if message and not message_id:
+            embed = Embeds.error("That isn't a valid message link or ID.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        event_uuids = await media.retry_failed(message_id)
+
+        if not event_uuids:
+            embed = Embeds.info(f"There's nothing to try again{" in that message" if message_id else ""}.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) is trying to save {len(event_uuids)} file(s) again that failed before.")
+        result = await media.wait_for_retry(event_uuids)
+        failed = result.get("failed")
+        description = f"Saved {result.get("saved")} of {len(event_uuids)} file(s)."
+
+        if result.get("pending"):
+            description += f" {result.get("pending")} are still being tried, and will be logged once they're saved."
+
+        for filename, error in failed[:10]:
+            description += f"\n- **{discord.utils.escape_markdown(filename[:80])}** - {shorten(error or "Unknown error.", 200)}"
+
+        if len(failed) > 10:
+            description += f"\n...and {len(failed) - 10} more that failed."
+
+        embed = Embeds.warning(description) if failed else Embeds.success(description)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
     @logs_group.command(name="purge", description="Permanently remove all saved media from a message & refuse it if it's posted again.")
     @app_commands.describe(message="Link to or ID of the message.", confirm="This can't be undone, and applies to every message the same files were posted in.")
     async def purge(self, interaction: discord.Interaction, message: str, confirm: bool):

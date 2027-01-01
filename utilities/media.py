@@ -122,10 +122,10 @@ async def start(bot: discord.Client):
         Logger.warning("Failed to clean up the media cache. Check log.", str(e))
 
     try:
-        count = await _retry_failed()
+        event_uuids = await retry_failed()
 
-        if count:
-            Logger.info(f"Trying to save {count} file(s) again that failed before.")
+        if event_uuids:
+            Logger.info(f"Trying to save {len(event_uuids)} file(s) again that failed before.")
     except Exception as e:
         Logger.warning("Failed to check for any media to try again. Check log.", str(e))
 
@@ -261,6 +261,46 @@ async def cancel_messages(message_ids: list):
 
     if message_ids:
         await run_query(f"UPDATE media_history SET status = 'failed', error = 'The message was deleted by anti-scam.' WHERE reference_id IN ({", ".join(["%s"] * len(message_ids))}) AND context IN ('attachment', 'forward', 'sticker', 'embed') AND status = 'pending'", tuple(message_ids))
+
+# Gives everything that failed one more try, or only what's in one message, as whatever went wrong could have been fixed since. Returns which ones they are
+async def retry_failed(message_id: int = None) -> list:
+    conditions = "status = 'failed' AND COALESCE(error, '') != 'The message was deleted by anti-scam.'"
+    params = ()
+
+    if message_id:
+        conditions += " AND reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed')"
+        params = (message_id,)
+    else:
+        # These are gone for good, so it's only worth trying if someone asks for that message
+        conditions += " AND COALESCE(error, '') NOT LIKE %s"
+        params = ("Discord no longer has this file%",)
+
+    rows = await fetch_rows(f"SELECT event_uuid FROM media_history WHERE {conditions}", params)
+    event_uuids = [row[0] for row in rows]
+
+    if event_uuids:
+        await run_query(f"UPDATE media_history SET status = 'pending', attempts = 8, next_attempt_at = NULL WHERE status = 'failed' AND event_uuid IN ({", ".join(["%s"] * len(event_uuids))})", tuple(event_uuids))
+        _wake_workers()
+
+    return event_uuids
+
+# Waits up to a minute for files that are being tried again, returning how each of them went
+async def wait_for_retry(event_uuids: list) -> dict:
+    placeholders = ", ".join(["%s"] * len(event_uuids))
+    rows = []
+
+    for _ in range(60):
+        rows = await fetch_rows(f"SELECT original_filename, status, error FROM media_history WHERE event_uuid IN ({placeholders})", tuple(event_uuids))
+
+        if not any(status == "pending" for _, status, _ in rows):
+            break
+        await asyncio.sleep(1)
+
+    return {
+        "saved": sum(status == "done" for _, status, _ in rows),
+        "pending": sum(status == "pending" for _, status, _ in rows),
+        "failed": [(filename, error) for filename, status, error in rows if status == "failed"]
+    }
 
 # =======
 # VIEWING
@@ -610,14 +650,6 @@ async def _download_next(large: bool) -> bool:
         return True
 
     return False
-
-# Gives everything that failed one more try, as whatever went wrong could have been fixed since. Returns how many there are
-async def _retry_failed() -> int:
-    # These are gone for good, so trying again won't help
-    return await run_query("""
-        UPDATE media_history SET status = 'pending', attempts = 8, next_attempt_at = NULL
-        WHERE status = 'failed' AND COALESCE(error, '') != 'The message was deleted by anti-scam.' AND COALESCE(error, '') NOT LIKE 'Discord no longer has this file%%'
-    """)
 
 # Logs that a file which failed before has been saved, and has it scanned if the message is still there
 async def _finish_retry(item: dict):
