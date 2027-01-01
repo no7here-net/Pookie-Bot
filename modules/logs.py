@@ -41,7 +41,7 @@ from utilities.audit import create_moderation_embed, create_server_embed, descri
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import get_message_id, is_admin
-from utilities.interactions import MediaButton, create_media_view, send_media
+from utilities.interactions import MediaButton, RetryButton, create_media_view, create_retry_view, send_media, send_retry
 from utilities.output import Logger
 from utilities.posts import post_log, shorten, start_posting
 from utilities.stats import clear_cache, get_visible_channels
@@ -107,14 +107,14 @@ class Logs(commands.Cog):
         start_posting(self.bot)
 
         # Keeps the buttons on old logs working after a restart
-        self.bot.add_dynamic_items(MediaButton)
+        self.bot.add_dynamic_items(MediaButton, RetryButton)
 
         try:
             self.catch_up_point = await logs.fetch_catch_up_point()
         except Exception as e:
             Logger.warning("Failed to fetch the last logged message. Any sent whilst offline will be missed. Check log.", str(e))
 
-        await media.start(self.bot)
+        await media.start(self.bot, create_retry_view)
 
     async def cog_unload(self):
         self.unsaved_retry.cancel()
@@ -231,22 +231,7 @@ class Logs(commands.Cog):
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
-        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) is trying to save {len(event_uuids)} file(s) again that failed before.")
-        result = await media.wait_for_retry(event_uuids)
-        failed = result.get("failed")
-        description = f"Saved {result.get("saved")} of {len(event_uuids)} file(s)."
-
-        if result.get("pending"):
-            description += f" {result.get("pending")} are still being tried, and will be logged once they're saved."
-
-        for item in failed[:10]:
-            description += f"\n- **{discord.utils.escape_markdown(item.get("filename")[:80])}** from {item.get("source")} - {shorten(item.get("error") or "Unknown error.", 200)}"
-
-        if len(failed) > 10:
-            description += f"\n...and {len(failed) - 10} more that failed."
-
-        embed = Embeds.warning(description) if failed else Embeds.success(description)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await send_retry(interaction, event_uuids)
 
     @logs_group.command(name="purge", description="Permanently remove all saved media from a message & refuse it if it's posted again.")
     @app_commands.describe(message="Link to or ID of the message.", confirm="This can't be undone, and applies to every message the same files were posted in.")

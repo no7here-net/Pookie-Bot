@@ -50,12 +50,16 @@ from utilities.config import config
 from utilities.database import fetch_rows, run_query
 from utilities.logs import get_guild_id, save, save_event, utc_now
 from utilities.output import Logger
+from utilities.posts import post_entry
 
 # Used to fetch messages again once the link to an attachment stops working
 _bot = None
 
 # Everything that can be in a link as it is. Anything else has to be escaped first, such as letters with accents
 _URL_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
+
+# Creates the button for trying a file again, given when starting as that file needs this one first
+_create_retry_view = None
 
 # Shared HTTP session for all downloads
 _http_session = None
@@ -106,14 +110,15 @@ def is_enabled() -> bool:
     return bool(backblaze.get("bucket") and os.environ.get(backblaze.get("key_id") or "") and os.environ.get(backblaze.get("application_key") or ""))
 
 # Starts downloading & uploading anything that's waiting
-async def start(bot: discord.Client):
-    global _bot, _http_session
+async def start(bot: discord.Client, create_retry_view):
+    global _bot, _http_session, _create_retry_view
 
     if not is_enabled():
         Logger.warning("Backblaze is missing from config.json or the environment. Media won't be saved.")
         return
 
     _bot = bot
+    _create_retry_view = create_retry_view
     _http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=30, sock_read=60))
 
     try:
@@ -262,12 +267,15 @@ async def cancel_messages(message_ids: list):
     if message_ids:
         await run_query(f"UPDATE media_history SET status = 'failed', error = 'The message was deleted by anti-scam.' WHERE reference_id IN ({", ".join(["%s"] * len(message_ids))}) AND context IN ('attachment', 'forward', 'sticker', 'embed') AND status = 'pending'", tuple(message_ids))
 
-# Gives everything that failed one more try, or only what's in one message, as whatever went wrong could have been fixed since. Returns which ones they are
-async def retry_failed(message_id: int = None) -> list:
+# Gives everything that failed one more try, or only one file or what's in one message, as whatever went wrong could have been fixed since. Returns which ones they are
+async def retry_failed(message_id: int = None, event_uuid: str = None) -> list:
     conditions = "status = 'failed' AND COALESCE(error, '') != 'The message was deleted by anti-scam.'"
     params = ()
 
-    if message_id:
+    if event_uuid:
+        conditions += " AND event_uuid = %s"
+        params = (event_uuid,)
+    elif message_id:
         conditions += " AND reference_id = %s AND context IN ('attachment', 'forward', 'sticker', 'embed')"
         params = (message_id,)
     else:
@@ -284,6 +292,10 @@ async def retry_failed(message_id: int = None) -> list:
 
     return event_uuids
 
+# Check if a file is being tried right now
+async def is_pending(event_uuid: str) -> bool:
+    return bool(await fetch_rows("SELECT 1 FROM media_history WHERE event_uuid = %s AND status = 'pending'", (event_uuid,)))
+
 # Waits up to a minute for files that are being tried again, returning how each of them went
 async def wait_for_retry(event_uuids: list) -> dict:
     placeholders = ", ".join(["%s"] * len(event_uuids))
@@ -299,6 +311,7 @@ async def wait_for_retry(event_uuids: list) -> dict:
     return {
         "saved": sum(row[1] == "done" for row in rows),
         "pending": sum(row[1] == "pending" for row in rows),
+        "purged": sum(row[1] in ("purged", "blocked") for row in rows),
         "failed": [{
             "filename": filename,
             "error": error,
@@ -704,7 +717,11 @@ async def _handle_failure(item: dict, result: dict):
 
     # It isn't worth a warning if it was cancelled, even if that was before it had been queued. There was already one if this was from trying it again
     if is_updated and message_id not in _cancelled and attempts <= 8:
-        Logger.warning(f"Failed to save \"{item.get("filename")}\" from {_describe_source(item)}. Check log.", error, task=True)
+        text = f"Failed to save \"{item.get("filename")}\" from {_describe_source(item)}. Check log."
+        Logger.warning(text, error, task=True, post=False)
+
+        # Posted from here instead, so it can have a button
+        post_entry("W", text, error, _create_retry_view(event_uuid) if _create_retry_view else None)
 
 # Check if what's at a link never changes. Discord gives each of its own files a new one & so do the GIF sites, but anything could be swapped on other websites
 def _is_permanent(item: dict) -> bool:

@@ -63,7 +63,7 @@ def start_posting(bot: discord.Client):
     # Logger is used from other threads too, but posts can only be queued from the bot's own one
     def listener(label: str, message: str, output: str | None):
         if not loop.is_closed():
-            loop.call_soon_threadsafe(_post_log_entry, label, message, output)
+            loop.call_soon_threadsafe(post_entry, label, message, output)
 
     Logger.set_listener(listener)
 
@@ -119,6 +119,25 @@ def post_log(category: str, embed: discord.Embed, guild_id: int = None, view: di
 # Cuts text down to fit in an embed
 def shorten(text: str, length: int) -> str:
     return text if len(text) <= length else f"{text[:length - 3]}..."
+
+# Posts an entry from Logger, which can have buttons if it's called from somewhere else
+def post_entry(label: str, message: str, output: str | None, view: discord.ui.View = None):
+    message = shorten(discord.utils.escape_markdown(message), 2000)
+
+    # Errors say what went wrong at the end, so keep that part if it's too long
+    if output:
+        message += f"\n```\n{output[-1500:].replace("`", "'")}\n```"
+
+    if label == "E":
+        embed = Embeds.error(message)
+    elif label == "W":
+        embed = Embeds.warning(message)
+    elif label == "S":
+        embed = Embeds.success(message)
+    else:
+        embed = Embeds.info(message)
+
+    post_log("bot", embed, view=view)
 
 # ================
 # INTERNAL HELPERS
@@ -240,22 +259,3 @@ async def _send_separately(channel: discord.abc.Messageable, posts: list, waitin
         # Removed straight away, or it would be sent again if a later one has to be tried again
         if waiting and waiting[0] is post:
             waiting.popleft()
-
-# Posts an entry from Logger
-def _post_log_entry(label: str, message: str, output: str | None):
-    message = shorten(discord.utils.escape_markdown(message), 2000)
-
-    # Errors say what went wrong at the end, so keep that part if it's too long
-    if output:
-        message += f"\n```\n{output[-1500:].replace("`", "'")}\n```"
-
-    if label == "E":
-        embed = Embeds.error(message)
-    elif label == "W":
-        embed = Embeds.warning(message)
-    elif label == "S":
-        embed = Embeds.success(message)
-    else:
-        embed = Embeds.info(message)
-
-    post_log("bot", embed)
