@@ -22,6 +22,7 @@
 # - verification via buttons
 # - auto-ban logic
 
+import re
 import aiomysql
 import discord
 
@@ -284,6 +285,29 @@ async def get_joins_channel(guild: discord.Guild, server_config: dict):
         return await guild.fetch_channel(channel_id)
     except Exception:
         return None
+
+# Changes when someone will be banned on their join message, after they've been given more time
+async def update_countdown(guild: discord.Guild, server_config: dict, message_id: int, deadline: int):
+    channel = await get_joins_channel(guild, server_config)
+
+    if not channel:
+        return
+
+    try:
+        message = await channel.fetch_message(message_id)
+
+        if not message.embeds:
+            return
+
+        # Leave the rest of it how it is, such as when their account was created
+        embed = message.embeds[0]
+        description = re.sub(r"banned <t:\d+:R>", f"banned <t:{deadline}:R>", embed.description or "")
+
+        if description != embed.description:
+            embed.description = description
+            await message.edit(embed=embed)
+    except Exception as e:
+        Logger.warning(f"The countdown on a join message (ID: {message_id}) could not be updated in the joins channel (ID: {channel.id}). Check log.", str(e), task=True)
 
 # Edits a pending join message in place and strips its buttons, so stale buttons never linger
 async def retire_join_message(guild: discord.Guild, server_config: dict, message_id: int, embed: discord.Embed, task: bool = False) -> bool:
