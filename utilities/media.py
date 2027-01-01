@@ -26,6 +26,7 @@ import aiohttp
 import aiomysql
 import discord
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import os
@@ -36,7 +37,7 @@ import time
 import uuid
 import yarl
 
-from collections import deque
+from collections import Counter, deque
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
@@ -60,6 +61,9 @@ _URL_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
 
 # Creates the button for trying a file again, given when starting as that file needs this one first
 _create_retry_view = None
+
+# How many things are using each file in the cache
+_in_use = Counter()
 
 # Shared HTTP session for all downloads
 _http_session = None
@@ -413,8 +417,25 @@ async def fetch_file(file_hash: str) -> dict:
         "path": path
     }
 
+# Stops a file from being removed from the cache whilst it's being used
+@contextlib.contextmanager
+def keep_in_cache(file_hash: str):
+    _in_use[file_hash] += 1
+
+    try:
+        yield
+    finally:
+        _in_use[file_hash] -= 1
+
+        if not _in_use[file_hash]:
+            del _in_use[file_hash]
+
 # Removes a file from the cache once it's in Backblaze & nothing is waiting to scan it
 async def release_file(file_hash: str):
+    # Whatever is using it will do this once it's done
+    if _in_use[file_hash]:
+        return
+
     if await fetch_rows("SELECT 1 FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,)):
         return
 
@@ -616,16 +637,20 @@ async def _run_worker(work, large: bool, event: asyncio.Event):
 
 # Downloads the next file in the queue starting with anything that has to be scanned, returning whether there was one
 async def _download_next(large: bool) -> bool:
+    # If the same GIF was sent a lot, wait for the first one so it doesn't have to be downloaded again. Everything else can carry on
+    in_progress = list(_in_progress)
+    skipped = f"AND source_key NOT IN ({", ".join(["%s"] * len(in_progress))})" if in_progress else ""
+
     rows = await fetch_rows(f"""
         SELECT event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, source_url, original_filename, size, content_type, attempts
         FROM media_history
-        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s
+        WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= %s) AND COALESCE(size, 0) {">" if large else "<="} %s {skipped}
         ORDER BY scan_status = 'pending' DESC, timestamp
         LIMIT 20
-    """, (utc_now(), _get_large_size(),))
+    """, (utc_now(), _get_large_size(), *in_progress,))
 
     for event_uuid, context, reference_id, guild_id, channel_id, source_key, source_id, url, filename, size, content_type, attempts in rows:
-        # If the same GIF was sent twice, wait for the first one so it doesn't have to be downloaded again
+        # Another worker could have started on it since
         if source_key in _in_progress:
             continue
 

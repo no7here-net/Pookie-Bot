@@ -154,7 +154,7 @@ async def check_rcon(task: bool = False) -> dict:
         server_names.append(name)
 
         # Queue a background task using internal rcon function
-        rcon_tasks.append(asyncio.to_thread(_sync_check_rcon, info.get("address"), info.get("rcon_port"), os.environ.get(env_key), command=info.get("health_command"), timeout=info.get("health_timeout", 5), task=task))
+        rcon_tasks.append(asyncio.to_thread(_sync_check_rcon, info.get("address"), info.get("rcon_port"), os.environ.get(env_key), command=info.get("health_command"), timeout=info.get("health_timeout") or 5, task=task))
 
     # Run RCON connections simultaneously
     results = await asyncio.gather(*rcon_tasks)

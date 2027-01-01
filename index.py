@@ -138,7 +138,7 @@ class PookieBot(commands.Bot):
             return
         if ctx.command is None:
             return
-        Logger.error(f"\"{ctx.author.name}\" (ID: {ctx.author.id}) triggered an unexpected error in the command \"{ctx.command}\". Check log.", str(error))
+        Logger.error(f"\"{ctx.author.name}\" (ID: {ctx.author.id}) triggered an unexpected error in the command \"{ctx.command}\". Check log.", "".join(traceback.format_exception(error)))
 
     # Shared responder for command errors
     async def _send_error_embed(self, interaction: discord.Interaction, description: str):
@@ -194,7 +194,7 @@ class PookieBot(commands.Bot):
 
         # Handle generic error messages
         else:
-            Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error in the command \"{cmd_name}\". Check log.", str(error))
+            Logger.error(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) triggered an unexpected error in the command \"{cmd_name}\". Check log.", "".join(traceback.format_exception(error)))
             await self._send_error_embed(interaction, "An unexpected error occurred.")
 
     # Log the first connection, as this can run several times
