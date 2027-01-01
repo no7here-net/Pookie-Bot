@@ -263,7 +263,7 @@ async def _is_scam(file_hash: str, text: str | None) -> bool:
     # It might have had to be downloaded again
     await media.release_file(file_hash)
 
-    return result.get("is_scam") if result else has_scam_text
+    return result.get("is_scam") if result and result.get("success") else has_scam_text
 
 # Fetch how close an image is to the nearest one that was forgotten, or None if it doesn't match any
 def _find_forgotten(file_hash: str, phash: int | None, dhash: int | None) -> int | None:

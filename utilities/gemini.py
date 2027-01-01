@@ -49,7 +49,7 @@ def check_key():
     if ai.get("enabled") and not _fetch_key():
         Logger.warning("Failed to fetch the Gemini key from config.json / environment variables. Images will only be compared to known scams.")
 
-# Checks all of the images in a message, returning None if Gemini couldn't be used
+# Checks all of the images in a message, returning None if Gemini couldn't be used. It can also refuse to look at them
 async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
     global _failure_logged
 
@@ -65,7 +65,7 @@ async def check_images(file_hashes: list, has_scam_text: bool) -> dict | None:
             "error": str(e) or type(e).__name__
         }
 
-    if not result.get("success"):
+    if not result.get("success") and not result.get("is_refused"):
         # Only log the first time, as an outage would log every image
         if not _failure_logged:
             _failure_logged = True
@@ -292,13 +292,23 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.post(f"{ai.get("url")}/{path}", json=body, headers={"x-goog-api-key": _fetch_key()}) as response:
+                    text = await response.text()
+
+                    # There's no point trying again, as it would only say the same thing
+                    if _is_refused(text):
+                        return {
+                            "success": False,
+                            "is_refused": True,
+                            "error": f"Gemini refused to look at the images (Status: {response.status}). {text[:500]}"
+                        }
+
                     if response.status == 200:
                         return {
                             "success": True,
-                            "reply": await response.json()
+                            "reply": json.loads(text)
                         }
 
-                    error = f"Gemini's response was not \"OK\" (Status: {response.status}). {(await response.text())[:500]}"
+                    error = f"Gemini's response was not \"OK\" (Status: {response.status}). {text[:500]}"
 
                     # Trying again only helps if Gemini is busy or having problems
                     if response.status != 429 and response.status < 500:
@@ -310,6 +320,28 @@ async def _send_request(path: str, timeout_seconds: int, body: dict) -> dict:
         "success": False,
         "error": error
     }
+
+# Check if Gemini replied but wouldn't look at the images, which each model says in a different way
+def _is_refused(text: str) -> bool:
+    try:
+        reply = json.loads(text)
+    except ValueError:
+        return False
+
+    if not isinstance(reply, dict):
+        return False
+
+    feedback = reply.get("prompt_feedback") or reply.get("promptFeedback") or {}
+
+    # The thinking model can also refuse once it has already started
+    reasons = [candidate.get("finishReason") for candidate in reply.get("candidates") or []]
+    reasons += [feedback.get("block_reason"), feedback.get("blockReason")]
+
+    # Anything wrong with the request itself has a number here instead
+    if isinstance(reply.get("error"), dict):
+        reasons.append(reply.get("error").get("code"))
+
+    return any(str(reason).lower() in ("safety", "image_safety", "prohibited_content", "blocklist", "content_blocked", "other") for reason in reasons)
 
 # Loads images from the cache & converts them to what Gemini accepts
 async def _load_images(file_hashes: list) -> dict:
