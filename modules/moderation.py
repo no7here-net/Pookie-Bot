@@ -28,7 +28,7 @@ import discord
 
 from typing import Literal
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utilities.antiscam import check_edit, check_message, forget_recent, quarantine_by_hand, respond, review_message, start, stop
 from utilities.embeds import Embeds
@@ -38,7 +38,7 @@ from utilities.helpers import fetch_username, get_message_id, is_admin, is_serve
 from utilities.interactions import DeleteView, OfflineButton, ReportButton, ReviewButton, VerificationView
 from utilities.invites import get_joins_channel, register_pending
 from utilities.logs import fetch_original, fetch_sent_messages, get_guild_id, get_message_data, is_log_channel
-from utilities.quarantine import quarantine_list, release_user
+from utilities.quarantine import quarantine_list, release_user, save_quarantined
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.stats import get_timezone
 from utilities.reports import ask_report
@@ -63,9 +63,24 @@ class Moderation(commands.Cog):
         # Keeps the buttons on old reports working after a restart
         self.bot.add_dynamic_items(ReportButton, ReviewButton, OfflineButton)
         await start(self.bot)
+        self.quarantine_saver.start()
 
     async def cog_unload(self):
+        self.quarantine_saver.cancel()
         await stop()
+
+    # Run every 30 seconds to save anyone who was quarantined whilst the database was down
+    @tasks.loop(seconds=30)
+    async def quarantine_saver(self):
+        try:
+            await save_quarantined(self.bot)
+        except Exception as e:
+            Logger.error("An unexpected error occurred whilst saving who is quarantined. It will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @quarantine_saver.before_loop
+    async def before_quarantine_saver(self):
+        await self.bot.wait_until_ready()
 
     @app_commands.command(name="echo", description="Echoes a message as Pookie Bot.")
     @app_commands.describe(message="What message you want Pookie Bot to send.", channel="Which channel you want Pookie Bot to send it in.", enable_embed="Whether you want Pookie Bot to place it in an embed.")

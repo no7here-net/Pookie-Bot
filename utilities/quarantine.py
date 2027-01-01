@@ -20,26 +20,29 @@
 # - Quarantining & releasing
 # - Listing everyone who is quarantined
 
+import asyncio
 import datetime
 import json
-import os
+import time
 import discord
 
 from utilities.config import config, get_guild_config
-from utilities.database import clear_verification_state, fetch_rows, log_action, run_query
+from utilities.database import clear_verification_state, fetch_rows, fetch_unsaved, is_released, list_unsaved, log_action, run_query, set_unsaved
 from utilities.embeds import Embeds
 from utilities.invites import fetch_join_state, retire_join_message, verify_member
 from utilities.output import Logger
 from utilities.scams import forget_images, forget_message
 
-# What was taken away from people who couldn't be saved to the database, kept in a local file so that restarting doesn't lose it
-_unsaved = None
+# Only one change to who's saved as quarantined at a time, or someone could be saved & released in the wrong order
+_save_lock = asyncio.Lock()
+
+# Who couldn't be saved for some other reason than the database being down, so it's only logged once
+_failed_saves = set()
 
 # Locks an account out of the server until it's released, returning anything that couldn't be done & whether they weren't already quarantined
 async def quarantine_user(guild: discord.Guild, user_id: int, username: str, added_by_id: int, reason: str) -> dict:
     member = guild.get_member(user_id)
     failed = []
-    is_new = True
     message_id = None
     is_saved = False
 
@@ -50,36 +53,29 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
     own_role = _get_own_role(member) if member else None
     permissions = own_role.permissions.value if own_role else None
 
-    # These are already gone if the database was down the last time. Having the verified role means that someone has given them back by hand since
-    unsaved = _get_unsaved(guild.id, user_id)
+    # These are already gone if the database was down the last time. A bot's permissions aren't given back along with its roles, so those always count
+    unsaved = fetch_unsaved(guild.id, user_id)
+    permissions = permissions or unsaved.get("permissions")
 
-    if member and _get_verified_role(guild) in member.roles:
+    if _is_released_by_hand(guild, member, unsaved):
         unsaved = {}
 
     role_ids = {role.id for role in roles} | set(unsaved.get("roles") or [])
-    permissions = unsaved.get("permissions") or permissions
+    is_new = not unsaved
+
+    # They would still have the verified role if it's above the bot's own, so having it later doesn't mean anything
+    verified_role = _get_verified_role(guild)
+    keeps_verified = bool(member) and verified_role in member.roles and verified_role not in roles
 
     # Every step is tried even if the one before it failed, starting with whatever stops them the fastest
     is_timed_out = await _time_out(member, reason) if member else True
 
     try:
-        rows = await fetch_rows("SELECT roles, permissions FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
-        is_new = not rows
-
-        # They could've been given more since they were first quarantined, so keep both
-        role_ids |= set(json.loads(rows[0][0] or "[]") if rows else [])
-
-        # They've already been taken away if they were saved before, so keep what they were to begin with
-        if rows and rows[0][1]:
-            permissions = rows[0][1]
-
         # Saved before they're removed, or there would be no way of knowing what to give back
-        await run_query("""
-            INSERT INTO quarantine (user_id, guild_id, added_by_id, reason, roles, permissions)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE roles = VALUES(roles), permissions = VALUES(permissions)
-        """, (user_id, guild.id, added_by_id, reason, json.dumps(sorted(role_ids)), permissions,))
-        _set_unsaved(guild.id, user_id, None)
+        async with _save_lock:
+            is_new = await _save(guild.id, user_id, added_by_id, reason, role_ids, permissions, unsaved.get("quarantined_at")) and is_new
+            set_unsaved(guild.id, user_id, None)
+
         is_saved = True
         await log_action(guild.id, user_id, added_by_id, "quarantine", reason)
 
@@ -90,17 +86,21 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
         # The gatekeeper ignores anyone who is quarantined, so stop it from verifying or banning them
         await clear_verification_state(guild.id, user_id)
     except Exception as e:
-        failed.append("save it to the database")
-
-        # Nothing has to be kept if only something after it failed
-        if not is_saved:
-            _set_unsaved(guild.id, user_id, {
+        # They're quarantined either way, so this only needs to be tried again if that's what failed
+        if is_saved:
+            failed.append("stop waiting for them to be verified")
+            Logger.error(f"\"{username}\" (ID: {user_id}) was quarantined, but something went wrong whilst saving the rest. They could still be waiting to be verified. Check log.", str(e))
+        else:
+            failed.append("save it to the database")
+            set_unsaved(guild.id, user_id, {
                 "roles": sorted(role_ids),
                 "permissions": permissions,
+                "added_by_id": added_by_id,
+                "reason": reason,
+                "locked_at": None,
                 "quarantined_at": unsaved.get("quarantined_at") or int(discord.utils.utcnow().timestamp())
             })
-
-        Logger.error(f"\"{username}\" (ID: {user_id}) could not be saved as quarantined, so they could be verified again. Quarantine or release them again once the database is back (Role IDs: {", ".join(str(role_id) for role_id in sorted(role_ids)) or "none"}). Check log.", str(e))
+            Logger.error(f"\"{username}\" (ID: {user_id}) could not be saved to the database as quarantined. They're still treated as if they are, and it will be tried again (Role IDs: {", ".join(str(role_id) for role_id in sorted(role_ids)) or "none"}). Check log.", str(e))
 
     if roles:
         try:
@@ -109,6 +109,12 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
         except Exception as e:
             failed.append("remove their roles")
             Logger.warning(f"\"{username}\" (ID: {user_id}) could not have their roles removed whilst being quarantined. Check log.", str(e))
+
+    # If they have the verified role after this, someone must have let them back in by hand
+    waiting = fetch_unsaved(guild.id, user_id)
+
+    if waiting and "remove their roles" not in failed and not keeps_verified:
+        set_unsaved(guild.id, user_id, {**waiting, "locked_at": int(time.time())})
 
     if own_role and own_role.permissions.value:
         try:
@@ -136,8 +142,67 @@ async def quarantine_user(guild: discord.Guild, user_id: int, username: str, add
         "is_new": is_new
     }
 
+# Saves anyone who was quarantined whilst the database was down, or forgets them if they've been let back in by hand since
+async def save_quarantined(bot: discord.Client):
+    # This works even if the database is still down, so it can't wait for everyone to be saved
+    await _release_by_hand(bot)
+
+    for guild_id, user_id in list_unsaved():
+        guild = bot.get_guild(guild_id)
+
+        if not guild or guild.unavailable:
+            continue
+
+        async with _save_lock:
+            unsaved = fetch_unsaved(guild_id, user_id)
+
+            # They were released whilst waiting, but could have already been quarantined before the database went down
+            if not unsaved:
+                if is_released(guild_id, user_id):
+                    await _finish_release(guild_id, user_id)
+                continue
+
+            # They could have just been let back in by hand, which can't be told for sure yet. They're still treated as quarantined until then
+            member = guild.get_member(user_id)
+
+            if member and unsaved.get("locked_at") and _get_verified_role(guild) in member.roles:
+                continue
+
+            added_by_id = unsaved.get("added_by_id") or guild.me.id
+            reason = unsaved.get("reason") or "Quarantined whilst the database was down."
+
+            try:
+                await _save(guild_id, user_id, added_by_id, reason, set(unsaved.get("roles") or []), unsaved.get("permissions"), unsaved.get("quarantined_at"))
+            except Exception as e:
+                # If it's still down, that has already been logged
+                try:
+                    await fetch_rows("SELECT 1")
+                except Exception:
+                    return
+
+                # There's something wrong with just this one, so it shouldn't hold up anyone else
+                if (guild_id, user_id) not in _failed_saves:
+                    _failed_saves.add((guild_id, user_id))
+                    Logger.error(f"A user (ID: {user_id}) who was quarantined whilst the database was down still can't be saved. They're still treated as quarantined, and it will be tried again. Check log.", str(e), task=True)
+                continue
+
+            set_unsaved(guild_id, user_id, None)
+            await log_action(guild_id, user_id, added_by_id, "quarantine", reason)
+
+        Logger.info(f"A user (ID: {user_id}) who was quarantined whilst the database was down has now been saved.", task=True)
+
+        # Their join message would otherwise still have buttons on it
+        try:
+            join_state = await fetch_join_state(guild_id, user_id)
+            await clear_verification_state(guild_id, user_id)
+            await retire_join_message(guild, get_guild_config(guild_id), join_state.get("pending_message_id"), Embeds.info(f"<@{user_id}> was quarantined."), task=True)
+        except Exception as e:
+            Logger.warning(f"Failed to stop waiting for a quarantined user (ID: {user_id}) to be verified. Check log.", str(e), task=True)
+
 # Lets an account back into the server, which includes giving back every role that quarantining took away. Says if they still have to be verified, as they weren't before
 async def release_user(guild: discord.Guild, user_id: int, username: str, released_by_id: int, is_mistake: bool = False) -> dict:
+    await _save_lock.acquire()
+
     try:
         rows = await fetch_rows("SELECT roles, UNIX_TIMESTAMP(timestamp), permissions FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild.id,))
         role_ids = json.loads(rows[0][0] or "[]") if rows else []
@@ -148,14 +213,15 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         is_known = not rows or rows[0][0] is not None
 
         # Some or all of it could be in the local file instead, if the database was down at the time
-        unsaved = _get_unsaved(guild.id, user_id)
+        unsaved = fetch_unsaved(guild.id, user_id)
         quarantined_at = quarantined_at or unsaved.get("quarantined_at")
         member = guild.get_member(user_id)
 
-        # Having the verified role means that someone has given them back by hand since, so only what's in the database still counts
-        if unsaved and not (member and _get_verified_role(guild) in member.roles):
+        permissions = permissions or unsaved.get("permissions")
+
+        # Anyone who was let back in by hand already has the roles they should, so only what's in the database still counts
+        if unsaved and not _is_released_by_hand(guild, member, unsaved):
             role_ids = sorted({*role_ids, *unsaved.get("roles")})
-            permissions = permissions or unsaved.get("permissions")
 
         quarantined_at = datetime.datetime.fromtimestamp(quarantined_at, datetime.UTC).replace(tzinfo=None) if quarantined_at else None
 
@@ -167,6 +233,8 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
                 "success": False,
                 "error": "This user is not quarantined."
             }
+
+        set_unsaved(guild.id, user_id, None)
     except Exception as e:
         Logger.error(f"\"{username}\" (ID: {user_id}) could not be released from quarantine due to database failure. Check log.", str(e))
 
@@ -174,8 +242,9 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
             "success": False,
             "error": "Unknown error occurred whilst interacting with the database."
         }
+    finally:
+        _save_lock.release()
 
-    _set_unsaved(guild.id, user_id, None)
     await log_action(guild.id, user_id, released_by_id, "unquarantine", "Quarantined by mistake." if is_mistake else "Released from quarantine.")
 
     failed = []
@@ -254,44 +323,67 @@ async def quarantine_list(guild_id: int) -> dict:
 # INTERNAL HELPERS
 # ================
 
-# Fetch what was taken away from someone who couldn't be saved to the database
-def _get_unsaved(guild_id: int, user_id: int) -> dict:
-    global _unsaved
+# Saves someone as quarantined along with what was taken away from them, returning whether they weren't already. Leaves the caller to handle failures
+async def _save(guild_id: int, user_id: int, added_by_id: int, reason: str, role_ids: set, permissions: int | None, quarantined_at: int | None) -> bool:
+    rows = await fetch_rows("SELECT roles, permissions FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild_id,))
 
-    if _unsaved is None:
-        _unsaved = {}
+    # They could've been given more since they were first quarantined, so keep both
+    role_ids |= set(json.loads(rows[0][0] or "[]") if rows else [])
 
-        try:
-            if os.path.exists("logs/unsaved_roles.json"):
-                with open("logs/unsaved_roles.json", encoding="utf-8") as f:
-                    _unsaved = json.load(f)
-        except Exception as e:
-            Logger.warning("Failed to read which roles are waiting to be saved, so they might have to be given back by hand. Check log.", str(e))
+    # They've already been taken away if they were saved before, so keep what they were to begin with
+    if rows and rows[0][1]:
+        permissions = rows[0][1]
 
-    return _unsaved.get(f"{guild_id}-{user_id}") or {}
+    await run_query("""
+        INSERT INTO quarantine (user_id, guild_id, added_by_id, reason, roles, permissions, timestamp)
+        VALUES (%s, %s, %s, %s, %s, %s, COALESCE(FROM_UNIXTIME(%s), CURRENT_TIMESTAMP))
+        ON DUPLICATE KEY UPDATE roles = VALUES(roles), permissions = VALUES(permissions)
+    """, (user_id, guild_id, added_by_id, reason, json.dumps(sorted(role_ids)), permissions, quarantined_at,))
 
-# Remembers what was taken away from someone, or forgets it if there's nothing to remember
-def _set_unsaved(guild_id: int, user_id: int, unsaved: dict | None):
-    # Nothing to forget, which is nearly always the case
-    if not unsaved and not _get_unsaved(guild_id, user_id):
+    return not rows
+
+# Removes someone who was released whilst the database was down from it, or leaves them for next time if it still is
+async def _finish_release(guild_id: int, user_id: int):
+    try:
+        await run_query("DELETE FROM quarantine WHERE user_id = %s AND guild_id = %s", (user_id, guild_id,))
+    except Exception:
         return
 
-    if unsaved:
-        _get_unsaved(guild_id, user_id)
-        _unsaved[f"{guild_id}-{user_id}"] = unsaved
-    else:
-        _unsaved.pop(f"{guild_id}-{user_id}")
+    set_unsaved(guild_id, user_id, None)
 
-    try:
-        # Use a different name until it has finished, so half a file is never used
-        with open("logs/unsaved_roles.json.tmp", "w", encoding="utf-8") as f:
-            json.dump(_unsaved, f)
-            f.flush()
-            os.fsync(f.fileno())
+# Releases anyone who has been given the verified role since they couldn't be saved
+async def _release_by_hand(bot: discord.Client):
+    for guild_id, user_id in list_unsaved():
+        guild = bot.get_guild(guild_id)
 
-        os.replace("logs/unsaved_roles.json.tmp", "logs/unsaved_roles.json")
-    except Exception as e:
-        Logger.warning("Failed to update which roles are waiting to be saved, so they won't be right after restarting. Check log.", str(e))
+        if not guild or guild.unavailable:
+            continue
+
+        async with _save_lock:
+            unsaved = fetch_unsaved(guild_id, user_id)
+            member = guild.get_member(user_id)
+
+            if not _is_released_by_hand(guild, member, unsaved):
+                continue
+
+            if unsaved.get("permissions"):
+                await _restore_permissions(member, unsaved.get("permissions"))
+
+            # They could have already been quarantined before the database went down. Quarantining them again replaces this, so it can't undo that
+            set_unsaved(guild_id, user_id, {"is_released": True})
+            await _finish_release(guild_id, user_id)
+            Logger.info(f"\"{member.name}\" (ID: {user_id}) was verified by hand whilst the database was down, so they're no longer quarantined.", task=True)
+
+# Check if someone who couldn't be saved has been given the verified role since, as nobody can be released properly whilst the database is down
+def _is_released_by_hand(guild: discord.Guild, member: discord.Member | None, unsaved: dict) -> bool:
+    # Older versions didn't save when it was, and it's empty if their roles couldn't be taken away
+    locked_at = unsaved.get("locked_at", 0)
+
+    # Discord can take a moment to say that the role is gone, which would look the same as having it back
+    if not member or not unsaved or locked_at is None or time.time() - locked_at < 60:
+        return False
+
+    return _get_verified_role(guild) in member.roles
 
 # Times someone out, returning whether it worked
 async def _time_out(member: discord.Member, reason: str) -> bool:

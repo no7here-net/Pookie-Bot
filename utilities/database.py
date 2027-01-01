@@ -29,6 +29,7 @@
 # Event log tables store every timestamp as UTC in DATETIME columns, so nothing is lost or repeated when the clocks change
 
 import aiomysql
+import json
 import warnings
 import uuid
 import os
@@ -39,6 +40,9 @@ from utilities.output import Logger
 
 # Global connection pool so other modules can access it
 conn_pool = None
+
+# Who was quarantined whilst the database was down & what was taken away from them, kept in a local file so that restarting doesn't lose it
+_unsaved = None
 
 # Connects to the database, creating it & any missing tables
 async def init_db():
@@ -544,8 +548,64 @@ async def run_query(query: str, params: tuple = ()) -> int:
             await cur.execute(query, params)
             return cur.rowcount
 
+# Fetch what was taken away from someone who couldn't be saved as quarantined
+def fetch_unsaved(guild_id: int, user_id: int) -> dict:
+    return {} if is_released(guild_id, user_id) else _load_unsaved().get(f"{guild_id}-{user_id}") or {}
+
+# Check if someone was released whilst the database was down, so it could still say that they're quarantined
+def is_released(guild_id: int, user_id: int) -> bool:
+    return bool((_load_unsaved().get(f"{guild_id}-{user_id}") or {}).get("is_released"))
+
+# Fetch the guild & user ID of everyone who couldn't be saved as quarantined or released
+def list_unsaved() -> list:
+    return [tuple(map(int, key.split("-"))) for key in _load_unsaved()]
+
+# Remembers what was taken away from someone, or forgets it if there's nothing to remember
+def set_unsaved(guild_id: int, user_id: int, details: dict | None):
+    unsaved = _load_unsaved()
+    key = f"{guild_id}-{user_id}"
+
+    if details:
+        unsaved[key] = details
+    elif not unsaved.pop(key, None):
+        # Nothing to forget, which is nearly always the case
+        return
+
+    try:
+        # Use a different name until it has finished, so half a file is never used
+        with open("logs/unsaved_roles.json.tmp", "w", encoding="utf-8") as f:
+            json.dump(unsaved, f)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace("logs/unsaved_roles.json.tmp", "logs/unsaved_roles.json")
+    except Exception as e:
+        Logger.warning("Failed to update who is waiting to be saved as quarantined, so it won't be right after restarting. Check log.", str(e))
+
+# Reads the local file the first time it's needed
+def _load_unsaved() -> dict:
+    global _unsaved
+
+    if _unsaved is None:
+        _unsaved = {}
+
+        try:
+            if os.path.exists("logs/unsaved_roles.json"):
+                with open("logs/unsaved_roles.json", encoding="utf-8") as f:
+                    _unsaved = json.load(f)
+        except Exception as e:
+            Logger.warning("Failed to read who is waiting to be saved as quarantined, so their roles might have to be given back by hand. Check log.", str(e))
+
+    return _unsaved
+
 # Check if a user is currently quarantined
 async def is_quarantined(guild_id: int, user_id: int) -> bool | None:
+    # The database was down when it happened, so it doesn't know yet
+    if fetch_unsaved(guild_id, user_id):
+        return True
+    if is_released(guild_id, user_id):
+        return False
+
     try:
         async with conn_pool.acquire() as conn:
             async with conn.cursor() as cur:
