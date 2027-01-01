@@ -735,9 +735,9 @@ def _is_triggered(message: discord.Message) -> bool:
     # Anything else could be an answer to what someone has just said in the same channel
     return any(other.channel.id == message.channel.id and not other.author.bot and 0 <= (message.created_at - other.created_at).total_seconds() <= 10 for other in _recent)
 
-# Removes links to GIFs, including ones from Discord's GIF picker
+# Removes links to GIFs, including ones from Discord's GIF picker. It has to be a file, as websites can end in ".gift"
 def _remove_gifs(content: str) -> str:
-    return re.sub(r"https?://(\w+\.)?(tenor|giphy|klipy)\.com/\S+|https?://\S+\.gif\S*", "", content)
+    return re.sub(r"https?://(\w+\.)?(tenor|giphy|klipy)\.com/\S+|https?://[^\s/]+/\S+\.gifv?\b\S*", "", content)
 
 # Check if a message has a GIF in it
 def _has_gif(content: str) -> bool:
