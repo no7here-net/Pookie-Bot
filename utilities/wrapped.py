@@ -45,7 +45,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
         person = users.get(user_id)
 
         # Nothing to show if they haven't done anything
-        if not person or not (person.get("messages") or person.get("words") or person.get("voice") or person.get("reactions") or person.get("commands")):
+        if not person or not _has_stats(person):
             return None
 
         embed = Embeds.info(f"**<@{user_id}>'s {year} Wrapped - {page.capitalize()}**")
@@ -67,7 +67,7 @@ async def build_page(client: discord.Client, guild: discord.Guild, year: int, us
 
     # Server pages
     else:
-        if not (server.get("messages") or server.get("words") or server.get("voice") or server.get("reactions") or server.get("commands")):
+        if not _has_stats(server):
             return None
 
         embed = Embeds.info(f"**{discord.utils.escape_markdown(guild.name)}'s {year} Wrapped - {page.capitalize()}**")
@@ -121,11 +121,11 @@ def _add_overview(embed: discord.Embed, client: discord.Client, guild: discord.G
             f"Longest call: **{format_duration(person.get("longest_call"))}**"
         ])
 
-    if person.get("reactions") or person.get("reacted_by"):
+    if person.get("reactions") or person.get("reactions_received"):
         lines = [f"**{person.get("reactions"):,}** given"]
 
-        if person.get("reacted_by"):
-            lines.append(f"**{person.get("reacted_by").total():,}** received")
+        if person.get("reactions_received"):
+            lines.append(f"**{person.get("reactions_received"):,}** received")
         if person.get("top_message"):
             lines.append(f"[Most reacted message]({_get_link(guild, person.get("top_message"))}) (**{person.get("top_message").get("reactions"):,}**)")
         _add_field(embed, "Reactions", lines)
@@ -287,9 +287,9 @@ def _add_leaderboards(embed: discord.Embed, users: dict, server: dict):
 def _add_awards(embed: discord.Embed, users: dict):
     _add_award(embed, "Most deleted messages", {user_id: person.get("deleted") for user_id, person in users.items()}, "of their own")
     _add_award(embed, "Most edits", {user_id: person.get("edited") for user_id, person in users.items()}, "edits")
-    _add_award(embed, "Most replies", {user_id: person.get("replied_to").total() for user_id, person in users.items()}, "replies")
+    _add_award(embed, "Most replies", {user_id: person.get("replies") for user_id, person in users.items()}, "replies")
     _add_award(embed, "Most reactions given", {user_id: person.get("reactions") for user_id, person in users.items()}, "reactions")
-    _add_award(embed, "Most reactions received", {user_id: person.get("reacted_by").total() for user_id, person in users.items()}, "reactions")
+    _add_award(embed, "Most reactions received", {user_id: person.get("reactions_received") for user_id, person in users.items()}, "reactions")
     _add_award(embed, "Most times muted", {user_id: person.get("voice_actions")["self_mute"] for user_id, person in users.items()}, "times")
     _add_award(embed, "Most streams", {user_id: person.get("voice_actions")["stream_start"] for user_id, person in users.items()}, "streams")
     _add_award(embed, "Most profile changes", {user_id: person.get("profile_changes").total() for user_id, person in users.items()}, "changes")
@@ -307,6 +307,10 @@ def _add_awards(embed: discord.Embed, users: dict):
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Check if there's anything to show. The names of emojis are only used for showing other stats
+def _has_stats(stats: dict) -> bool:
+    return any(value for name, value in stats.items() if name != "emoji_names")
 
 # Adds a field, unless there is nothing to put in it
 def _add_field(embed: discord.Embed, name: str, lines: list):

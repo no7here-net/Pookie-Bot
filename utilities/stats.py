@@ -390,7 +390,7 @@ def _remove_excluded(stats: dict):
 
     # Anything that isn't in the config is included
     if not include.get("messages", True):
-        keys += ["messages", "days", "weekdays", "hours", "months", "longest_message", "first_message"]
+        keys += ["messages", "days", "weekdays", "hours", "months", "longest_message", "first_message", "replies"]
     if not include.get("channels", True):
         keys += ["channels"]
     if not include.get("words", True):
@@ -404,7 +404,7 @@ def _remove_excluded(stats: dict):
     if not include.get("people", True):
         keys += ["replied_to", "replied_by", "reply_pairs", "reacted_to", "reacted_by", "voice_with", "voice_pairs"]
     if not include.get("reactions", True):
-        keys += ["reactions", "reacted_to", "reacted_by", "top_message"]
+        keys += ["reactions", "reactions_received", "reacted_to", "reacted_by", "top_message"]
     if not include.get("voice", True):
         keys += ["voice", "voice_channels", "voice_with", "voice_pairs", "voice_actions", "longest_call"]
     if not include.get("commands", True):
@@ -456,9 +456,11 @@ def _create_stats() -> dict:
         "top_message": None,
 
         # Replies & reactions
+        "replies": 0,
         "replied_to": Counter(),
         "replied_by": Counter(),
         "reactions": 0,
+        "reactions_received": 0,
         "reacted_to": Counter(),
         "reacted_by": Counter(),
 
@@ -506,6 +508,7 @@ def _count_messages(rows: tuple, server: dict, users: dict, visible: set, hidden
                 stats["channels"][channel_id] += 1
 
         if replied_to_id and replied_to_id != user_id:
+            users[user_id]["replies"] += 1
             users[user_id]["replied_to"][replied_to_id] += 1
             users[replied_to_id]["replied_by"][user_id] += 1
             server["reply_pairs"][tuple(sorted((user_id, replied_to_id)))] += 1
@@ -598,6 +601,7 @@ def _count_reactions(rows: tuple, server: dict, users: dict, visible: set, hidde
 
         users[user_id]["reacted_to"][author_id] += 1
         users[author_id]["reacted_by"][user_id] += 1
+        users[author_id]["reactions_received"] += 1
 
         # This is shown as a link too
         if not is_deleted and channel_id in visible:
