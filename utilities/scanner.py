@@ -50,12 +50,19 @@ _error_task = None
 # Whether images can be scanned
 _enabled = False
 
+# Whether it couldn't be started, as it also isn't enabled before that has been tried
+_has_failed = False
+
 # Paths to the models for reading text, empty if they couldn't be downloaded
 _models = []
 
 # Check if images can be scanned, or will be once it's built
 def is_enabled() -> bool:
     return _enabled
+
+# Check if the scanner tried to start but couldn't
+def has_failed() -> bool:
+    return _has_failed
 
 # Check if the scanner can read text too
 def can_read() -> bool:
@@ -67,7 +74,7 @@ def can_scan(size: int) -> bool:
 
 # Builds & starts the scanner
 async def start() -> bool:
-    global _enabled, _models
+    global _enabled, _has_failed, _models
 
     # Set before building as it can take a few minutes, so images are kept until it's ready
     _enabled = True
@@ -88,6 +95,7 @@ async def start() -> bool:
 
     if not result.get("success"):
         _enabled = False
+        _has_failed = True
         Logger.warning("The image scanner failed to start. Images won't be scanned. Check log.", result.get("error"))
 
     return _enabled
