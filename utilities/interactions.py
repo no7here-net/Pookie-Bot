@@ -21,6 +21,7 @@
 # Shows saved media to bot admins
 # Asks if forwarded messages are being reported & if reports are scams
 # Asks what to do about scams sent whilst the bot was offline
+# Asks before deleting what someone sent after they were quarantined by hand
 # Changes page in wrapped
 # Reports errors from any of them
 
@@ -191,6 +192,64 @@ class VerificationView(discord.ui.View):
 
             embed = Embeds.error("Failed to ban the user.")
             await interaction.followup.send(embed=embed, ephemeral=True)
+
+# Asks before deleting what someone sent after they were quarantined by hand, as they can't be brought back. Only whoever ran the command can see it
+class DeleteView(discord.ui.View):
+    def __init__(self, user_id: int, messages: dict):
+        # Private messages can't be changed after 15 minutes
+        super().__init__(timeout=840)
+
+        self.user_id = user_id
+        self.messages = messages
+        self.message = None
+
+        self.delete_button.emoji = discord.PartialEmoji.from_str(get_emoji("success"))
+        self.keep_button.emoji = discord.PartialEmoji.from_str(get_emoji("error"))
+
+    # Pass errors on, as discord.py would hide them
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item):
+        await report_error(interaction, error)
+
+    # The buttons would stop working, so say that it wasn't confirmed
+    async def on_timeout(self):
+        if not self.message:
+            return
+
+        try:
+            await self.message.edit(embed=Embeds.info(f"Nothing from <@{self.user_id}> was deleted, as it wasn't confirmed in time."), view=None)
+        except Exception as e:
+            Logger.warning(f"Failed to remove the buttons for deleting someone's messages (ID: {self.user_id}). Check log.", str(e) or type(e).__name__)
+
+    @discord.ui.button(style=discord.ButtonStyle.gray, label="Delete them")
+    @one_at_a_time
+    async def delete_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        # They could have been quarantined themselves since running the command
+        if await is_locked_out(interaction):
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.edit_message(embed=embed, view=None)
+            return
+
+        self.stop()
+
+        embed = Embeds.info(f"Deleting {len(self.messages):,} message(s). This can take a while if there are a lot of them.")
+        await interaction.response.edit_message(embed=embed, view=None)
+
+        deleted = await antiscam.delete_by_hand(interaction.guild, self.user_id, interaction.user.id, self.messages)
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) deleted {deleted} message(s) from a quarantined user (ID: {self.user_id}).")
+
+        if deleted == len(self.messages):
+            embed = Embeds.success(f"{deleted:,} message(s) from <@{self.user_id}> were deleted.")
+        else:
+            embed = Embeds.warning(f"Only {deleted:,} of {len(self.messages):,} message(s) from <@{self.user_id}> were deleted.")
+        await interaction.edit_original_response(embed=embed)
+
+    @discord.ui.button(style=discord.ButtonStyle.gray, label="Keep them")
+    @one_at_a_time
+    async def keep_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+
+        embed = Embeds.info(f"Nothing from <@{self.user_id}> was deleted.")
+        await interaction.response.edit_message(embed=embed, view=None)
 
 # Button on log posts for viewing saved media. The ID is part of the button itself, so it carries on working after a restart
 class MediaButton(discord.ui.DynamicItem[discord.ui.Button], template=r"media:(?P<kind>message|user):(?P<id>\d+)"):

@@ -29,15 +29,16 @@ from typing import Literal
 from discord import app_commands
 from discord.ext import commands
 
-from utilities.antiscam import check_edit, check_message, forget_recent, respond, review_message, start, stop
+from utilities.antiscam import check_edit, check_message, forget_recent, quarantine_by_hand, respond, review_message, start, stop
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import config, get_colour, get_guild_config
-from utilities.helpers import fetch_username, get_message_id, is_admin, is_server_admin
-from utilities.interactions import OfflineButton, ReportButton, ReviewButton
-from utilities.logs import fetch_original, get_guild_id, get_message_data, is_log_channel
+from utilities.helpers import fetch_username, get_message_id, is_admin, is_server_admin, parse_time
+from utilities.interactions import DeleteView, OfflineButton, ReportButton, ReviewButton
+from utilities.logs import fetch_original, fetch_sent_messages, get_guild_id, get_message_data, is_log_channel
 from utilities.quarantine import quarantine_list, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
+from utilities.stats import get_timezone
 from utilities.reports import ask_report
 from utilities.posts import shorten
 
@@ -94,9 +95,9 @@ class Moderation(commands.Cog):
         return
 
     @app_commands.command(name="quarantine", description="Lock a compromised account out of the server or let it back in.")
-    @app_commands.describe(action="Add also deletes what they sent in the last 10 minutes. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined. This is also sent to them & posted for everyone to see.", mistake="Whether removing a false alarm, which also stops the images that caused it from counting.")
+    @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined. Only they & moderators can see this.", tell_everyone="Whether to tell everyone in general, without the reason. On by default.", send_dm="Whether to send them a DM with the reason & what to do next. On by default.", delete_from="Delete what they sent since then, such as 2h, 14:30 or 31/12/2026 14:30. Asks you first.", delete_until="When to stop deleting, if it isn't now. Needs delete_from as well.", mistake="Whether removing a false alarm, which also stops the images that caused it from counting.")
     @app_commands.check(is_any_admin)
-    async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = None, mistake: bool = False):
+    async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = None, tell_everyone: bool = True, send_dm: bool = True, delete_from: str = None, delete_until: str = None, mistake: bool = False):
         # Add & remove target a specific user, so one must be provided
         if action in ("add", "remove") and user is None:
             embed = Embeds.error("You must provide a user for this action.")
@@ -112,30 +113,26 @@ class Moderation(commands.Cog):
                 await interaction.followup.send(embed=embed, ephemeral=True)
                 return
 
-            # Does everything that anti-scam would. Anything that failed or was given back by hand is tried again if they already are
-            result = await respond(interaction.guild, user.id, user.name, {"reason": reason, "added_by_id": interaction.user.id, "is_manual": True})
-
-            if not result:
-                embed = Embeds.warning(f"<@{user.id}> is already being quarantined.")
-                await interaction.followup.send(embed=embed, ephemeral=True)
-                return
-
+            # Anything that failed or was given back by hand is tried again if they already are
+            result = await quarantine_by_hand(interaction.guild, user.id, user.name, interaction.user.id, reason, send_dm, tell_everyone)
             Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) quarantined \"{user.name}\" (ID: {user.id}).")
 
             if not result.get("is_locked_out"):
-                description = f"<@{user.id}> was only partly quarantined"
+                description = f"<@{user.id}> was only partly quarantined."
             elif result.get("is_new"):
-                description = f"<@{user.id}> has been quarantined"
+                description = f"<@{user.id}> has been quarantined."
             else:
-                description = f"<@{user.id}> was already quarantined, so everything was checked again"
-
-            description += f", and {result.get("deleted")} message(s) were deleted."
+                description = f"<@{user.id}> was already quarantined, so everything was checked again."
 
             if result.get("failed"):
                 embed = Embeds.warning(f"{description} Couldn't {" or ".join(result.get("failed"))}.")
             else:
                 embed = Embeds.success(description)
             await interaction.followup.send(embed=embed, ephemeral=True)
+
+            # They're already locked out by now, so getting this wrong doesn't hold anything up
+            if delete_from or delete_until:
+                await self._ask_to_delete(interaction, user.id, delete_from, delete_until)
 
         elif action == "remove":
             # Whoever has control of a compromised account could otherwise undo its quarantine
@@ -329,6 +326,76 @@ class Moderation(commands.Cog):
     # ================
     # INTERNAL HELPERS
     # ================
+
+    # Finds what someone sent between two times & asks before deleting any of it
+    async def _ask_to_delete(self, interaction: discord.Interaction, user_id: int, delete_from: str | None, delete_until: str | None):
+        period = self._read_period(delete_from, delete_until)
+
+        if not period.get("success"):
+            embed = Embeds.error(f"Nothing was deleted. {period.get("error")}")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        start = period.get("start")
+        end = period.get("end")
+
+        try:
+            messages = dict(await fetch_sent_messages(interaction.guild.id, user_id, start, end))
+        except Exception as e:
+            Logger.warning(f"Failed to fetch what a quarantined user sent (ID: {user_id}). Check log.", str(e) or type(e).__name__)
+            embed = Embeds.error("Nothing was deleted, as the database couldn't be reached. Try again shortly.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        # Discord shows these in the time zone of whoever is looking at them
+        times = f"<t:{int(start.timestamp())}:f> to <t:{int(end.timestamp())}:f>"
+
+        if not messages:
+            embed = Embeds.info(f"<@{user_id}> hasn't sent anything from {times}, so there's nothing to delete.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        message_id, channel_id = next(iter(messages.items()))
+        link = f"https://discord.com/channels/{interaction.guild.id}/{channel_id}/{message_id}"
+
+        embed = Embeds.warning(f"Delete **{len(messages):,}** message(s) from <@{user_id}>, sent from {times}?\n\nThe first one is [this message]({link}) in <#{channel_id}>.")
+        view = DeleteView(user_id, messages)
+        view.message = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
+
+    # Works out which times to delete messages between, or what's wrong with them
+    def _read_period(self, delete_from: str | None, delete_until: str | None) -> dict:
+        if not delete_from:
+            return {
+                "success": False,
+                "error": "`delete_from` is needed as well, to know where to start."
+            }
+
+        now = discord.utils.utcnow()
+        start = parse_time(delete_from, get_timezone())
+        end = parse_time(delete_until, get_timezone(), is_end=True) if delete_until else now
+        error = None
+
+        if not start or not end:
+            error = f"I don't know when \"{discord.utils.escape_markdown(delete_until if start else delete_from)}\" is. Try something such as `2h`, `14:30` or `31/12/2026 14:30`."
+        elif start >= now:
+            error = "That hasn't happened yet."
+        elif start < now - datetime.timedelta(days=14, minutes=1):
+            error = "Discord only lets me delete messages from the last 14 days."
+        elif end <= start:
+            error = "`delete_until` has to be after `delete_from`."
+
+        if error:
+            return {
+                "success": False,
+                "error": error
+            }
+
+        # Anything right on the limit would be too old by the time it's confirmed
+        return {
+            "success": True,
+            "start": max(start, now - datetime.timedelta(days=13, hours=23)),
+            "end": min(end, now)
+        }
 
     # Deals with whoever sent a message if it looks like a scam
     async def _respond_to_message(self, message: discord.Message, scam: dict | None):

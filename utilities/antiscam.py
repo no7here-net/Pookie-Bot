@@ -211,32 +211,26 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or bool((await _judge_message(message_id)).get("scam"))
     }
 
-# Quarantines a compromised account & deletes what it sent recently. Webhooks & apps that aren't in the server only have it deleted. Returns None if that's already happening
-async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True) -> dict | None:
+# Quarantines a compromised account & deletes everything it sent recently. Webhooks & apps that aren't in the server only have their messages deleted
+async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True):
     reason = scam.get("reason")
     messages = scam.get("messages")
     added_by_id = scam.get("added_by_id") or guild.me.id
 
     if (guild.id, user_id) in _responding:
         _responding[(guild.id, user_id)].update(messages or {})
-        return None
+        return
 
     _responding[(guild.id, user_id)] = dict(messages or {})
 
-    # Nothing has to be written when quarantining someone by hand
-    full_reason = reason or "No reason given."
-    prefix = "" if scam.get("is_manual") else "Compromised account: "
-
     try:
         # Neither has to wait for the other, and both need to happen as soon as possible
-        tasks = [quarantine_user(guild, user_id, username, added_by_id, f"{prefix}{full_reason}")] if can_quarantine else []
+        tasks = [quarantine_user(guild, user_id, username, added_by_id, f"Compromised account: {reason}")] if can_quarantine else []
         *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id, scam.get("sent_at")))
         failed = results[0].get("failed") if results else []
-        is_new = bool(results and results[0].get("is_new"))
-        is_locked_out = bool(results and results[0].get("success"))
 
         # The server owner can't be timed out, so only tell anyone the first time in case they carry on
-        if is_new:
+        if results and results[0].get("is_new"):
             if not await _send_dm(guild, user_id, reason):
                 failed.append("send them a DM")
             if not await _announce(guild, user_id, reason, scam.get("channel_id")):
@@ -265,7 +259,7 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             removed["channels"] = sorted({*removed.get("channels"), *deleted.values()})
 
         if can_quarantine:
-            Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {full_reason}")
+            Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
             embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
         else:
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
@@ -273,8 +267,8 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
 
         await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "message_id": evidence_id, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "image": scam.get("image"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
 
-        if reason:
-            embed.add_field(name="Reason", value=reason, inline=False)
+        embed.add_field(name="Reason", value=reason, inline=False)
+
         if scam.get("added_by_id"):
             embed.add_field(name="Added by", value=f"<@{added_by_id}>", inline=False)
         if scam.get("image"):
@@ -297,16 +291,57 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
 
         embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
         post_log("moderation", embed, guild.id, view=interactions.create_media_view("message", evidence_id) if evidence_id else None)
-
-        return {
-            "success": not failed,
-            "failed": failed,
-            "is_new": is_new,
-            "is_locked_out": is_locked_out,
-            "deleted": removed.get("count")
-        }
     finally:
         _responding.pop((guild.id, user_id))
+
+# Quarantines someone by hand, telling them & everyone else if that's wanted. Anything they've sent is left alone
+async def quarantine_by_hand(guild: discord.Guild, user_id: int, username: str, added_by_id: int, reason: str | None, send_dm: bool, tell_everyone: bool) -> dict:
+    result = await quarantine_user(guild, user_id, username, added_by_id, reason or "No reason given.")
+    failed = result.get("failed")
+    is_locked_out = result.get("success")
+
+    # They've already been told if everything is only being checked again
+    if result.get("is_new"):
+        if send_dm and not await _send_dm(guild, user_id, reason):
+            failed.append("send them a DM")
+
+        # It could say something private, so only they & moderators can see the reason
+        if tell_everyone and not await _announce(guild, user_id, None, None):
+            failed.append("tell everyone else")
+
+    embed = Embeds.warning(f"<@{user_id}> was quarantined by <@{added_by_id}>.")
+
+    if reason:
+        embed.add_field(name="Reason", value=reason, inline=False)
+    if failed:
+        embed.add_field(name="Couldn't", value="\n".join(failed), inline=False)
+
+    embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
+    post_log("moderation", embed, guild.id)
+
+    return {
+        "failed": failed,
+        "is_new": result.get("is_new"),
+        "is_locked_out": is_locked_out
+    }
+
+# Deletes what someone sent after they were quarantined by hand, returning how many messages were removed
+async def delete_by_hand(guild: discord.Guild, user_id: int, deleted_by_id: int, messages: dict) -> int:
+    removed = await _delete_messages(guild, messages)
+    channels = sorted(set(removed.values()))
+
+    # Saved the same way as anti-scam does, or wrapped would count them as being deleted by whoever sent them
+    await save_event("moderation", "scam", guild.id, user_id, deleted_by_id, {"messages": len(removed), "channels": channels})
+
+    embed = Embeds.warning(f"<@{deleted_by_id}> deleted {len(removed):,} message(s) from <@{user_id}> in {len(channels)} channel(s).")
+
+    if len(removed) < len(messages):
+        embed.add_field(name="Couldn't", value=f"delete {len(messages) - len(removed):,} message(s)", inline=False)
+
+    embed.set_footer(text=f"User ID: {user_id}")
+    post_log("moderation", embed, guild.id)
+
+    return len(removed)
 
 # ================
 # INTERNAL HELPERS
