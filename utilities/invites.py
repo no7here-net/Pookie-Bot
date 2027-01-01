@@ -250,8 +250,8 @@ async def ban_user(client: discord.Client, guild: discord.Guild, user_id: int, u
     added_by_id = added_by_id if added_by_id is not None else client.user.id
 
     try:
-        # discord.Object works even if user is no longer in server
-        await guild.ban(discord.Object(id=user_id), reason=reason)
+        # discord.Object works even if user is no longer in server. Their messages would be deleted by default
+        await guild.ban(discord.Object(id=user_id), reason=reason, delete_message_seconds=0)
     except Exception:
         Logger.warning(f"\"{username}\" (ID: {user_id}) could not be banned.", task=task)
         return False
