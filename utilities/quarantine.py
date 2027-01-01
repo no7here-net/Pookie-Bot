@@ -284,6 +284,12 @@ async def release_user(guild: discord.Guild, user_id: int, username: str, releas
         if is_mistake:
             forgotten = await forget_images(guild.id, user_id, quarantined_at)
 
+            # Wrapped leaves out anything that was deleted as a scam
+            await run_query("""
+                UPDATE event_logs SET details = JSON_SET(details, '$.is_mistake', 1)
+                WHERE guild_id = %s AND user_id = %s AND category = 'moderation' AND action = 'scam' AND timestamp >= %s
+            """, (guild.id, user_id, quarantined_at,))
+
             # The image that caused it could have been learnt from someone else, or not at all
             rows = await fetch_rows("SELECT JSON_VALUE(details, '$.message_id') FROM event_logs WHERE guild_id = %s AND user_id = %s AND category = 'moderation' AND action = 'scam' AND timestamp >= %s", (guild.id, user_id, quarantined_at,))
             message_ids = {int(row[0]) for row in rows if row[0]}

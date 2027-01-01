@@ -454,11 +454,11 @@ def _find_action(actions: list, times: list, deleted_at: datetime.datetime, user
 
     return None
 
-# Creates the part of a query that leaves out messages that were deleted after an account was compromised, as its owner didn't send them
+# Creates the part of a query that leaves out messages that were deleted after an account was compromised, as its owner didn't send them. Mistakes still count
 def _filter_scams(message_id: str, user_id: str) -> str:
     return f"""NOT EXISTS (
         SELECT 1 FROM message_logs removed
-        JOIN event_logs scam ON scam.guild_id = removed.guild_id AND scam.user_id = {user_id} AND scam.category = 'moderation' AND scam.action = 'scam'
+        JOIN event_logs scam ON scam.guild_id = removed.guild_id AND scam.user_id = {user_id} AND scam.category = 'moderation' AND scam.action = 'scam' AND JSON_VALUE(scam.details, '$.is_mistake') IS NULL
         AND scam.timestamp BETWEEN removed.timestamp - INTERVAL 10 SECOND AND removed.timestamp + INTERVAL 5 MINUTE
         WHERE removed.message_id = {message_id} AND removed.action = 'delete'
     )"""
