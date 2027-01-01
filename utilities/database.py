@@ -706,7 +706,24 @@ async def fetch_expired_pending() -> tuple:
 
 # Moves back when everyone in a guild has to be verified by, returning how many there were. Can't be any longer than 24 hours from now
 async def extend_pending(guild_id: int, seconds: int) -> int:
-    return await run_query("UPDATE pending_verifications SET join_time = LEAST(FROM_UNIXTIME(UNIX_TIMESTAMP(join_time) + %s), NOW()) WHERE guild_id = %s", (seconds, guild_id,))
+    async with conn_pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            # An hour happens twice when the clocks go back, so work it out in UTC
+            await cur.execute("SET time_zone = '+00:00'")
+
+            try:
+                await cur.execute("UPDATE pending_verifications SET join_time = LEAST(join_time + INTERVAL %s SECOND, NOW()) WHERE guild_id = %s", (seconds, guild_id,))
+                return cur.rowcount
+            finally:
+                # Restored as this connection goes back into the pool. Whatever went wrong above is more useful than this failing because of it
+                try:
+                    await cur.execute("SET time_zone = @@GLOBAL.time_zone")
+                except Exception:
+                    pass
+
+# Fetch the join message of everyone waiting to be verified in a guild & when they have to be verified by
+async def fetch_deadlines(guild_id: int) -> tuple:
+    return await fetch_rows("SELECT message_id, UNIX_TIMESTAMP(join_time) + 86400 FROM pending_verifications WHERE guild_id = %s AND message_id != 0", (guild_id,))
 
 # Fetch every Discord account with a linked Minecraft account, for the whitelist sweeper
 async def fetch_linked_users() -> tuple:

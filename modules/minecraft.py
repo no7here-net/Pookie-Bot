@@ -179,7 +179,8 @@ class Minecraft(commands.Cog):
                 # Attempt to fill cache
                 if not guild.chunked:
                     try:
-                        await guild.chunk()
+                        # Discord might never answer
+                        await asyncio.wait_for(guild.chunk(), timeout=60)
                     except Exception:
                         Logger.warning(f"Failed to fetch the full member list for \"{guild.name}\" (ID: {guild.id}). Aborting whitelist sweep this run to prevent false removals.", task=True)
                         return

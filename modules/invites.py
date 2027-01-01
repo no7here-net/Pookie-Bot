@@ -33,8 +33,8 @@ from utilities.config import config, get_guild_config
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.helpers import fetch_username, is_admin
-from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending, get_joins_channel, retire_join_message
-from utilities.database import is_quarantined, clear_pending, clear_verification_state, extend_pending, fetch_preverified_users, fetch_expired_pending
+from utilities.invites import ban_user, preverify_logic, preverify_list, verify_member, fetch_join_state, register_pending, get_joins_channel, retire_join_message, update_countdown
+from utilities.database import is_quarantined, clear_pending, clear_verification_state, extend_pending, fetch_deadlines, fetch_preverified_users, fetch_expired_pending
 from utilities.interactions import VerificationView
 from utilities.logs import fetch_state, save_missed_join, save_state
 
@@ -57,6 +57,10 @@ class Invites(commands.Cog):
         self.is_connected = True
         self.connection_lock = asyncio.Lock()
 
+        # Servers where the countdowns on join messages are wrong, and the task updating them
+        self.outdated_countdowns = set()
+        self.countdown_updater = None
+
         # Starts auto-sweeper when cog starts
         self.verify_sweeper.start()
 
@@ -66,6 +70,9 @@ class Invites(commands.Cog):
     def cog_unload(self):
         self.verify_sweeper.cancel()
         self.connection_checker.cancel()
+
+        if self.countdown_updater:
+            self.countdown_updater.cancel()
 
     @app_commands.checks.dynamic_cooldown(get_verify_cooldown, key=lambda interaction: (interaction.user.id, is_verify_limited(interaction)))
     @app_commands.command(name="verify", description="Manually verify a user or manage automatic member verification on member join.")
@@ -632,6 +639,7 @@ class Invites(commands.Cog):
     # Gives everyone who is waiting to be verified more time if the bot was offline, as nobody could have verified them
     async def _extend_timers(self, guild: discord.Guild):
         state_name = f"connected_{guild.id}"
+        count = 0
 
         # Only one at a time, or they could be given it twice
         async with self.connection_lock:
@@ -648,6 +656,35 @@ class Invites(commands.Cog):
 
             # Anything that checks again before this is saved would give them more time twice
             await save_state(state_name, str(checked_at), is_urgent=True)
+
+        # Their join messages still say the old time. This doesn't wait for them, as it could take long enough to look like the bot was offline again
+        if count:
+            self.outdated_countdowns.add(guild.id)
+
+            if not self.countdown_updater or self.countdown_updater.done():
+                self.countdown_updater = asyncio.create_task(self._update_countdowns())
+
+    # Updates the join message of everyone waiting to be verified, starting again if they're given more time in the meantime
+    async def _update_countdowns(self):
+        while self.outdated_countdowns:
+            guild_id = self.outdated_countdowns.pop()
+            guild = self.bot.get_guild(guild_id)
+
+            if not guild:
+                continue
+
+            try:
+                deadlines = await fetch_deadlines(guild_id)
+            except Exception as e:
+                Logger.warning(f"Failed to update the countdowns on join messages in \"{guild.name}\" (ID: {guild_id}). Check log.", str(e), task=True)
+                continue
+
+            for message_id, deadline in deadlines:
+                # They're already wrong again, so start from the beginning
+                if guild_id in self.outdated_countdowns:
+                    break
+
+                await update_countdown(guild, get_guild_config(guild_id), message_id, int(deadline))
 
     # Puts anyone who joined whilst the bot was offline through the gatekeeper, as Discord only says who joined whilst it's connected
     async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
