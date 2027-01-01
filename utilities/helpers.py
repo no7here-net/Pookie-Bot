@@ -27,9 +27,11 @@
 
 import discord
 import asyncio
+import datetime
 import re
 
 from discord import app_commands
+from zoneinfo import ZoneInfo
 
 from utilities.config import config, get_guild_config
 from utilities.database import is_quarantined
@@ -111,6 +113,53 @@ async def check_host() -> dict:
     # Create KV dictionary of hostnames and results
     return dict(zip(hostnames, results, strict=True))
 
+# ============
+# TIME PARSING
+# ============
+
+# Works out when someone means, such as "2h", "14:30", "yesterday 18:00" or "31/12/2026 14:30". Returns None if it doesn't make sense
+def parse_time(text: str, timezone: ZoneInfo, is_end: bool = False) -> datetime.datetime | None:
+    now = datetime.datetime.now(timezone)
+    text = " ".join(text.lower().split()).removesuffix(" ago")
+
+    if text == "now":
+        return now
+
+    # How long ago it was, such as "2h" or "1 day 12 hours"
+    if re.fullmatch(r"(\d{1,5} ?(m|mins?|minutes?|h|hrs?|hours?|d|days?|w|weeks?) ?)+", text):
+        units = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+        ago = datetime.timedelta()
+
+        for amount, unit in re.findall(r"(\d+) ?([mhdw])", text):
+            ago += datetime.timedelta(**{units.get(unit): int(amount)})
+
+        return now - ago
+
+    text = text.replace("today", f"{now:%d/%m/%Y}").replace("yesterday", f"{now - datetime.timedelta(days=1):%d/%m/%Y}")
+
+    # Keep "2:30 pm" together
+    words = re.sub(r" (am|pm)$", r"\1", text).split()
+
+    if len(words) not in (1, 2):
+        return None
+
+    day = _parse_day(words[0], now)
+    clock = _parse_clock(words[-1])
+
+    # Both of them have to make sense if there are two
+    if (len(words) == 2 and not (day and clock)) or not (day or clock):
+        return None
+
+    if day:
+        # Include the whole day if there isn't a time
+        clock = clock or (datetime.time.max if is_end else datetime.time.min)
+        return datetime.datetime.combine(day, clock, timezone)
+
+    result = datetime.datetime.combine(now.date(), clock, timezone)
+
+    # It must mean yesterday if it hasn't been that time yet today
+    return result if result <= now else result - datetime.timedelta(days=1)
+
 # ==================
 # PERMISSION CHECKER
 # ==================
@@ -159,6 +208,33 @@ async def is_verified(interaction: discord.Interaction) -> bool:
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Reads a day such as "31/12/2026", "31/12" or "2026-12-31"
+def _parse_day(text: str, now: datetime.datetime) -> datetime.date | None:
+    has_year = not re.fullmatch(r"\d{1,2}/\d{1,2}", text)
+
+    # Use whichever year had that day last if it doesn't say
+    for year in (now.year, now.year - 1):
+        for style in ("%d/%m/%Y", "%d/%m/%y", "%Y-%m-%d"):
+            try:
+                day = datetime.datetime.strptime(text if has_year else f"{text}/{year}", style).date()
+            except ValueError:
+                continue
+
+            if has_year or day <= now.date():
+                return day
+
+    return None
+
+# Reads a time such as "14:30", "2:30pm" or "2pm"
+def _parse_clock(text: str) -> datetime.time | None:
+    for style in ("%H:%M", "%H:%M:%S", "%I:%M%p", "%I%p"):
+        try:
+            return datetime.datetime.strptime(text, style).time()
+        except ValueError:
+            continue
+
+    return None
 
 # Internal ping helper function
 async def _ping_host(host: str) -> bool:

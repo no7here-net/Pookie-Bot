@@ -269,6 +269,8 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
 
         embed.add_field(name="Reason", value=reason, inline=False)
 
+        if scam.get("added_by_id"):
+            embed.add_field(name="Added by", value=f"<@{added_by_id}>", inline=False)
         if scam.get("image"):
             embed.add_field(name="Image", value=scam.get("image"), inline=False)
         if scam.get("phrases"):
@@ -291,6 +293,55 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
         post_log("moderation", embed, guild.id, view=interactions.create_media_view("message", evidence_id) if evidence_id else None)
     finally:
         _responding.pop((guild.id, user_id))
+
+# Quarantines someone by hand, telling them & everyone else if that's wanted. Anything they've sent is left alone
+async def quarantine_by_hand(guild: discord.Guild, user_id: int, username: str, added_by_id: int, reason: str | None, send_dm: bool, tell_everyone: bool) -> dict:
+    result = await quarantine_user(guild, user_id, username, added_by_id, reason or "No reason given.")
+    failed = result.get("failed")
+    is_locked_out = result.get("success")
+
+    # They've already been told if everything is only being checked again
+    if result.get("is_new"):
+        if send_dm and not await _send_dm(guild, user_id, reason):
+            failed.append("send them a DM")
+
+        # It could say something private, so only they & moderators can see the reason
+        if tell_everyone and not await _announce(guild, user_id, None, None):
+            failed.append("tell everyone else")
+
+    embed = Embeds.warning(f"<@{user_id}> was quarantined by <@{added_by_id}>.")
+
+    if reason:
+        embed.add_field(name="Reason", value=reason, inline=False)
+    if failed:
+        embed.add_field(name="Couldn't", value="\n".join(failed), inline=False)
+
+    embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
+    post_log("moderation", embed, guild.id)
+
+    return {
+        "failed": failed,
+        "is_new": result.get("is_new"),
+        "is_locked_out": is_locked_out
+    }
+
+# Deletes what someone sent after they were quarantined by hand, returning how many messages were removed
+async def delete_by_hand(guild: discord.Guild, user_id: int, deleted_by_id: int, messages: dict) -> int:
+    removed = await _delete_messages(guild, messages)
+    channels = sorted(set(removed.values()))
+
+    # Saved the same way as anti-scam does, or wrapped would count them as being deleted by whoever sent them
+    await save_event("moderation", "scam", guild.id, user_id, deleted_by_id, {"messages": len(removed), "channels": channels})
+
+    embed = Embeds.warning(f"<@{deleted_by_id}> deleted {len(removed):,} message(s) from <@{user_id}> in {len(channels)} channel(s).")
+
+    if len(removed) < len(messages):
+        embed.add_field(name="Couldn't", value=f"delete {len(messages) - len(removed):,} message(s)", inline=False)
+
+    embed.set_footer(text=f"User ID: {user_id}")
+    post_log("moderation", embed, guild.id)
+
+    return len(removed)
 
 # ================
 # INTERNAL HELPERS
@@ -679,7 +730,7 @@ def _get_clean_up_time() -> datetime.timedelta:
     return datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
 
 # Tells someone that they've been quarantined & what to do about it, returning whether it could be sent
-async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
+async def _send_dm(guild: discord.Guild, user_id: int, reason: str | None) -> bool:
     member = guild.get_member(user_id)
 
     # They have to be in the server to be sent one
@@ -691,7 +742,10 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         return True
 
     embed = Embeds.warning(f"You were quarantined in **{discord.utils.escape_markdown(guild.name)}**, as your account looks compromised.")
-    embed.add_field(name="Reason", value=reason, inline=False)
+
+    if reason:
+        embed.add_field(name="Reason", value=reason, inline=False)
+
     embed.add_field(name="What to do", value="Change your password & scan your device for malware.", inline=False)
 
     try:
@@ -702,7 +756,7 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         return False
 
 # Tells everyone else that someone was quarantined, using general if it wasn't because of one channel. Returns whether it could be sent
-async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None) -> bool:
+async def _announce(guild: discord.Guild, user_id: int, reason: str | None, channel_id: int | None) -> bool:
     channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
 
     # Nothing is posted if general isn't in the config
@@ -710,7 +764,9 @@ async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id:
         return True
 
     embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
-    embed.add_field(name="Reason", value=reason, inline=False)
+
+    if reason:
+        embed.add_field(name="Reason", value=reason, inline=False)
 
     try:
         channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)

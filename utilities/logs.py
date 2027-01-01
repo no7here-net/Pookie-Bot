@@ -423,6 +423,16 @@ async def fetch_recent_messages(guild_id: int, user_id: int, since: datetime.dat
         WHERE m.guild_id = %s AND m.user_id = %s AND (m.action = 'create' OR (m.action = 'edit' AND m.is_bot = FALSE)) AND m.timestamp >= %s AND m.timestamp <= COALESCE(%s, m.timestamp) AND d.message_id IS NULL
     """, (guild_id, user_id, since, until,))
 
+# Fetch the ID & channel of every message someone sent between two times, oldest first & besides any that were already deleted
+async def fetch_sent_messages(guild_id: int, user_id: int, start: datetime.datetime, end: datetime.datetime) -> tuple:
+    return await fetch_rows("""
+        SELECT m.message_id, m.channel_id
+        FROM message_logs m
+        LEFT JOIN message_logs d ON d.message_id = m.message_id AND d.action = 'delete'
+        WHERE m.guild_id = %s AND m.user_id = %s AND m.action = 'create' AND m.timestamp >= %s AND m.timestamp <= %s AND d.message_id IS NULL
+        ORDER BY m.message_id
+    """, (guild_id, user_id, start.astimezone(datetime.UTC).replace(tzinfo=None), end.astimezone(datetime.UTC).replace(tzinfo=None),))
+
 # Updates how many messages each moderator deletion was for, as Discord only sends the first & adds the rest to it afterwards. Returns whether it worked
 async def update_deletion_counts(guild: discord.Guild, days: int = 1) -> bool:
     after = discord.utils.utcnow() - datetime.timedelta(days=days)
