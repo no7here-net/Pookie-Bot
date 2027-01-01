@@ -348,6 +348,9 @@ class Invites(commands.Cog):
             return
 
         try:
+            # Servers where nobody should be banned this time
+            failed_guilds = set()
+
             # =============================
             # PHASE 1: PRE-VERIFY CATCH-UP
             # =============================
@@ -413,6 +416,8 @@ class Invites(commands.Cog):
                     await self._extend_timers(guild)
                     await self._catch_up_joins(guild, server_config)
                 except Exception as e:
+                    # Some of them could be owed more time
+                    failed_guilds.add(guild.id)
                     Logger.warning(f"Failed to check for anyone who joined \"{guild.name}\" (ID: {guild.id}) whilst the bot was offline. It will be tried again next time. Check log.", str(e) or type(e).__name__, task=True)
 
             # ==================
@@ -425,6 +430,9 @@ class Invites(commands.Cog):
             # Loop through all the expired users and ban
             for entry in expired_users:
                 user_id, guild_id, message_id = entry
+
+                if guild_id in failed_guilds:
+                    continue
 
                 # Fetch username once for ban_user & logging / embeds
                 username = await fetch_username(self.bot, user_id)
