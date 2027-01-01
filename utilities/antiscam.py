@@ -182,6 +182,11 @@ def check_edit(message: discord.Message, original: dict | None) -> dict | None:
 
     return check_message(message)
 
+# Forgets what someone sent before they were released, or it could count towards quarantining them again
+def forget_recent(guild_id: int, user_id: int):
+    for message in _get_recent(guild_id, user_id):
+        _recent.remove(message)
+
 # Scans every image saved from a message without doing anything to whoever sent it, returning what was found
 async def review_message(message_id: int) -> dict:
     # Leave everything as it was if nothing is going to scan it, or it would still be waiting the next time the bot starts
