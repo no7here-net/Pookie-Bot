@@ -1031,10 +1031,11 @@ class Logs(commands.Cog):
 
         self.loading_replies.discard(message.id)
 
-        if not await logs.save_message(message, is_private=True):
+        user = message.interaction_metadata.user if message.interaction_metadata else None
+
+        if not await logs.save_message(message, is_private=True, private_to=user.id if user else None):
             return
 
-        user = message.interaction_metadata.user if message.interaction_metadata else None
         text = "Discord didn't say what was in it." if message.flags.loading else shorten(self._describe_message(logs.get_message_data(message)), 3500)
 
         # Any files in it are already saved, as they're either from a log or something that someone else sent

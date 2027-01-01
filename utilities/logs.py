@@ -121,12 +121,16 @@ async def save(query: str, params: tuple) -> bool:
     return await asyncio.shield(task)
 
 # Saves a message, an edit is its own row so older versions are kept
-async def save_message(message: discord.Message, action: str = "create", is_private: bool = False) -> bool:
+async def save_message(message: discord.Message, action: str = "create", is_private: bool = False, private_to: int = None) -> bool:
     data = get_message_data(message)
 
     # These don't have a server either, so this tells them apart from DMs
     if is_private:
         data.get("extras")["is_private"] = True
+
+        # For when someone's data is deleted, as the bot is who sent it
+        if private_to:
+            data.get("extras")["private_to"] = private_to
 
     is_forward = bool(message.message_snapshots)
     timestamp = message.edited_at if action == "edit" else message.created_at
@@ -489,6 +493,8 @@ async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int | Non
 
     for channel_id in channel_ids:
         deleted += await run_query("DELETE FROM message_logs WHERE channel_id = %s AND guild_id IS NULL", (channel_id,))
+
+    deleted += await run_query("DELETE FROM message_logs WHERE guild_id IS NULL AND is_bot = TRUE AND JSON_VALUE(extras, '$.private_to') = %s", (str(user_id),))
 
     for table in ("message_logs", "vc_logs", "vc_sessions", "reaction_logs", "poll_logs", "command_logs", "status_sessions", "activity_sessions", "typing_logs"):
         deleted += await run_query(f"DELETE FROM {table} WHERE user_id = %s", (user_id,))
