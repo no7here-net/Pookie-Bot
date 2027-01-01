@@ -29,7 +29,6 @@ from utilities import antiscam, interactions
 from utilities.config import config
 from utilities.embeds import Embeds
 from utilities.helpers import is_admin
-from utilities.output import Logger
 from utilities.posts import post_log
 from utilities.scams import learn_images
 
@@ -58,16 +57,11 @@ async def check_report(bot: discord.Client, user: discord.User, message: discord
         return Embeds.error(f"You've been rate limited. Try again <t:{int(time.time() + retry_after)}:R>.")
 
     learnt = 0
+    result = await antiscam.review_message(message.id)
 
-    try:
-        result = await antiscam.review_message(message.id)
-
-        # Anyone could report a normal image along with a scam, and learning it would quarantine the next person to send it. Only bot admins are trusted with new ones
-        if result.get("images") and is_admin(user.id):
-            learnt = await learn_images(0, 0, message.id, f"reported by {user.name}", by_admin=True)
-    except Exception as e:
-        Logger.warning(f"\"{user.name}\" (ID: {user.id}) reported a message through DMs but it could not be checked (Message ID: {message.id}). Check log.", str(e) or type(e).__name__)
-        result = {}
+    # Anyone could report a normal image along with a scam, and learning it would quarantine the next person to send it. Only bot admins are trusted with new ones
+    if result.get("images") and is_admin(user.id):
+        learnt = await learn_images(0, 0, message.id, f"reported by {user.name}", by_admin=True)
 
     view = interactions.create_media_view("message", message.id) if result.get("images") else None
 
