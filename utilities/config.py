@@ -136,7 +136,8 @@ def _validate_numeric(new_config: dict) -> str | None:
         checks.append((f"wrapped.{key}", wrapped.get(key)))
 
     for name, server in (minecraft.get("servers") or {}).items():
-        checks.append((f"{name}.health_timeout", (server or {}).get("health_timeout")))
+        for key in ("health_timeout", "game_port", "rcon_port"):
+            checks.append((f"{name}.{key}", (server or {}).get(key)))
 
     for key, value in checks:
         if value is None:
@@ -232,7 +233,7 @@ def _validate(new_config: dict) -> str | None:
     if isinstance(customisation, dict):
         sections.update({key: customisation.get(key) for key in ("emojis", "colours")})
     if isinstance(new_config.get("auth"), dict):
-        sections["auth.backblaze"] = new_config.get("auth").get("backblaze")
+        sections.update({f"auth.{key}": new_config.get("auth").get(key) for key in ("database", "backblaze")})
     if isinstance(new_config.get("antiscam"), dict):
         sections["antiscam.ai"] = new_config.get("antiscam").get("ai")
     if isinstance(new_config.get("minecraft"), dict):
@@ -275,6 +276,10 @@ def _validate(new_config: dict) -> str | None:
     for key in ("scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence"):
         if (ai.get(key) or 0) > 100:
             return f"\"antiscam.ai.{key}\" can't be more than 100, but was {ai.get(key)!r}"
+
+    # Nothing would ever be sent to the thinking model
+    if (ai.get("unsure_confidence") or 35) > (ai.get("scam_confidence") or 85):
+        return "\"antiscam.ai.unsure_confidence\" can't be higher than \"scam_confidence\""
 
     gemini_key = (new_config.get("auth") or {}).get("gemini")
 
