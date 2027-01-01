@@ -81,6 +81,9 @@ class Logs(commands.Cog):
         # Private replies that Discord hasn't said what's in yet, as they start off empty
         self.loading_replies = set()
 
+        # When each log thread was last refreshed
+        self.threads_refreshed_at = {}
+
         # Starts saving events the database missed when cog starts
         self.unsaved_retry.start()
 
@@ -92,6 +95,9 @@ class Logs(commands.Cog):
 
         # Starts checking for new banners when cog starts
         self.banner_checker.start()
+
+        # Starts keeping the log threads open when cog starts
+        self.thread_keeper.start()
 
     async def cog_load(self):
         start_posting(self.bot)
@@ -111,6 +117,7 @@ class Logs(commands.Cog):
         self.session_refresher.cancel()
         self.deletion_counter.cancel()
         self.banner_checker.cancel()
+        self.thread_keeper.cancel()
         await media.stop()
 
     # Require bot admin for every command in this module
@@ -619,6 +626,10 @@ class Logs(commands.Cog):
         if entry.action.name == "member_update" and entry.user_id == target_id:
             return
 
+        # The bot reopens its log threads if they're archived
+        if entry.action.name == "thread_update" and entry.user_id == self.bot.user.id and target_id in logs.get_log_channels(entry.guild.id).values():
+            return
+
         try:
             changes = get_changes(entry)
         except Exception as e:
@@ -834,6 +845,11 @@ class Logs(commands.Cog):
     # The audit log only has threads that someone archived, not ones that were archived for being inactive
     @commands.Cog.listener()
     async def on_thread_update(self, before: discord.Thread, after: discord.Thread):
+        # This only happens if someone archives it by hand or the bot couldn't stop it in time
+        if after.archived and after.id in logs.get_log_channels(after.guild.id).values():
+            await self._reopen_log_thread(after)
+            return
+
         if after.archived and not before.archived and logs.is_logged(after.guild.id) and not logs.is_log_channel(after):
             await logs.save_event("threads", "archive", after.guild.id, details={"thread_id": after.id})
 
@@ -970,6 +986,29 @@ class Logs(commands.Cog):
     async def before_banner_checker(self):
         await self.bot.wait_until_ready()
 
+    # Run every 10 minutes to stop the log threads from being archived
+    @tasks.loop(minutes=10)
+    async def thread_keeper(self):
+        for server_config in config.get("servers") or []:
+            guild = self.bot.get_guild(server_config.get("guild_id"))
+
+            for category, channel_id in logs.get_log_channels(server_config.get("guild_id")).items():
+                thread = guild.get_thread(channel_id) if guild and channel_id else None
+
+                # It could be a normal channel, or already archived
+                if not thread:
+                    continue
+
+                try:
+                    await self._refresh_thread(thread, category)
+                except Exception as e:
+                    Logger.warning(f"Failed to refresh the log thread \"{thread.name}\" (ID: {thread.id}), so it could be archived. Check log.", str(e) or type(e).__name__, task=True)
+
+    # Ensure bot & cache is ready first before task starts
+    @thread_keeper.before_loop
+    async def before_thread_keeper(self):
+        await self.bot.wait_until_ready()
+
     # Run every half hour to finish counting moderator deletions, as Discord doesn't say when it adds more to one
     @tasks.loop(minutes=30)
     async def deletion_counter(self):
@@ -1016,10 +1055,38 @@ class Logs(commands.Cog):
                 Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) could not be found in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
                 continue
 
+            # It could have been archived whilst the bot was offline
+            if isinstance(channel, discord.Thread) and channel.archived:
+                await self._reopen_log_thread(channel)
+
             viewers = [f"\"{member.name}\"" for member in guild.members if member != guild.me and not is_admin(member.id) and channel.permissions_for(member).view_channel]
 
             if viewers:
                 Logger.warning(f"The log channel for \"{category}\" (ID: {channel_id}) can be seen by {len(viewers)} people who aren't bot admins: {", ".join(viewers[:5])}{"..." if len(viewers) > 5 else ""}")
+
+    # Posts in a log thread if nothing else has been for 5 days, as that restarts how long Discord waits before archiving it
+    async def _refresh_thread(self, thread: discord.Thread, category: str):
+        times = [thread.archive_timestamp, self.threads_refreshed_at.get(thread.id)]
+
+        if thread.last_message_id:
+            times.append(discord.utils.snowflake_time(thread.last_message_id))
+
+        idle = discord.utils.utcnow() - max(time for time in times if time)
+
+        # Anything set to less than the usual 7 days has to be sooner
+        if idle < min(datetime.timedelta(days=5), datetime.timedelta(minutes=thread.auto_archive_duration) * 0.75):
+            return
+
+        # Remembered too, as it isn't posted straight away if Discord is having problems
+        self.threads_refreshed_at[thread.id] = discord.utils.utcnow()
+        post_log(category, Embeds.info("Due to lack of activity, this thread has been refreshed."), thread.guild.id)
+
+    # Opens an archived log thread again, which also restarts how long Discord waits before archiving it
+    async def _reopen_log_thread(self, thread: discord.Thread):
+        try:
+            await thread.edit(archived=False, reason="Log threads are kept open.")
+        except Exception as e:
+            Logger.warning(f"Failed to reopen the log thread \"{thread.name}\" (ID: {thread.id}). Check log.", str(e))
 
     # Check if something in a channel should be logged, ignoring threads in the log channels along with the channels themselves
     def _is_logged(self, guild_id: int | None, channel_id: int) -> bool:
