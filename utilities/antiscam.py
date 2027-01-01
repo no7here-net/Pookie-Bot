@@ -342,7 +342,7 @@ async def _skip_images():
 # Scans the newest image that's waiting, returning whether there was one. Text is only read once everything has been compared to known scams, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
     rows = await fetch_rows("""
-        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, f.content_type, s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
+        SELECT h.event_uuid, h.status, h.scan_status, h.file_hash, h.guild_id, h.channel_id, h.reference_id, h.user_id, f.size, COALESCE(h.content_type, f.content_type), s.file_hash IS NOT NULL, s.phash, s.dhash, s.is_read, h.is_review, h.is_backlog,
             EXISTS (SELECT 1 FROM message_logs m WHERE m.message_id = h.reference_id AND m.is_bot = TRUE), h.is_offline OR h.timestamp < %s, s.error
         FROM media_history h
         LEFT JOIN media_files f ON f.file_hash = h.file_hash
@@ -401,9 +401,8 @@ async def _scan_next(bot: discord.Client) -> bool:
         next_status = "done" if scan_status == "reading" else "failed"
         Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
-    if next_status == "done" and scan_status == "reading":
-        scam = await _check_text(message_id)
-    elif next_status == "done":
+    if next_status == "done":
+        # Checked again after reading the text, as someone else could've been quarantined for it in the meantime
         name = find_scam_image(file_hash, phash, dhash)
 
         if name:
@@ -413,6 +412,8 @@ async def _scan_next(bot: discord.Client) -> bool:
                 "image": name,
                 "confidence": get_image_confidence(file_hash, phash, dhash)
             }
+        elif scan_status == "reading":
+            scam = await _check_text(message_id)
         elif phash is not None and scanner.can_read() and not is_forgotten(file_hash, phash, dhash):
             next_status = "reading"
 
