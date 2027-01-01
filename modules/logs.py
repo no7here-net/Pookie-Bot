@@ -338,74 +338,20 @@ class Logs(commands.Cog):
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
         message = payload.message
-        guild_id = logs.get_guild_id(message)
-
-        if not self._is_logged(guild_id, message.channel.id):
-            return
 
         # Pinning an old message sends this too, so ask first rather than treating it as if it was just sent
         sent_at = message.edited_at or message.created_at
         clean_up_minutes = (config.get("antiscam") or {}).get("clean_up_minutes") or 10
         is_old = discord.utils.utcnow() - sent_at > datetime.timedelta(minutes=clean_up_minutes)
 
-        # Link previews usually arrive as an edit, anything already saved is ignored
-        await media.queue_message(message, is_offline=is_old)
-
-        old = await self._fetch_message(message.id, payload.cached_message)
-        new = logs.get_message_data(message)
-
-        if old:
-            old_attachments = [attachment.get("id") for attachment in old.get("extras").get("attachments") or []]
-            new_attachments = [attachment.get("id") for attachment in new.get("extras").get("attachments") or []]
-            is_edited = old.get("content") != new.get("content") or old_attachments != new_attachments
-
-            # Only bots can edit an embed, for anyone else it's just a link preview
-            if message.author.bot and old.get("extras").get("embeds") != new.get("extras").get("embeds"):
-                is_edited = True
-        else:
-            # There is nothing to compare it to, so check if it was only just edited
-            is_edited = message.edited_at and (discord.utils.utcnow() - message.edited_at).total_seconds() < 60
-
-        # Pinning a message & link previews also count as an edit to Discord
-        if not message.edited_at or not is_edited:
-            if old and old.get("extras") != new.get("extras"):
-                await logs.save_extras(message)
-            return
-
-        await logs.save_message(message, "edit")
-
-        # Bots edit their own messages constantly, so only save those
-        if message.author.bot:
-            return
-
-        embed = Embeds.info(f"<@{message.author.id}> edited [a message]({message.jump_url}) in {f"<#{message.channel.id}>" if guild_id else "a DM"}.")
-        embed.add_field(name="Before", value=shorten(self._describe_message(old), 1024) if old else "Sent before logging started.", inline=False)
-        embed.add_field(name="After", value=shorten(self._describe_message(new), 1024), inline=False)
-        embed.set_footer(text=f"User ID: {message.author.id} | Message ID: {message.id}")
-        post_log("messages" if guild_id else "bot", embed, guild_id)
+        await self._log_edit(message, payload.cached_message, is_old)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):
         if not self._is_logged(payload.guild_id, payload.channel_id):
             return
 
-        # Discord only gives the ID, so what it said comes from what was saved
-        message = await self._log_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
-        place = f"<#{payload.channel_id}>" if payload.guild_id else "a DM"
-        view = None
-
-        if message:
-            embed = Embeds.warning(f"A message from <@{message.get("user_id")}> was deleted in {place}.\n\n{shorten(self._describe_message(message), 3500)}")
-            embed.set_footer(text=f"User ID: {message.get("user_id")} | Message ID: {payload.message_id}")
-
-            # Add a button to view files if there were any
-            if self._has_media(message):
-                view = create_media_view("message", payload.message_id)
-        else:
-            embed = Embeds.warning(f"A message was deleted in {place}, but it was sent before logging started.")
-            embed.set_footer(text=f"Message ID: {payload.message_id}")
-
-        post_log("messages" if payload.guild_id else "bot", embed, payload.guild_id, view=view)
+        await self._post_deletion(payload.message_id, payload.guild_id, payload.channel_id, payload.cached_message)
 
     @commands.Cog.listener()
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent):
@@ -1050,6 +996,69 @@ class Logs(commands.Cog):
 
         return True
 
+    # Saves & posts an edit if what the message says has changed
+    async def _log_edit(self, message: discord.Message, cached_message: discord.Message | None, is_offline: bool):
+        guild_id = logs.get_guild_id(message)
+
+        if not self._is_logged(guild_id, message.channel.id):
+            return
+
+        # Link previews usually arrive as an edit, anything already saved is ignored
+        await media.queue_message(message, is_offline=is_offline)
+
+        old = await self._fetch_message(message.id, cached_message)
+        new = logs.get_message_data(message)
+
+        if old:
+            old_attachments = [attachment.get("id") for attachment in old.get("extras").get("attachments") or []]
+            new_attachments = [attachment.get("id") for attachment in new.get("extras").get("attachments") or []]
+            is_edited = old.get("content") != new.get("content") or old_attachments != new_attachments
+
+            # Only bots can edit an embed, for anyone else it's just a link preview
+            if message.author.bot and old.get("extras").get("embeds") != new.get("extras").get("embeds"):
+                is_edited = True
+        else:
+            # There is nothing to compare it to, so check if it was only just edited
+            is_edited = message.edited_at and (discord.utils.utcnow() - message.edited_at).total_seconds() < 60
+
+        # Pinning a message & link previews also count as an edit to Discord
+        if not message.edited_at or not is_edited:
+            if old and old.get("extras") != new.get("extras"):
+                await logs.save_extras(message)
+            return
+
+        await logs.save_message(message, "edit")
+
+        # Bots edit their own messages constantly, so only save those
+        if message.author.bot:
+            return
+
+        embed = Embeds.info(f"<@{message.author.id}> edited [a message]({message.jump_url}) in {f"<#{message.channel.id}>" if guild_id else "a DM"}.")
+        embed.add_field(name="Before", value=shorten(self._describe_message(old), 1024) if old else "Sent before logging started.", inline=False)
+        embed.add_field(name="After", value=shorten(self._describe_message(new), 1024), inline=False)
+        embed.set_footer(text=f"User ID: {message.author.id} | Message ID: {message.id}")
+        post_log("messages" if guild_id else "bot", embed, guild_id)
+
+    # Saves & posts that a message was deleted
+    async def _post_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None):
+        # Discord only gives the ID, so what it said comes from what was saved
+        message = await self._log_deletion(message_id, guild_id, channel_id, cached_message)
+        place = f"<#{channel_id}>" if guild_id else "a DM"
+        view = None
+
+        if message:
+            embed = Embeds.warning(f"A message from <@{message.get("user_id")}> was deleted in {place}.\n\n{shorten(self._describe_message(message), 3500)}")
+            embed.set_footer(text=f"User ID: {message.get("user_id")} | Message ID: {message_id}")
+
+            # Add a button to view files if there were any
+            if self._has_media(message):
+                view = create_media_view("message", message_id)
+        else:
+            embed = Embeds.warning(f"A message was deleted in {place}, but it was sent before logging started.")
+            embed.set_footer(text=f"Message ID: {message_id}")
+
+        post_log("messages" if guild_id else "bot", embed, guild_id, view=view)
+
     # Saves that a message was deleted, returning what it said if that's known
     async def _log_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None) -> dict | None:
         message = await self._fetch_message(message_id, cached_message)
@@ -1379,8 +1388,12 @@ class Logs(commands.Cog):
             failed = result.get("failed")
 
             for channel in result.get("channels"):
+                seen = set()
+
                 try:
                     async for message in channel.history(limit=None, after=after, oldest_first=True):
+                        seen.add(message.id)
+
                         # Don't bring back anything from before someone's data was deleted
                         if message.id < deleted_users.get(message.author.id, 0):
                             continue
@@ -1388,6 +1401,14 @@ class Logs(commands.Cog):
                         # Anything sent since this started is treated as normal
                         if await self._log_message(message, is_offline=message.created_at < started_at):
                             count += 1
+
+                        # Anything from just before the bot went offline is already saved, so check if it has changed since
+                        elif message.edited_at:
+                            await self._log_edit(message, None, True)
+
+                    # Anything that's saved but wasn't there any more must have been deleted
+                    for missing_id in sorted(await logs.fetch_saved_ids(channel.id, after.id, discord.utils.time_snowflake(started_at)) - seen):
+                        await self._post_deletion(missing_id, channel.guild.id if getattr(channel, "guild", None) else None, channel.id, None)
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying again won't help, and would mean starting from the same message forever
                     Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))

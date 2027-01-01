@@ -606,9 +606,18 @@ async def _handle_failure(item: dict, result: dict):
     if is_updated and message_id not in _cancelled:
         Logger.warning(f"Failed to save \"{item.get("filename")}\" from {item.get("context")} (ID: {message_id}). Check log.", error, task=True)
 
+# Check if what's at a link never changes. Discord gives each of its own files a new one & so do the GIF sites, but anything could be swapped on other websites
+def _is_permanent(item: dict) -> bool:
+    url = item.get("url")
+
+    return item.get("context") != "embed" or "/external/" not in url or bool(re.search(r"/https?/([\w-]+\.)*(tenor|giphy|klipy)\.com/", url))
+
 # Downloads a file, unless it has already been saved from the same place
 async def _download(item: dict) -> dict:
-    rows = await fetch_rows("SELECT file_hash FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL LIMIT 1", (item.get("source_key"),))
+    rows = []
+
+    if _is_permanent(item):
+        rows = await fetch_rows("SELECT file_hash FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL LIMIT 1", (item.get("source_key"),))
 
     if rows:
         result = await _finish_download(item, rows[0][0])
