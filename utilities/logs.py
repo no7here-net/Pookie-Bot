@@ -154,12 +154,15 @@ async def save_extras(message: discord.Message):
     await save("UPDATE message_logs SET extras = %s WHERE message_id = %s AND action != 'delete' ORDER BY timestamp DESC, event_id DESC LIMIT 1", (extras, message.id,))
 
 # Saves that a message was deleted, a user ID of 0 means nobody knows who sent it
-async def save_deletion(message_id: int, guild_id: int | None, channel_id: int, user_id: int, is_bot: bool):
+async def save_deletion(message_id: int, guild_id: int | None, channel_id: int, user_id: int, is_bot: bool, is_missed: bool = False):
+    # There's no way of telling who deleted it if the bot was offline
+    extras = json.dumps({"is_missed": True}) if is_missed else None
+
     await save("""
-        INSERT INTO message_logs (message_id, user_id, guild_id, channel_id, action, content, is_bot, timestamp)
-        VALUES (%s, %s, %s, %s, 'delete', '', %s, %s)
+        INSERT INTO message_logs (message_id, user_id, guild_id, channel_id, action, content, extras, is_bot, timestamp)
+        VALUES (%s, %s, %s, %s, 'delete', '', %s, %s, %s)
         ON DUPLICATE KEY UPDATE event_id = event_id
-    """, (message_id, user_id, guild_id, channel_id, is_bot, utc_now(),))
+    """, (message_id, user_id, guild_id, channel_id, extras, is_bot, utc_now(),))
 
 # Saves someone joining, leaving or doing something in a voice channel
 async def save_voice(guild_id: int, user_id: int, channel_id: int, action: str, timestamp: datetime.datetime):
@@ -458,8 +461,14 @@ async def update_deletion_counts(guild: discord.Guild, days: int = 1) -> bool:
         Logger.warning(f"Failed to update how many messages moderators deleted in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e), task=True)
         return False
 
-# Permanently deletes everything saved about someone, besides moderation logs
-async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int:
+# Permanently deletes everything saved about someone, besides moderation logs. Returns None if the database can't be reached
+async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int | None:
+    # Anything still waiting would be saved again afterwards
+    await retry_unsaved()
+
+    if count_unsaved():
+        return None
+
     # The bot's side of their DMs is about them too
     rows = await fetch_rows("SELECT DISTINCT channel_id FROM message_logs WHERE user_id = %s AND guild_id IS NULL AND is_bot = FALSE", (user_id,))
     channel_ids = {row[0] for row in rows}

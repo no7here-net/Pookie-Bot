@@ -214,7 +214,14 @@ class Logs(commands.Cog):
         except Exception as e:
             Logger.warning(f"Failed to find the DMs with \"{user.name}\" (ID: {user.id}), so anything sent to them might not be deleted. Check log.", str(e))
 
-        deleted = await logs.delete_user_logs(user.id, channel_id) + await media.delete_user_media(user.id)
+        deleted = await logs.delete_user_logs(user.id, channel_id)
+
+        if deleted is None:
+            embed = Embeds.error("Nothing was deleted, as some events are still waiting to be saved. Try again shortly.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        deleted += await media.delete_user_media(user.id)
 
         # Remove them from wrapped too
         await clear_cache()
@@ -1040,9 +1047,9 @@ class Logs(commands.Cog):
         post_log("messages" if guild_id else "bot", embed, guild_id)
 
     # Saves & posts that a message was deleted
-    async def _post_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None):
+    async def _post_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None, is_missed: bool = False):
         # Discord only gives the ID, so what it said comes from what was saved
-        message = await self._log_deletion(message_id, guild_id, channel_id, cached_message)
+        message = await self._log_deletion(message_id, guild_id, channel_id, cached_message, is_missed)
         place = f"<#{channel_id}>" if guild_id else "a DM"
         view = None
 
@@ -1060,13 +1067,13 @@ class Logs(commands.Cog):
         post_log("messages" if guild_id else "bot", embed, guild_id, view=view)
 
     # Saves that a message was deleted, returning what it said if that's known
-    async def _log_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None) -> dict | None:
+    async def _log_deletion(self, message_id: int, guild_id: int | None, channel_id: int, cached_message: discord.Message | None, is_missed: bool = False) -> dict | None:
         message = await self._fetch_message(message_id, cached_message)
 
         if message:
-            await logs.save_deletion(message_id, guild_id, channel_id, message.get("user_id"), message.get("is_bot"))
+            await logs.save_deletion(message_id, guild_id, channel_id, message.get("user_id"), message.get("is_bot"), is_missed)
         else:
-            await logs.save_deletion(message_id, guild_id, channel_id, 0, False)
+            await logs.save_deletion(message_id, guild_id, channel_id, 0, False, is_missed)
 
         return message
 
@@ -1408,7 +1415,7 @@ class Logs(commands.Cog):
 
                     # Anything that's saved but wasn't there any more must have been deleted
                     for missing_id in sorted(await logs.fetch_saved_ids(channel.id, after.id, discord.utils.time_snowflake(started_at)) - seen):
-                        await self._post_deletion(missing_id, channel.guild.id if getattr(channel, "guild", None) else None, channel.id, None)
+                        await self._post_deletion(missing_id, channel.guild.id if getattr(channel, "guild", None) else None, channel.id, None, is_missed=True)
                 except (discord.Forbidden, discord.NotFound) as e:
                     # Trying again won't help, and would mean starting from the same message forever
                     Logger.warning(f"Skipped catching up on messages in channel (ID: {channel.id}), as the bot can't read it. Check log.", str(e))
