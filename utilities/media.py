@@ -625,10 +625,10 @@ async def _download(item: dict) -> dict:
     rows = []
 
     if _is_permanent(item):
-        rows = await fetch_rows("SELECT file_hash FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL LIMIT 1", (item.get("source_key"),))
+        rows = await fetch_rows("SELECT file_hash, content_type FROM media_history WHERE source_key = %s AND file_hash IS NOT NULL ORDER BY content_type IS NULL LIMIT 1", (item.get("source_key"),))
 
     if rows:
-        result = await _finish_download(item, rows[0][0])
+        result = await _finish_download(item, rows[0][0], content_type=rows[0][1])
 
         # Carry on if that one isn't saved any more
         if not result.get("is_missing"):
@@ -777,7 +777,11 @@ async def _finish_download(item: dict, file_hash: str, size: int = None, content
                 _cache_sizes.pop(f"{event_uuid}.part", None)
                 _cache_sizes[file_hash] = size
 
-            await cur.execute("UPDATE media_history SET file_hash = %s, status = %s, error = NULL WHERE event_uuid = %s", (file_hash, "blocked" if file_status == "purged" else "done", event_uuid,))
+            # Links don't say what they are until they've been downloaded, and the same file could have been sent as something else before
+            await cur.execute("""
+                UPDATE media_history SET file_hash = %s, status = %s, error = NULL, content_type = COALESCE(content_type, %s)
+                WHERE event_uuid = %s
+            """, (file_hash, "blocked" if file_status == "purged" else "done", content_type[:100] if content_type else None, event_uuid,))
             await conn.commit()
 
     _wake_workers()
