@@ -36,7 +36,7 @@ from utilities.config import config, get_colour, get_guild_config
 from utilities.helpers import fetch_username, get_message_id, is_admin, is_server_admin
 from utilities.interactions import OfflineButton, ReportButton, ReviewButton
 from utilities.logs import fetch_original, get_guild_id, get_message_data, is_log_channel
-from utilities.quarantine import quarantine_list, quarantine_user, release_user
+from utilities.quarantine import quarantine_list, release_user
 from utilities.scams import count_phrases, fetch_scams, forget_message, learn_images
 from utilities.reports import ask_report
 from utilities.posts import shorten
@@ -94,9 +94,9 @@ class Moderation(commands.Cog):
         return
 
     @app_commands.command(name="quarantine", description="Lock a compromised account out of the server or let it back in.")
-    @app_commands.describe(action="Whether to add, remove or list quarantined users. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined.", mistake="Whether removing a false alarm, which also stops the images that caused it from counting.")
+    @app_commands.describe(action="Add also deletes what they sent in the last 10 minutes. Remove also gives their roles back.", user="User to target. Required for add and remove.", reason="Why they are being quarantined. This is also sent to them & posted for everyone to see.", mistake="Whether removing a false alarm, which also stops the images that caused it from counting.")
     @app_commands.check(is_any_admin)
-    async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = "No reason given.", mistake: bool = False):
+    async def quarantine(self, interaction: discord.Interaction, action: Literal["add", "remove", "list"] = "add", user: discord.User = None, reason: app_commands.Range[str, 1, 400] = None, mistake: bool = False):
         # Add & remove target a specific user, so one must be provided
         if action in ("add", "remove") and user is None:
             embed = Embeds.error("You must provide a user for this action.")
@@ -112,16 +112,29 @@ class Moderation(commands.Cog):
                 await interaction.followup.send(embed=embed, ephemeral=True)
                 return
 
-            # Anything that failed or was given back by hand is tried again if they already are
-            result = await quarantine_user(interaction.guild, user.id, user.name, interaction.user.id, reason)
+            # Does everything that anti-scam would. Anything that failed or was given back by hand is tried again if they already are
+            result = await respond(interaction.guild, user.id, user.name, {"reason": reason, "added_by_id": interaction.user.id, "is_manual": True})
+
+            if not result:
+                embed = Embeds.warning(f"<@{user.id}> is already being quarantined.")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+                return
+
             Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) quarantined \"{user.name}\" (ID: {user.id}).")
 
-            if result.get("success") and not result.get("is_new"):
-                embed = Embeds.success(f"<@{user.id}> was already quarantined, so everything was checked again.")
-            elif result.get("success"):
-                embed = Embeds.success(f"<@{user.id}> has been quarantined.")
+            if not result.get("is_locked_out"):
+                description = f"<@{user.id}> was only partly quarantined"
+            elif result.get("is_new"):
+                description = f"<@{user.id}> has been quarantined"
             else:
-                embed = Embeds.warning(f"<@{user.id}> was only partly quarantined. Couldn't {" or ".join(result.get("failed"))}.")
+                description = f"<@{user.id}> was already quarantined, so everything was checked again"
+
+            description += f", and {result.get("deleted")} message(s) were deleted."
+
+            if result.get("failed"):
+                embed = Embeds.warning(f"{description} Couldn't {" or ".join(result.get("failed"))}.")
+            else:
+                embed = Embeds.success(description)
             await interaction.followup.send(embed=embed, ephemeral=True)
 
         elif action == "remove":

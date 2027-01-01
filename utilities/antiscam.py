@@ -211,26 +211,32 @@ async def review_message(message_id: int) -> dict:
         "is_scam": any(known) or bool((await _judge_message(message_id)).get("scam"))
     }
 
-# Quarantines a compromised account & deletes everything it sent recently. Webhooks & apps that aren't in the server only have their messages deleted
-async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True):
+# Quarantines a compromised account & deletes what it sent recently. Webhooks & apps that aren't in the server only have it deleted. Returns None if that's already happening
+async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict, can_quarantine: bool = True) -> dict | None:
     reason = scam.get("reason")
     messages = scam.get("messages")
     added_by_id = scam.get("added_by_id") or guild.me.id
 
     if (guild.id, user_id) in _responding:
         _responding[(guild.id, user_id)].update(messages or {})
-        return
+        return None
 
     _responding[(guild.id, user_id)] = dict(messages or {})
 
+    # Nothing has to be written when quarantining someone by hand
+    full_reason = reason or "No reason given."
+    prefix = "" if scam.get("is_manual") else "Compromised account: "
+
     try:
         # Neither has to wait for the other, and both need to happen as soon as possible
-        tasks = [quarantine_user(guild, user_id, username, added_by_id, f"Compromised account: {reason}")] if can_quarantine else []
+        tasks = [quarantine_user(guild, user_id, username, added_by_id, f"{prefix}{full_reason}")] if can_quarantine else []
         *results, removed = await asyncio.gather(*tasks, _clean_up(guild, user_id, scam.get("sent_at")))
         failed = results[0].get("failed") if results else []
+        is_new = bool(results and results[0].get("is_new"))
+        is_locked_out = bool(results and results[0].get("success"))
 
         # The server owner can't be timed out, so only tell anyone the first time in case they carry on
-        if results and results[0].get("is_new"):
+        if is_new:
             if not await _send_dm(guild, user_id, reason):
                 failed.append("send them a DM")
             if not await _announce(guild, user_id, reason, scam.get("channel_id")):
@@ -259,7 +265,7 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
             removed["channels"] = sorted({*removed.get("channels"), *deleted.values()})
 
         if can_quarantine:
-            Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {reason}")
+            Logger.warning(f"\"{username}\" (ID: {user_id}) was quarantined in \"{guild.name}\" (ID: {guild.id}) as their account looks compromised, and {removed.get("count")} message(s) were deleted. {full_reason}")
             embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
         else:
             Logger.warning(f"{removed.get("count")} message(s) from an app or webhook (ID: {user_id}) were deleted in \"{guild.name}\" (ID: {guild.id}) as they look like a scam. It couldn't be quarantined, as it isn't in the server. {reason}")
@@ -267,8 +273,10 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
 
         await save_event("moderation", "scam", guild.id, user_id, added_by_id, {"reason": reason, "message_id": evidence_id, "failed": failed, "messages": removed.get("count"), "channels": removed.get("channels"), "learnt": learnt, "confidence": scam.get("confidence"), "image": scam.get("image"), "phrases": scam.get("phrases"), "ai": scam.get("ai")})
 
-        embed.add_field(name="Reason", value=reason, inline=False)
-
+        if reason:
+            embed.add_field(name="Reason", value=reason, inline=False)
+        if scam.get("added_by_id"):
+            embed.add_field(name="Added by", value=f"<@{added_by_id}>", inline=False)
         if scam.get("image"):
             embed.add_field(name="Image", value=scam.get("image"), inline=False)
         if scam.get("phrases"):
@@ -289,6 +297,14 @@ async def respond(guild: discord.Guild, user_id: int, username: str, scam: dict,
 
         embed.set_footer(text=f"Username: {username} | User ID: {user_id}")
         post_log("moderation", embed, guild.id, view=interactions.create_media_view("message", evidence_id) if evidence_id else None)
+
+        return {
+            "success": not failed,
+            "failed": failed,
+            "is_new": is_new,
+            "is_locked_out": is_locked_out,
+            "deleted": removed.get("count")
+        }
     finally:
         _responding.pop((guild.id, user_id))
 
@@ -679,7 +695,7 @@ def _get_clean_up_time() -> datetime.timedelta:
     return datetime.timedelta(minutes=(config.get("antiscam") or {}).get("clean_up_minutes") or 10)
 
 # Tells someone that they've been quarantined & what to do about it, returning whether it could be sent
-async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
+async def _send_dm(guild: discord.Guild, user_id: int, reason: str | None) -> bool:
     member = guild.get_member(user_id)
 
     # They have to be in the server to be sent one
@@ -691,7 +707,10 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         return True
 
     embed = Embeds.warning(f"You were quarantined in **{discord.utils.escape_markdown(guild.name)}**, as your account looks compromised.")
-    embed.add_field(name="Reason", value=reason, inline=False)
+
+    if reason:
+        embed.add_field(name="Reason", value=reason, inline=False)
+
     embed.add_field(name="What to do", value="Change your password & scan your device for malware.", inline=False)
 
     try:
@@ -702,7 +721,7 @@ async def _send_dm(guild: discord.Guild, user_id: int, reason: str) -> bool:
         return False
 
 # Tells everyone else that someone was quarantined, using general if it wasn't because of one channel. Returns whether it could be sent
-async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id: int | None) -> bool:
+async def _announce(guild: discord.Guild, user_id: int, reason: str | None, channel_id: int | None) -> bool:
     channel_id = channel_id or (get_guild_config(guild.id).get("channels") or {}).get("general")
 
     # Nothing is posted if general isn't in the config
@@ -710,7 +729,9 @@ async def _announce(guild: discord.Guild, user_id: int, reason: str, channel_id:
         return True
 
     embed = Embeds.warning(f"<@{user_id}> was quarantined, as their account looks compromised.")
-    embed.add_field(name="Reason", value=reason, inline=False)
+
+    if reason:
+        embed.add_field(name="Reason", value=reason, inline=False)
 
     try:
         channel = guild.get_channel_or_thread(channel_id) or await guild.fetch_channel(channel_id)
