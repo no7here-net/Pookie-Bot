@@ -248,9 +248,14 @@ async def save_missed_join(member: discord.Member):
     details = {"username": member.name, "created_at": member.created_at, "is_bot": member.bot, "invite": None}
     await save_event("members", "join", member.guild.id, member.id, details=details, timestamp=joined_at)
 
-# Saves a small value that has to survive a restart
-async def save_state(name: str, value: str):
-    await save("INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)", (name, value,))
+# Saves a small value that has to survive a restart. Urgent ones skip anything still waiting to be saved
+async def save_state(name: str, value: str, is_urgent: bool = False):
+    query = "INSERT INTO log_state (name, value) VALUES (%s, %s) ON DUPLICATE KEY UPDATE value = VALUES(value)"
+
+    if is_urgent:
+        await run_query(query, (name, value,))
+    else:
+        await save(query, (name, value,))
 
 # Removes a saved value once it's no longer needed
 async def clear_state(name: str):

@@ -637,7 +637,8 @@ class Invites(commands.Cog):
                 if count:
                     Logger.info(f"The bot was offline, so {count} member(s) waiting to be verified in \"{guild.name}\" (ID: {guild.id}) were given more time.", task=True)
 
-            await save_state(state_name, str(checked_at))
+            # Anything that checks again before this is saved would give them more time twice
+            await save_state(state_name, str(checked_at), is_urgent=True)
 
     # Puts anyone who joined whilst the bot was offline through the gatekeeper, as Discord only says who joined whilst it's connected
     async def _catch_up_joins(self, guild: discord.Guild, server_config: dict):
