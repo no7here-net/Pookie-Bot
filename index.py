@@ -153,6 +153,10 @@ class PookieBot(commands.Bot):
 
     # Slash command error handler
     async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
+        # They haven't run anything yet, and Discord doesn't let suggestions have an error
+        if interaction.type == discord.InteractionType.autocomplete:
+            return
+
         cmd_name = interaction.command.name if interaction.command else "unknown"
 
         # Pass the result on to the logs module. Order matters, as the specific errors are types of CheckFailure too

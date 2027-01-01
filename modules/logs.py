@@ -147,6 +147,39 @@ class Logs(commands.Cog):
         embed = Embeds.info("\n".join(lines))
         await interaction.followup.send(embed=embed, ephemeral=True)
 
+    @logs_group.command(name="file", description="Send the bot's log file, which only you can see.")
+    @app_commands.describe(log="Which one to send. Uses the current one if this is empty.")
+    async def send_log(self, interaction: discord.Interaction, log: str = None):
+        # Prevent Discord timing out
+        await interaction.response.defer(ephemeral=True)
+
+        names = logs.list_log_files()
+        name = log or names[0]
+
+        # Only ever send something from the list, as anything can be typed in
+        if name not in names:
+            embed = Embeds.error("That log doesn't exist. Pick one from the list.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        # Leave some room for the rest of the message
+        result = await logs.fetch_log_file(name, interaction.filesize_limit - 64 * 1024)
+        note = f" {result.get("note")}" if result.get("note") else ""
+
+        Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) viewed the log \"{name}\".")
+        embed = Embeds.success(f"Here's the {"current log" if name == names[0] else "log"}.{note}")
+        await interaction.followup.send(embed=embed, file=discord.File(io.BytesIO(result.get("file")), filename=result.get("filename")), ephemeral=True)
+
+    # Lists the newest logs, or any that match what has been typed so far
+    @send_log.autocomplete("log")
+    async def list_logs(self, interaction: discord.Interaction, current: str) -> list:
+        if not is_admin(interaction.user.id):
+            return []
+
+        # Discord only allows 25
+        names = [name for name in logs.list_log_files() if current.lower() in name.lower()]
+        return [app_commands.Choice(name=name, value=name) for name in names[:25]]
+
     @logs_group.command(name="media", description="View the saved media from a message, even if it has been deleted.")
     @app_commands.describe(message="Link to or ID of the message.")
     async def view_media(self, interaction: discord.Interaction, message: str):

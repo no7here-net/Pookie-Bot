@@ -25,10 +25,12 @@ import aiomysql
 import discord
 import asyncio
 import datetime
+import io
 import json
 import os
 import re
 import uuid
+import zipfile
 
 import utilities.database as db
 
@@ -514,9 +516,54 @@ async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int | Non
 
     return deleted
 
+# Fetch the name of every log file, newest first. A new one is made each time the bot starts, so the first is the current one
+def list_log_files() -> list:
+    return sorted((name for name in os.listdir("logs") if name.endswith(".log")), reverse=True)
+
+# Fetch a log file to send, making it smaller if it's over the limit
+async def fetch_log_file(name: str, limit: int) -> dict:
+    return await asyncio.to_thread(_sync_read_log, name, limit)
+
 # ================
 # INTERNAL HELPERS
 # ================
+
+# Reads a log file, zipping it if it's too large. If that isn't enough, only the newest part is kept
+def _sync_read_log(name: str, limit: int) -> dict:
+    path = f"logs/{name}"
+    size = os.path.getsize(path)
+
+    if size <= limit:
+        with open(path, "rb") as f:
+            return {
+                "filename": name,
+                "file": f.read(),
+                "note": None
+            }
+
+    zipped = io.BytesIO()
+
+    with zipfile.ZipFile(zipped, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(path, name)
+
+    if zipped.tell() <= limit:
+        return {
+            "filename": f"{name}.zip",
+            "file": zipped.getvalue(),
+            "note": "It was too large to send by itself, so it's zipped."
+        }
+
+    with open(path, "rb") as f:
+        f.seek(size - limit)
+
+        # Start from a whole line
+        f.readline()
+
+        return {
+            "filename": name,
+            "file": f.read(limit),
+            "note": "It was too large to send, so this is only the newest part. The rest is on the server."
+        }
 
 # Saves an event to the database, or the local file if that isn't possible
 async def _save(query: str, params: tuple) -> bool:
