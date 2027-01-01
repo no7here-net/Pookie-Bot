@@ -438,8 +438,8 @@ class Invites(commands.Cog):
             for entry in expired_users:
                 user_id, guild_id, message_id = entry
 
-                # Anyone quarantined is ignored, even if the database doesn't know about it yet
-                if guild_id in failed_guilds or await is_quarantined(guild_id, user_id):
+                # Anyone quarantined is ignored, even if the database doesn't know about it yet. They're left for next time if it can't be checked
+                if guild_id in failed_guilds or await is_quarantined(guild_id, user_id) is not False:
                     continue
 
                 # Fetch username once for ban_user & logging / embeds
