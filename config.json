@@ -79,6 +79,8 @@
         "burst_ms": 1000,
         "duplicate_channels": 3,
         "duplicate_seconds": 15,
+        "forward_channels": 6,
+        "forward_seconds": 5,
         "clean_up_minutes": 10,
         "automod_rules": [],
         "image_distance": 8,
