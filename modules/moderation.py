@@ -87,13 +87,13 @@ class Moderation(commands.Cog):
             Logger.info(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) sent an echo to \"{channel.name}\" (ID: {channel.id}).")
             embed = Embeds.success(f"Message sent to <#{channel.id}>.")
             await interaction.followup.send(embed=embed, ephemeral=True)
-        except Exception:
+        except Exception as e:
             try:
-                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to send an echo but an exception occurred whilst processing.")
+                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to send an echo but an exception occurred whilst processing. Check log.", str(e))
                 embed = Embeds.error(f"Failed to send message to <#{channel.id}>.")
                 await interaction.followup.send(embed=embed, ephemeral=True)
-            except Exception:
-                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to send an echo but an exception occurred whilst processing and failed to respond.")
+            except Exception as error:
+                Logger.warning(f"\"{interaction.user.name}\" (ID: {interaction.user.id}) tried to send an echo but an exception occurred whilst processing and failed to respond. Check log.", str(error))
         return
 
     @app_commands.command(name="quarantine", description="Lock a compromised account out of the server or let it back in.")

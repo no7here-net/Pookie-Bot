@@ -182,8 +182,8 @@ async def verify_member(member: discord.Member, task: bool = False) -> bool:
     try:
         await member.add_roles(role)
         Logger.info(f"\"{username}\" (ID: {user_id}) was successfully given the verified role.", task=task)
-    except Exception:
-        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be given the verified role.", task=task)
+    except Exception as e:
+        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be given the verified role. Check log.", str(e), task=task)
         return False
 
     try:
@@ -191,9 +191,9 @@ async def verify_member(member: discord.Member, task: bool = False) -> bool:
             async with conn.cursor() as cur:
                 # Remove & clear pending / preverified lists
                 await clear_verification_state(member.guild.id, user_id, cur=cur)
-    except Exception:
+    except Exception as e:
         # Incase database update fails
-        Logger.warning(f"\"{username}\" (ID: {user_id}) received the verified role but database failed to update. Manual correction required.", task=task)
+        Logger.warning(f"\"{username}\" (ID: {user_id}) received the verified role but database failed to update. Manual correction required. Check log.", str(e), task=task)
     return True
 
 # Accept verification logic for verification buttons
@@ -210,8 +210,8 @@ async def process_verification(client: discord.Client, guild: discord.Guild, mes
     try:
         # Find member in server
         member = await guild.fetch_member(user_id)
-    except Exception:
-        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be fetched as a member in server \"{guild.name}\" (ID: {guild.id}).")
+    except Exception as e:
+        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be fetched as a member in server \"{guild.name}\" (ID: {guild.id}). Check log.", str(e))
         return (None, None)
 
     # If they exist, verify
@@ -252,8 +252,8 @@ async def ban_user(client: discord.Client, guild: discord.Guild, user_id: int, u
     try:
         # discord.Object works even if user is no longer in server. Their messages would be deleted by default
         await guild.ban(discord.Object(id=user_id), reason=reason, delete_message_seconds=0)
-    except Exception:
-        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be banned.", task=task)
+    except Exception as e:
+        Logger.warning(f"\"{username}\" (ID: {user_id}) could not be banned. Check log.", str(e), task=task)
         return False
 
     # Clear from pending list, pre-verified & add discord mod log
@@ -263,8 +263,8 @@ async def ban_user(client: discord.Client, guild: discord.Guild, user_id: int, u
                 await clear_verification_state(guild.id, user_id, cur=cur)
                 # Log the ban action using the bot's own ID as the added_by_id
                 await log_action(guild.id, user_id, added_by_id, "ban", reason, cur)
-    except Exception:
-        Logger.warning(f"\"{username}\" (ID: {user_id}) was banned, but the database failed to update. Manual correction required.", task=task)
+    except Exception as e:
+        Logger.warning(f"\"{username}\" (ID: {user_id}) was banned, but the database failed to update. Manual correction required. Check log.", str(e), task=task)
         return True
     return True
 
@@ -299,6 +299,6 @@ async def retire_join_message(guild: discord.Guild, server_config: dict, message
         message = await channel.fetch_message(message_id)
         await message.edit(embed=embed, view=None)
         return True
-    except Exception:
-        Logger.warning(f"Join message (ID: {message_id}) could not be updated in the joins channel (ID: {channel.id}).", task=task)
+    except Exception as e:
+        Logger.warning(f"Join message (ID: {message_id}) could not be updated in the joins channel (ID: {channel.id}). Check log.", str(e), task=task)
         return False
