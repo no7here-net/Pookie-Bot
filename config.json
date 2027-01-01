@@ -63,6 +63,9 @@
             }
         }
     },
+    "logs": {
+        "activity_minutes": 5
+    },
     "media": {
         "cache_limit_mb": 4096,
         "min_free_disk_mb": 2048,
