@@ -53,6 +53,9 @@ def _validate_numeric(new_config: dict) -> str | None:
     for key in ("cache_limit_mb", "min_free_disk_mb", "large_file_mb"):
         checks.append((f"media.{key}", media.get(key)))
 
+    logs = new_config.get("logs") or {}
+    checks.append(("logs.activity_minutes", logs.get("activity_minutes")))
+
     quarantine = new_config.get("quarantine") or {}
     checks.append(("quarantine.timeout_days", quarantine.get("timeout_days")))
 
@@ -146,7 +149,7 @@ def _validate(new_config: dict) -> str | None:
 
     # Find every section, including the ones inside others
     customisation = new_config.get("customisation") or {}
-    sections = {key: new_config.get(key) for key in ("auth", "modules", "minecraft", "media", "quarantine", "antiscam", "wrapped", "customisation")}
+    sections = {key: new_config.get(key) for key in ("auth", "modules", "minecraft", "logs", "media", "quarantine", "antiscam", "wrapped", "customisation")}
 
     if isinstance(new_config.get("wrapped"), dict):
         sections["wrapped.include"] = new_config.get("wrapped").get("include")
