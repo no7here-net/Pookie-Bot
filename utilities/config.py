@@ -69,88 +69,129 @@ def _get_settings() -> dict:
         "servers.channels.logs": ["activity", "bot", "messages", "members", "moderation", "server", "voice"]
     }
 
-# Finds every section at a path, as there can be more than one server
+# Finds every section at a path along with where it actually is, as there can be more than one server
 def _find_sections(new_config: dict, path: str) -> list:
-    sections = [new_config]
+    sections = [("", new_config)]
 
     for name in path.split(".") if path else []:
         found = []
 
-        for section in sections:
-            values = list(section.values()) if name == "*" else [section.get(name)]
+        for place, section in sections:
+            values = section.items() if name == "*" else [(name, section.get(name))]
 
-            for value in values:
-                found += value if isinstance(value, list) else [value]
+            for key, value in values:
+                full_path = f"{place}.{key}" if place else key
+                found += [(full_path, item) for item in (value if isinstance(value, list) else [value])]
 
         # Anything that should be a section but isn't has its own error
-        sections = [section for section in found if isinstance(section, dict)]
+        sections = [(place, section) for place, section in found if isinstance(section, dict)]
 
     return sections
 
 # Checks every name, as a misspelt one would use the default without saying so
 def _validate_names(new_config: dict) -> str | None:
     for path, names in _get_settings().items():
-        for section in _find_sections(new_config, path):
+        for section_path, section in _find_sections(new_config, path):
             for name in section:
                 if name in names:
                     continue
 
                 closest = difflib.get_close_matches(name, names, n=1)
-                place = f" in \"{path}\"" if path else ""
+                place = f" in \"{section_path}\"" if section_path else ""
                 hint = f" (did you mean \"{closest[0]}\"?)" if closest else ""
                 return f"\"{name}\" isn't a setting{place}{hint}"
 
     return None
 
-# Checks the numeric values that reach a comparison or a socket timeout at runtime, so a typo is rejected here rather than taking down a task on the next poll
-def _validate_numeric(new_config: dict) -> str | None:
-    minecraft = new_config.get("minecraft") or {}
+# The lowest & highest that every number in config.json can be, so a typo can't quarantine everyone or delete months of messages. New ones have to be added here too
+def _get_limits() -> dict:
+    return {
+        "minecraft": {
+            "offline_threshold": (1, 60)
+        },
+        "minecraft.servers.*": {
+            "game_port": (1, 65535),
+            "rcon_port": (1, 65535),
+            "health_timeout": (1, 60)
+        },
+        "logs": {
+            "activity_minutes": (1, 60)
+        },
 
-    # Every value is optional, as each consumer carries its own default
-    checks = [("offline_threshold", minecraft.get("offline_threshold"))]
+        # Discord allows files of up to 500 MB, and the bot can't run without any free space for its own logs
+        "media": {
+            "cache_limit_mb": (512, 1048576),
+            "min_free_disk_mb": (512, 1048576),
+            "large_file_mb": (1, 500)
+        },
 
-    media = new_config.get("media") or {}
+        # Discord doesn't allow timeouts any longer than this
+        "quarantine": {
+            "timeout_days": (1, 28)
+        },
 
-    for key in ("cache_limit_mb", "min_free_disk_mb", "large_file_mb"):
-        checks.append((f"media.{key}", media.get(key)))
+        # Everyone would be quarantined for their first message if it only took 1 channel, and Discord lets people forward to 5 at once
+        "antiscam": {
+            "burst_channels": (2, 10),
+            "burst_ms": (100, 5000),
+            "duplicate_channels": (2, 10),
+            "duplicate_seconds": (1, 120),
+            "forward_channels": (6, 20),
+            "forward_seconds": (1, 60),
+            "clean_up_minutes": (1, 60),
+            "image_distance": (1, 12),
+            "text_score": (4, 20)
+        },
 
-    logs = new_config.get("logs") or {}
-    checks.append(("logs.activity_minutes", logs.get("activity_minutes")))
+        # These are percentages, besides the size as Gemini refuses anything over 20 MB once it has been encoded
+        "antiscam.ai": {
+            "scam_confidence": (50, 100),
+            "unsure_confidence": (1, 100),
+            "joke_confidence": (1, 100),
+            "thinking_confidence": (50, 100),
+            "max_size_mb": (1, 14)
+        },
 
-    quarantine = new_config.get("quarantine") or {}
-    checks.append(("quarantine.timeout_days", quarantine.get("timeout_days")))
+        # Discord started in 2015, and dates only go up to the year 9999
+        "wrapped": {
+            "first_year": (2015, 9998),
+            "cache_minutes": (1, 1440)
+        }
+    }
 
-    antiscam = new_config.get("antiscam") or {}
+# Every setting that has to be text. Colours, emojis & time zones have checks of their own
+def _get_texts() -> dict:
+    return {
+        "auth": ["discord_token", "gemini"],
+        "auth.database": ["name", "host", "username", "password"],
+        "auth.backblaze": ["bucket", "key_id", "application_key"],
+        "auth.ssh": ["host", "username", "key"],
+        "minecraft.servers.*": ["address", "rcon_password", "health_command"],
+        "antiscam": ["models_url"],
+        "antiscam.ai": ["url", "decision_model", "thinking_model"]
+    }
 
-    for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "forward_channels", "forward_seconds", "clean_up_minutes", "image_distance", "text_score"):
-        checks.append((f"antiscam.{key}", antiscam.get(key)))
+# Checks every number & piece of text. All of them are optional here, as whatever uses them has its own default
+def _validate_values(new_config: dict) -> str | None:
+    for path, limits in _get_limits().items():
+        for section_path, section in _find_sections(new_config, path):
+            for name, (lowest, highest) in limits.items():
+                value = section.get(name)
 
-    ai = antiscam.get("ai") or {}
+                if value is None:
+                    continue
 
-    for key in ("scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence", "max_size_mb"):
-        checks.append((f"antiscam.ai.{key}", ai.get(key)))
+                # bool is a subclass of int, so it has to be excluded explicitly
+                if isinstance(value, bool) or not isinstance(value, int) or not lowest <= value <= highest:
+                    return f"\"{section_path}.{name}\" must be a whole number from {lowest} to {highest}, but was {value!r}"
 
-    wrapped = new_config.get("wrapped") or {}
+    for path, names in _get_texts().items():
+        for section_path, section in _find_sections(new_config, path):
+            for name in names:
+                value = section.get(name)
 
-    for key in ("first_year", "cache_minutes"):
-        checks.append((f"wrapped.{key}", wrapped.get(key)))
-
-    for name, server in (minecraft.get("servers") or {}).items():
-        for key in ("health_timeout", "game_port", "rcon_port"):
-            checks.append((f"{name}.{key}", (server or {}).get(key)))
-
-    for key, value in checks:
-        if value is None:
-            continue
-
-        # bool is a subclass of int, so it has to be excluded explicitly
-        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-            return f"\"{key}\" must be a whole number of at least 1, but was {value!r}"
-
-    # Everyone would be quarantined for their first message if these were 1
-    for key in ("burst_channels", "duplicate_channels", "forward_channels"):
-        if antiscam.get(key) == 1:
-            return f"\"antiscam.{key}\" must be at least 2, but was 1"
+                if value is not None and not isinstance(value, str):
+                    return f"\"{section_path}.{name}\" must be text, but was {value!r}"
 
     return None
 
@@ -200,7 +241,7 @@ def _validate_ids(new_config: dict) -> str | None:
         # Each type needs its own, or they'd all be mixed together
         channel_ids = [channel_id for channel_id in log_channels.values() if channel_id]
 
-        if len(set(channel_ids)) != len(channel_ids):
+        if any(channel_ids.count(channel_id) > 1 for channel_id in channel_ids):
             return "two types of log in \"channels.logs\" have the same channel"
 
     for key, value in checks:
@@ -255,53 +296,35 @@ def _validate(new_config: dict) -> str | None:
     lists = {
         "servers": new_config.get("servers"),
         "admins": new_config.get("admins"),
-        "antiscam.automod_rules": antiscam.get("automod_rules")
+        "antiscam.automod_rules": antiscam.get("automod_rules"),
+        "auth.ssh": (new_config.get("auth") or {}).get("ssh")
     }
 
     for key, value in lists.items():
         if value is not None and not isinstance(value, list):
             return f"\"{key}\" must be a list, but was {value!r}"
 
+    # Everything in these has to be an object
+    items = {f"minecraft.servers.{name}": server for name, server in ((new_config.get("minecraft") or {}).get("servers") or {}).items()}
+    items.update({f"auth.ssh.{count}": host for count, host in enumerate(lists.get("auth.ssh") or [], 1)})
+
+    for key, value in items.items():
+        if not isinstance(value, dict):
+            return f"\"{key}\" must be an object, but was {value!r}"
+
     error = _validate_ids(new_config)
 
     if error:
         return error
 
-    error = _validate_numeric(new_config)
+    error = _validate_values(new_config)
 
     if error:
         return error
 
-    # These are percentages
-    for key in ("scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence"):
-        if (ai.get(key) or 0) > 100:
-            return f"\"antiscam.ai.{key}\" can't be more than 100, but was {ai.get(key)!r}"
-
-    # This is out of 64, and anything higher would match normal images
-    if (antiscam.get("image_distance") or 8) > 12:
-        return f"\"antiscam.image_distance\" can't be more than 12, but was {antiscam.get("image_distance")!r}"
-
-    # Dates only go up to the year 9999, and it needs to know when the next one starts
-    if ((new_config.get("wrapped") or {}).get("first_year") or 2027) > 9998:
-        return f"\"wrapped.first_year\" can't be more than 9998, but was {new_config.get("wrapped").get("first_year")!r}"
-
-    # These all have to be text
-    texts = {f"auth.database.{key}": value for key, value in ((new_config.get("auth") or {}).get("database") or {}).items()}
-    texts["antiscam.models_url"] = antiscam.get("models_url")
-
-    for key, value in texts.items():
-        if value is not None and not isinstance(value, str):
-            return f"\"{key}\" must be text, but was {value!r}"
-
     # Nothing would ever be sent to the thinking model
     if (ai.get("unsure_confidence") or 35) > (ai.get("scam_confidence") or 85):
         return "\"antiscam.ai.unsure_confidence\" can't be higher than \"scam_confidence\""
-
-    gemini_key = (new_config.get("auth") or {}).get("gemini")
-
-    # This is the name of an environment variable
-    if gemini_key is not None and not isinstance(gemini_key, str):
-        return f"\"auth.gemini\" must be text, but was {gemini_key!r}"
 
     # These are only needed if Gemini is turned on
     for key in ("url", "decision_model", "thinking_model"):
