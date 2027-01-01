@@ -454,6 +454,7 @@ async def _scan_next(bot: discord.Client) -> bool:
         # Give up, as it would be kept in the cache forever. Gemini can still check it if only the text couldn't be read
         _failures.pop(file_hash)
         next_status = "done" if scan_status == "reading" else "failed"
+        scan_error = "It couldn't be scanned after 3 tries."
         Logger.warning(f"Failed to scan an image from a message (ID: {message_id}) 3 times. Check log.", result.get("error"), task=True)
 
     if next_status == "done":
@@ -487,7 +488,7 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     if scam:
         await _act(bot, scam, guild_id, channel_id, message_id, user_id, is_review, is_backlog, is_bot, is_offline)
-    elif scan_error and next_status != "failed" and scan_status == "pending" and not is_review and not is_backlog and message_id not in _handled:
+    elif scan_error and scan_status == "pending" and not is_review and not is_backlog and message_id not in _handled:
         _log_unchecked(guild_id, channel_id, message_id, user_id, scan_error)
 
     return True

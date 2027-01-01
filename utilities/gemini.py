@@ -341,7 +341,12 @@ def _is_refused(text: str) -> bool:
     if isinstance(reply.get("error"), dict):
         reasons.append(reply.get("error").get("code"))
 
-    return any(str(reason).lower() in ("safety", "image_safety", "prohibited_content", "blocklist", "content_blocked", "other") for reason in reasons)
+    refusals = (
+        "safety", "prohibited_content", "blocklist", "content_blocked", "recitation", "spii", "language", "other",
+        "image_safety", "image_prohibited_content", "image_recitation", "image_other"
+    )
+
+    return any(str(reason).lower() in refusals for reason in reasons)
 
 # Loads images from the cache & converts them to what Gemini accepts
 async def _load_images(file_hashes: list) -> dict:
