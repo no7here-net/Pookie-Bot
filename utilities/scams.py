@@ -218,7 +218,8 @@ async def forget_message(message_id: int, keep_known: bool = False) -> int:
         if (phash is None and not is_known) or (is_known and keep_known):
             continue
 
-        for known_file_hash, known_phash, known_dhash, _ in _images:
+        # Another scam could be learnt whilst this is waiting for the database
+        for known_file_hash, known_phash, known_dhash, _ in list(_images):
             if not _is_match(file_hash, phash, dhash, known_file_hash, known_phash, known_dhash):
                 continue
 
@@ -282,7 +283,8 @@ async def _save_scams(guild_id: int, user_id: int, images: list, name: str, by_a
 
 # Stops an image from being forgotten, along with any that are the same picture. Ones that were never learnt don't have a name yet
 async def _remember_copies(file_hash: str, phash: int, dhash: int, name: str):
-    for forgotten_file_hash, forgotten_phash, forgotten_dhash in _forgotten:
+    # Another scam could be learnt whilst this is waiting for the database
+    for forgotten_file_hash, forgotten_phash, forgotten_dhash in list(_forgotten):
         if _get_distance(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash) <= 4:
             await run_query("UPDATE scam_images SET is_forgotten = FALSE, name = IF(name = 'forgotten', %s, name) WHERE file_hash = %s", (name, forgotten_file_hash,))
 
