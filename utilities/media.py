@@ -31,12 +31,14 @@ import hashlib
 import os
 import re
 import shutil
+import string
 import time
 import uuid
+import yarl
 
 from collections import deque
 from pathlib import PurePosixPath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from b2sdk.v3 import B2Api, InMemoryAccountInfo
 from b2sdk.v3.exception import ChecksumMismatch, FileNotPresent
@@ -51,6 +53,9 @@ from utilities.output import Logger
 
 # Used to fetch messages again once the link to an attachment stops working
 _bot = None
+
+# Everything that can be in a link as it is. Anything else has to be escaped first, such as letters with accents
+_URL_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
 
 # Shared HTTP session for all downloads
 _http_session = None
@@ -654,7 +659,8 @@ async def _download(item: dict) -> dict:
         if not result.get("success"):
             return result
 
-    async with _http_session.get(url, allow_redirects=False) as response:
+    # Discord signs its links, so they have to be sent exactly how they are. They'd be tidied up otherwise, which breaks any with a question mark in the original
+    async with _http_session.get(yarl.URL(quote(url, safe=_URL_CHARACTERS), encoded=True), allow_redirects=False) as response:
         status = response.status
 
         if status == 200:
