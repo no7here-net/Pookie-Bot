@@ -214,7 +214,14 @@ class Logs(commands.Cog):
         except Exception as e:
             Logger.warning(f"Failed to find the DMs with \"{user.name}\" (ID: {user.id}), so anything sent to them might not be deleted. Check log.", str(e))
 
-        deleted = await logs.delete_user_logs(user.id, channel_id) + await media.delete_user_media(user.id)
+        deleted = await logs.delete_user_logs(user.id, channel_id)
+
+        if deleted is None:
+            embed = Embeds.error("Nothing was deleted, as some events are still waiting to be saved. Try again shortly.")
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        deleted += await media.delete_user_media(user.id)
 
         # Remove them from wrapped too
         await clear_cache()

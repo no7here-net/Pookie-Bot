@@ -458,8 +458,14 @@ async def update_deletion_counts(guild: discord.Guild, days: int = 1) -> bool:
         Logger.warning(f"Failed to update how many messages moderators deleted in \"{guild.name}\" (ID: {guild.id}). Check log.", str(e), task=True)
         return False
 
-# Permanently deletes everything saved about someone, besides moderation logs
-async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int:
+# Permanently deletes everything saved about someone, besides moderation logs. Returns None if the database can't be reached
+async def delete_user_logs(user_id: int, dm_channel_id: int = None) -> int | None:
+    # Anything still waiting would be saved again afterwards
+    await retry_unsaved()
+
+    if count_unsaved():
+        return None
+
     # The bot's side of their DMs is about them too
     rows = await fetch_rows("SELECT DISTINCT channel_id FROM message_logs WHERE user_id = %s AND guild_id IS NULL AND is_bot = FALSE", (user_id,))
     channel_ids = {row[0] for row in rows}
