@@ -473,64 +473,66 @@ async def _load_images(file_hashes: list) -> dict:
     share = max_size // len(file_hashes)
 
     for file_hash in file_hashes:
-        is_cached = media.get_cached_file(file_hash)
-        result = await media.fetch_file(file_hash)
+        # Another message with the same image could be finished with it first
+        with media.keep_in_cache(file_hash):
+            is_cached = media.get_cached_file(file_hash)
+            result = await media.fetch_file(file_hash)
 
-        # It's gone for good, so waiting won't help
-        if result.get("is_missing"):
-            has_missing = True
-            skipped.append(file_hash)
-            continue
+            # It's gone for good, so waiting won't help
+            if result.get("is_missing"):
+                has_missing = True
+                skipped.append(file_hash)
+                continue
 
-        # Backblaze could be having problems, so it might work later
-        if not result.get("success"):
-            # Only log the first time, as an outage would log every image
-            if not _is_backblaze_down:
-                _is_backblaze_down = True
-                Logger.warning(f"Failed to download an image to check with Gemini (File: {file_hash}). Any that aren't in the cache will be held until it works again. Check log.", result.get("error"), task=True)
+            # Backblaze could be having problems, so it might work later
+            if not result.get("success"):
+                # Only log the first time, as an outage would log every image
+                if not _is_backblaze_down:
+                    _is_backblaze_down = True
+                    Logger.warning(f"Failed to download an image to check with Gemini (File: {file_hash}). Any that aren't in the cache will be held until it works again. Check log.", result.get("error"), task=True)
 
-            return {
-                "success": False,
-                "is_down": True,
-                "is_backblaze_down": True,
-                "error": result.get("error")
-            }
+                return {
+                    "success": False,
+                    "is_down": True,
+                    "is_backblaze_down": True,
+                    "error": result.get("error")
+                }
 
-        # Anything in the cache works either way
-        if not is_cached:
-            _is_backblaze_down = False
+            # Anything in the cache works either way
+            if not is_cached:
+                _is_backblaze_down = False
 
-        file = await asyncio.to_thread(_sync_read_file, result.get("path"))
+            file = await asyncio.to_thread(_sync_read_file, result.get("path"))
 
-        # Gemini doesn't accept GIFs. Anything else keeps all of its detail as long as it fits
-        if file.startswith(b"GIF8") or len(file) > share:
-            result = await scanner.shrink(result.get("path"), share)
+            # Gemini doesn't accept GIFs. Anything else keeps all of its detail as long as it fits
+            if file.startswith(b"GIF8") or len(file) > share:
+                result = await scanner.shrink(result.get("path"), share)
 
-            if result.get("success"):
-                file = result.get("image")
+                if result.get("success"):
+                    file = result.get("image")
 
-        # Check what it actually is, as Discord can get this wrong
-        if file.startswith(b"\x89PNG"):
-            image_type = "image/png"
-        elif file.startswith(b"\xff\xd8\xff"):
-            image_type = "image/jpeg"
-        elif file.startswith(b"RIFF") and file[8:12] == b"WEBP":
-            image_type = "image/webp"
-        else:
-            skipped.append(file_hash)
-            continue
+            # Check what it actually is, as Discord can get this wrong
+            if file.startswith(b"\x89PNG"):
+                image_type = "image/png"
+            elif file.startswith(b"\xff\xd8\xff"):
+                image_type = "image/jpeg"
+            elif file.startswith(b"RIFF") and file[8:12] == b"WEBP":
+                image_type = "image/webp"
+            else:
+                skipped.append(file_hash)
+                continue
 
-        # Skip any that would go over the limit
-        if total_size + len(file) > max_size:
-            skipped.append(file_hash)
-            continue
+            # Skip any that would go over the limit
+            if total_size + len(file) > max_size:
+                skipped.append(file_hash)
+                continue
 
-        total_size += len(file)
-        images.append({
-            "file_hash": file_hash,
-            "type": image_type,
-            "data": (await asyncio.to_thread(base64.b64encode, file)).decode()
-        })
+            total_size += len(file)
+            images.append({
+                "file_hash": file_hash,
+                "type": image_type,
+                "data": (await asyncio.to_thread(base64.b64encode, file)).decode()
+            })
 
     if not images:
         return {

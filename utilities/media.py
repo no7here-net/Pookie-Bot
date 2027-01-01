@@ -26,6 +26,7 @@ import aiohttp
 import aiomysql
 import discord
 import asyncio
+import contextlib
 import datetime
 import hashlib
 import os
@@ -36,7 +37,7 @@ import time
 import uuid
 import yarl
 
-from collections import deque
+from collections import Counter, deque
 from pathlib import PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
@@ -60,6 +61,9 @@ _URL_CHARACTERS = string.ascii_letters + string.digits + string.punctuation
 
 # Creates the button for trying a file again, given when starting as that file needs this one first
 _create_retry_view = None
+
+# How many things are using each file in the cache
+_in_use = Counter()
 
 # Shared HTTP session for all downloads
 _http_session = None
@@ -413,8 +417,25 @@ async def fetch_file(file_hash: str) -> dict:
         "path": path
     }
 
+# Stops a file from being removed from the cache whilst it's being used
+@contextlib.contextmanager
+def keep_in_cache(file_hash: str):
+    _in_use[file_hash] += 1
+
+    try:
+        yield
+    finally:
+        _in_use[file_hash] -= 1
+
+        if not _in_use[file_hash]:
+            del _in_use[file_hash]
+
 # Removes a file from the cache once it's in Backblaze & nothing is waiting to scan it
 async def release_file(file_hash: str):
+    # Whatever is using it will do this once it's done
+    if _in_use[file_hash]:
+        return
+
     if await fetch_rows("SELECT 1 FROM media_files WHERE file_hash = %s AND status = 'cached'", (file_hash,)):
         return
 
