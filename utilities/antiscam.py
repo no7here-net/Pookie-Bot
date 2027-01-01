@@ -467,7 +467,7 @@ async def _scan_next(bot: discord.Client) -> bool:
         # There's nothing wrong with the image if the database is down
         raise
     except Exception as e:
-        event_uuid, _, _, _, guild_id, channel_id, message_id, user_id = rows[0][:8]
+        event_uuid, _, _, _, guild_id, channel_id, message_id, user_id, _, _, _, _, _, _, is_review, is_backlog = rows[0][:16]
         _failures[event_uuid] = _failures.get(event_uuid, 0) + 1
 
         if _failures.get(event_uuid) < 3:
@@ -478,7 +478,11 @@ async def _scan_next(bot: discord.Client) -> bool:
         _failures.pop(event_uuid)
         await run_query("UPDATE media_history SET scan_status = 'failed' WHERE event_uuid = %s", (event_uuid,))
         Logger.error(f"Gave up on an image from a message (ID: {message_id}), as something kept going wrong with it. Check log.", str(e) or type(e).__name__, task=True)
-        _log_unchecked(guild_id, channel_id, message_id, user_id, "Something kept going wrong with it.")
+
+        # Whoever reported it isn't who sent it, and a backlog is only for learning from
+        if not is_review and not is_backlog:
+            _log_unchecked(guild_id, channel_id, message_id, user_id, "Something kept going wrong with it.")
+
         return True
 
 # Scans one image, returning whether that worked
