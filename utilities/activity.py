@@ -323,9 +323,47 @@ async def save_banner(user: discord.User) -> str | None:
 
     return "banner" if old.get("banner") != new.get("banner") else "profile colour"
 
+# Fetch what's on someone's profile, which is either what's specific to a server or everything else. Images are named by their key
+def get_profile(user: discord.User | discord.Member, is_server: bool) -> dict:
+    if is_server:
+        return {
+            "nickname": user.nick,
+            "server_avatar": user.guild_avatar.key if user.guild_avatar else None,
+            "server_banner": user.guild_banner.key if user.guild_banner else None
+        }
+
+    return {
+        "username": user.name,
+        "display_name": user.global_name,
+        "avatar": user.avatar.key if user.avatar else None,
+        "avatar_decoration": user.avatar_decoration_sku_id,
+        "server_tag": user.primary_guild.tag,
+        "badges": [name for name, enabled in user.public_flags if enabled]
+    }
+
+# Fetch what one person's profile was last seen as & when that was, or nothing if it isn't saved yet
+async def fetch_profile(user_id: int, guild_id: int) -> tuple:
+    rows = await fetch_rows("SELECT details, saved_at FROM profiles WHERE user_id = %s AND guild_id = %s", (user_id, guild_id,))
+
+    return (json.loads(rows[0][0]), rows[0][1]) if rows else (None, None)
+
+# Fetch what everyone's profile was last seen as, along with when that was
+async def fetch_profiles() -> dict:
+    rows = await fetch_rows("SELECT user_id, guild_id, details, saved_at FROM profiles")
+
+    return {(user_id, guild_id): (json.loads(details), saved_at) for user_id, guild_id, details, saved_at in rows}
+
 # ======
 # SAVING
 # ======
+
+# Saves what someone's profile is now, for working out what changed whilst the bot was offline
+async def save_profile(user_id: int, guild_id: int, profile: dict):
+    await save("""
+        INSERT INTO profiles (user_id, guild_id, details, saved_at)
+        VALUES (%s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE details = VALUES(details), saved_at = VALUES(saved_at)
+    """, (user_id, guild_id, json.dumps(profile, ensure_ascii=False), utc_now(),))
 
 # Opens a status session when someone's status changes
 async def open_status(user_id: int, status: dict, timestamp: datetime.datetime):

@@ -319,7 +319,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         users[user_id]["files"] += count
 
                 # Fetch profile changes, along with how many people joined & left. Usernames & normal profile pictures don't belong to a server
-                # Leaves out nicknames that someone else changed, as those are in the audit log
+                # Leaves out nicknames that someone else changed, as those are in the audit log. Nobody knows who did if the bot was offline
                 await cur.execute("""
                     SELECT e.user_id, e.category, e.action, COUNT(*)
                     FROM event_logs e
@@ -329,6 +329,7 @@ async def fetch_stats(guild: discord.Guild, year: int) -> dict:
                         WHERE m.guild_id = e.guild_id AND m.category = 'moderation' AND m.action = 'member_update' AND m.user_id = e.user_id
                         AND JSON_EXISTS(m.details, '$.changes.nick') AND m.timestamp BETWEEN e.timestamp - INTERVAL 10 SECOND AND e.timestamp + INTERVAL 10 SECOND
                     ))
+                    AND NOT (e.action = 'nickname' AND JSON_EXISTS(e.details, '$.is_offline'))
                     GROUP BY e.user_id, e.category, e.action
                 """, (guild.id, start, end,))
 

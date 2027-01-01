@@ -434,6 +434,17 @@ async def init_db():
                         )
                     """)
 
+                    # 25. Profiles (what everyone's profile was last seen as, guild_id is 0 for anything that isn't specific to a server)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS profiles (
+                            user_id BIGINT NOT NULL,
+                            guild_id BIGINT NOT NULL,
+                            details MEDIUMTEXT NOT NULL,
+                            saved_at DATETIME(3) NOT NULL,
+                            PRIMARY KEY (user_id, guild_id)
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))
