@@ -179,13 +179,19 @@ async def is_locked_out(interaction: discord.Interaction) -> bool:
 
     return quarantine
 
+# Check if whoever used a button can use the bot, which is anyone verified & bot admins
+def has_access(interaction: discord.Interaction) -> bool:
+    verified_role_id = (get_guild_config(interaction.guild.id).get("roles") or {}).get("verified")
+
+    return is_admin(interaction.user.id) or any(role.id == verified_role_id for role in interaction.user.roles)
+
 # Globally forces all commands to pass all conditions for each interaction
 async def is_verified(interaction: discord.Interaction) -> bool:
-    # Bot admins don't need the role, so check if their account is compromised instead
-    if is_admin(interaction.user.id):
-        if await is_locked_out(interaction):
-            raise app_commands.CheckFailure("Quarantined.")
+    # They could still have the role if it was given back by hand, and bot admins don't need it
+    if await is_locked_out(interaction):
+        raise app_commands.CheckFailure("Quarantined.")
 
+    if is_admin(interaction.user.id):
         return True
 
     # Match server in config

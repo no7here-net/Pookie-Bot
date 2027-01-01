@@ -33,7 +33,7 @@ from utilities import antiscam, media, reports
 from utilities.embeds import Embeds
 from utilities.output import Logger
 from utilities.config import get_guild_config, get_emoji
-from utilities.helpers import fetch_username, is_admin, is_locked_out, is_server_admin
+from utilities.helpers import fetch_username, has_access, is_admin, is_locked_out, is_server_admin
 from utilities.invites import process_verification, process_ban
 from utilities.logs import fetch_message
 from utilities.scams import forget_message, learn_images
@@ -559,6 +559,12 @@ class WrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrappe
 
     @handle_errors
     async def callback(self, interaction: discord.Interaction):
+        # People who aren't verified could see one that was shared
+        if not has_access(interaction):
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
         # Prevent Discord timing out. Shared ones open a private copy, or it would change page for everyone else
         if interaction.message.flags.ephemeral:
             await interaction.response.defer()
@@ -584,6 +590,12 @@ class MyWrappedButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wrap
 
     @handle_errors
     async def callback(self, interaction: discord.Interaction):
+        # People who aren't verified could see one that was shared
+        if not has_access(interaction):
+            embed = Embeds.error("You don't have permission to do that.")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
         # Prevent Discord timing out
         await interaction.response.defer(ephemeral=True, thinking=True)
 
