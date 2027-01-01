@@ -418,6 +418,18 @@ async def init_db():
                         )
                     """)
 
+                    # 24. Waiting Scams (images from compromised accounts that are remembered once Gemini can check them)
+                    await cur.execute("""
+                        CREATE TABLE IF NOT EXISTS waiting_scams (
+                            file_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+                            guild_id BIGINT NOT NULL,
+                            user_id BIGINT NOT NULL,
+                            name VARCHAR(100) NOT NULL,
+                            added_at DATETIME(3) NOT NULL,
+                            PRIMARY KEY (file_hash, guild_id, user_id)
+                        )
+                    """)
+
                     await _upgrade_tables(cur)
     except Exception as e:
         Logger.error("Failed to create tables in the database. Check log.", str(e))
@@ -504,6 +516,9 @@ async def _upgrade_tables(cur):
 
         # Images - why one couldn't be opened, so it can be logged each time it's sent
         await cur.execute("ALTER TABLE image_scans ADD COLUMN IF NOT EXISTS error VARCHAR(200) CHARACTER SET utf8mb4 AFTER dhash")
+
+        # Images - which version of the check said that it isn't a scam, so Gemini isn't asked about it again
+        await cur.execute("ALTER TABLE image_scans ADD COLUMN IF NOT EXISTS cleared_check CHAR(64) CHARACTER SET ascii COLLATE ascii_bin AFTER error")
 
         # Scam images - forgotten ones are kept, or anything from known_scams.json would be added again
         await cur.execute("ALTER TABLE scam_images ADD COLUMN IF NOT EXISTS is_forgotten BOOLEAN NOT NULL DEFAULT FALSE")

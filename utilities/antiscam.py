@@ -24,6 +24,7 @@
 import asyncio
 import datetime
 import re
+import time
 import discord
 
 from collections import deque
@@ -39,7 +40,7 @@ from utilities.logs import fetch_recent_messages, save_event, utc_now
 from utilities.output import Logger
 from utilities.posts import post_log, shorten
 from utilities.quarantine import quarantine_user
-from utilities.scams import find_scam_image, get_image_confidence, get_text_limit, import_scams, is_forgotten, learn_images, score_text
+from utilities.scams import find_scam_image, get_image_confidence, get_text_limit, import_scams, is_forgotten, learn_images, learn_waiting, score_text
 
 # Messages everyone has sent recently, used to compare them to each other & know what to delete
 _recent = deque()
@@ -73,6 +74,10 @@ _failures = {}
 
 # Whether this has already been logged, so it isn't repeated
 _error_logged = False
+
+# When images held for Gemini were last checked & whether that's still running
+_held_checked_at = 0
+_is_checking_held = False
 
 # Starts scanning images as they're saved
 async def start(bot: discord.Client):
@@ -367,6 +372,7 @@ async def _run_worker(bot: discord.Client):
         _wake_event.clear()
 
         try:
+            _start_checking_held()
             found = await _scan_next(bot)
             await _check_waiting(bot)
             _error_logged = False
@@ -386,13 +392,55 @@ async def _run_worker(bot: discord.Client):
 # Lets go of every image that was waiting, as nothing is going to scan them
 async def _skip_images():
     try:
-        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading', 'checking') AND file_hash IS NOT NULL")
-        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading', 'checking')")
+        rows = await fetch_rows("SELECT DISTINCT file_hash FROM media_history WHERE scan_status IN ('pending', 'reading', 'checking', 'held') AND file_hash IS NOT NULL")
+        await run_query("UPDATE media_history SET scan_status = 'skipped' WHERE scan_status IN ('pending', 'reading', 'checking', 'held')")
 
         for row in rows:
             await media.release_file(row[0])
     except Exception as e:
         Logger.warning("Failed to skip images that were waiting to be scanned. Check log.", str(e))
+
+# Checks anything held for Gemini in the background, every 5 minutes if it's down or every minute if it isn't
+def _start_checking_held():
+    global _is_checking_held
+
+    seconds = 300 if gemini.is_down() else 60
+
+    if _is_checking_held or not gemini.is_enabled() or (_held_checked_at and time.monotonic() - _held_checked_at < seconds):
+        return
+
+    _is_checking_held = True
+    _start_response(_check_held())
+
+# Goes back to everything that was held whilst Gemini was down, which is only one message if it still could be
+async def _check_held():
+    global _held_checked_at, _is_checking_held
+
+    try:
+        await _release_held()
+        learnt = await learn_waiting()
+
+        if learnt:
+            Logger.info(f"Learnt {learnt} scam image(s) that were waiting for Gemini.", task=True)
+    except Exception as e:
+        # The worker has already said so if the database is down
+        if not _error_logged:
+            Logger.warning("Failed to check images that were held for Gemini. They will be tried again. Check log.", str(e) or type(e).__name__, task=True)
+    finally:
+        _held_checked_at = time.monotonic()
+        _is_checking_held = False
+
+# Lets images that were held go through everything again, as they could have become known scams in the meantime
+async def _release_held():
+    # Anything that has been deleted since can't trick anyone
+    await run_query("UPDATE media_history h SET h.scan_status = 'done' WHERE h.scan_status = 'held' AND EXISTS (SELECT 1 FROM message_logs d WHERE d.message_id = h.reference_id AND d.action = 'delete')")
+    rows = await fetch_rows("SELECT DISTINCT reference_id FROM media_history WHERE scan_status = 'held' ORDER BY reference_id DESC LIMIT %s", (1 if gemini.is_down() else 50,))
+
+    for row in rows:
+        await run_query("UPDATE media_history SET scan_status = 'pending' WHERE reference_id = %s AND scan_status = 'held'", (row[0],))
+
+    if rows:
+        _wake_event.set()
 
 # Scans the newest image that's waiting, returning whether there was one. Text is only read once everything has been compared to known scams, as that's a lot faster
 async def _scan_next(bot: discord.Client) -> bool:
@@ -424,8 +472,8 @@ async def _scan_next(bot: discord.Client) -> bool:
 
     try:
         if scan_status == "reading":
-            # There's no need to read the rest of a message once it has been dealt with
-            if is_image and not is_read and scanner.can_read() and message_id not in _handled:
+            # There's no need to read the rest of a message once it has been dealt with, unless it's the only way of knowing what to learn
+            if is_image and not is_read and scanner.can_read() and (message_id not in _handled or not gemini.is_enabled()):
                 result = await _read_file(file_hash)
 
         # The exact same file doesn't have to be opened, and neither does anything that was scanned before
@@ -523,8 +571,11 @@ async def _check_message(bot: discord.Client, guild_id: int, channel_id: int, me
         rows = await fetch_rows("SELECT event_uuid, file_hash FROM media_history WHERE reference_id = %s AND scan_status = 'checking'", (message_id,))
         result = await _judge_message(message_id) if message_id not in _handled else {}
 
+        # Keep them until Gemini is back, unless their text was enough by itself
+        is_held = result.get("is_down") and not result.get("scam") and not is_review
+
         for event_uuid, file_hash in rows:
-            await run_query("UPDATE media_history SET scan_status = 'done' WHERE event_uuid = %s", (event_uuid,))
+            await run_query("UPDATE media_history SET scan_status = %s WHERE event_uuid = %s", ("held" if is_held else "done", event_uuid,))
             await media.release_file(file_hash)
 
         if result.get("scam"):
@@ -560,8 +611,11 @@ async def _judge_message(message_id: int) -> dict:
         await media.release_file(row[0])
 
     # Gemini couldn't be used, so go by the text
-    if not result:
-        return { "scam": scam }
+    if not result or result.get("is_down"):
+        return {
+            "scam": scam,
+            "is_down": bool(result)
+        }
 
     if result.get("is_refused"):
         Logger.warning(f"Gemini refused to check the images in a message (Message ID: {message_id}). Check log.", result.get("error"), task=True)

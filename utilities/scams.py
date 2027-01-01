@@ -143,10 +143,9 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
         SELECT DISTINCT s.file_hash, s.phash, s.dhash, s.text
         FROM media_history h
         JOIN image_scans s ON s.file_hash = h.file_hash
-        WHERE h.reference_id = %s AND h.scan_status IN ('reading', 'checking', 'done') AND s.phash IS NOT NULL
+        WHERE h.reference_id = %s AND h.scan_status IN ('reading', 'checking', 'held', 'done') AND s.phash IS NOT NULL
     """, (message_id,))
     new = []
-    count = 0
 
     for file_hash, phash, dhash, text in rows:
         # Plain images all look the same as each other, so learning one would match every other one
@@ -162,32 +161,40 @@ async def learn_images(guild_id: int, user_id: int, message_id: int, name: str =
     # Normal images can be sent along with a scam, such as the picture from a link. Bot admins have already looked at theirs
     if not by_admin:
         results = await asyncio.gather(*[_is_scam(file_hash, text) for file_hash, _, _, text in new])
+
+        for image, is_scam in zip(new, results, strict=True):
+            # Nobody knows until Gemini is back
+            if is_scam is None:
+                await run_query("INSERT IGNORE INTO waiting_scams (file_hash, guild_id, user_id, name, added_at) VALUES (%s, %s, %s, %s, %s)", (image[0], guild_id, user_id, name, utc_now(),))
+
         new = [image for image, is_scam in zip(new, results, strict=True) if is_scam]
 
-    for file_hash, phash, dhash, _ in new:
-        # It could be another copy of the one before it
-        if find_scam_image(file_hash, phash, dhash):
-            continue
+    return await _save_scams(guild_id, user_id, new, name, by_admin)
 
-        # Bring back any other copies that were forgotten, or some would still be closer to those than this one
-        if by_admin:
-            await _remember_copies(file_hash, phash, dhash, name)
+# Learns any images that were waiting for Gemini, returning how many were scams
+async def learn_waiting() -> int:
+    rows = await fetch_rows("SELECT w.file_hash, w.guild_id, w.user_id, w.name, s.phash, s.dhash, s.text FROM waiting_scams w JOIN image_scans s ON s.file_hash = w.file_hash ORDER BY w.added_at")
+    learnt = 0
 
-        await run_query("""
-            INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE name = VALUES(name), added_at = VALUES(added_at), is_forgotten = FALSE
-        """, (file_hash, guild_id, user_id, phash, dhash, name, utc_now(),))
-        _images.append((file_hash, phash, dhash, name))
-        count += 1
+    for file_hash, guild_id, user_id, name, phash, dhash, text in rows:
+        is_known = find_scam_image(file_hash, phash, dhash) or is_forgotten(file_hash, phash, dhash)
+        is_scam = False if is_known else await _is_scam(file_hash, text)
 
-    if count:
-        await load_scams()
+        # It's still down, so the rest would fail too
+        if is_scam is None:
+            break
 
-    return count
+        # They could have been released by mistake whilst it was being checked
+        is_removed = await run_query("DELETE FROM waiting_scams WHERE file_hash = %s AND guild_id = %s AND user_id = %s", (file_hash, guild_id, user_id,))
+
+        if is_scam and is_removed:
+            learnt += await _save_scams(guild_id, user_id, [(file_hash, phash, dhash, text)], name)
+
+    return learnt
 
 # Forgets every image learnt from someone since they were quarantined, returning how many there were
 async def forget_images(guild_id: int, user_id: int, quarantined_at: datetime.datetime) -> int:
+    await run_query("DELETE FROM waiting_scams WHERE guild_id = %s AND user_id = %s", (guild_id, user_id,))
     count = await run_query("UPDATE scam_images SET is_forgotten = TRUE WHERE guild_id = %s AND user_id = %s AND added_at >= %s", (guild_id, user_id, quarantined_at,))
 
     if count:
@@ -243,14 +250,40 @@ def count_phrases() -> int:
 # INTERNAL HELPERS
 # ================
 
+# Saves images as scams, returning how many were new
+async def _save_scams(guild_id: int, user_id: int, images: list, name: str, by_admin: bool = False) -> int:
+    count = 0
+
+    for file_hash, phash, dhash, _ in images:
+        # It could be another copy of the one before it
+        if find_scam_image(file_hash, phash, dhash):
+            continue
+
+        # Bring back any other copies that were forgotten, or some would still be closer to those than this one
+        if by_admin:
+            await _remember_copies(file_hash, phash, dhash, name)
+
+        await run_query("""
+            INSERT INTO scam_images (file_hash, guild_id, user_id, phash, dhash, name, added_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE name = VALUES(name), added_at = VALUES(added_at), is_forgotten = FALSE
+        """, (file_hash, guild_id, user_id, phash, dhash, name, utc_now(),))
+        _images.append((file_hash, phash, dhash, name))
+        count += 1
+
+    if count:
+        await load_scams()
+
+    return count
+
 # Stops an image from being forgotten, along with any that are the same picture. Ones that were never learnt don't have a name yet
 async def _remember_copies(file_hash: str, phash: int, dhash: int, name: str):
     for forgotten_file_hash, forgotten_phash, forgotten_dhash in _forgotten:
         if _get_distance(file_hash, phash, dhash, forgotten_file_hash, forgotten_phash, forgotten_dhash) <= 4:
             await run_query("UPDATE scam_images SET is_forgotten = FALSE, name = IF(name = 'forgotten', %s, name) WHERE file_hash = %s", (name, forgotten_file_hash,))
 
-# Check if an image is a scam by itself, going by its text if Gemini can't be asked
-async def _is_scam(file_hash: str, text: str | None) -> bool:
+# Check if an image is a scam by itself, going by its text if Gemini is turned off. Returns None if Gemini is down
+async def _is_scam(file_hash: str, text: str | None) -> bool | None:
     score, _ = score_text(text or "")
     has_scam_text = score >= get_text_limit()
 
@@ -258,10 +291,13 @@ async def _is_scam(file_hash: str, text: str | None) -> bool:
         # The log about whoever sent it is waiting for this
         result = await asyncio.wait_for(gemini.check_images([file_hash], has_scam_text), timeout=30)
     except TimeoutError:
-        result = None
+        result = { "is_down": True }
 
     # It might have had to be downloaded again
     await media.release_file(file_hash)
+
+    if result and result.get("is_down"):
+        return None
 
     return result.get("is_scam") if result and result.get("success") else has_scam_text
 
