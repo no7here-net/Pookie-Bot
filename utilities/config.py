@@ -56,7 +56,7 @@ def _get_settings() -> dict:
         "logs": ["activity_minutes"],
         "media": ["cache_limit_mb", "min_free_disk_mb", "large_file_mb"],
         "quarantine": ["timeout_days"],
-        "antiscam": ["burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "automod_rules", "image_distance", "text_score", "models_url", "ai"],
+        "antiscam": ["burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "forward_channels", "forward_seconds", "clean_up_minutes", "automod_rules", "image_distance", "text_score", "models_url", "ai"],
         "antiscam.ai": ["enabled", "url", "decision_model", "thinking_model", "scam_confidence", "unsure_confidence", "joke_confidence", "thinking_confidence", "max_size_mb"],
         "wrapped": ["timezone", "first_year", "cache_minutes", "include"],
         "wrapped.include": ["messages", "channels", "words", "emojis", "gifs", "files", "people", "reactions", "voice", "commands", "active_times", "deleted_messages", "edited_messages", "profile_changes", "members"],
@@ -122,7 +122,7 @@ def _validate_numeric(new_config: dict) -> str | None:
 
     antiscam = new_config.get("antiscam") or {}
 
-    for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "clean_up_minutes", "image_distance", "text_score"):
+    for key in ("burst_channels", "burst_ms", "duplicate_channels", "duplicate_seconds", "forward_channels", "forward_seconds", "clean_up_minutes", "image_distance", "text_score"):
         checks.append((f"antiscam.{key}", antiscam.get(key)))
 
     ai = antiscam.get("ai") or {}
@@ -147,7 +147,7 @@ def _validate_numeric(new_config: dict) -> str | None:
             return f"\"{key}\" must be a whole number of at least 1, but was {value!r}"
 
     # Everyone would be quarantined for their first message if these were 1
-    for key in ("burst_channels", "duplicate_channels"):
+    for key in ("burst_channels", "duplicate_channels", "forward_channels"):
         if antiscam.get(key) == 1:
             return f"\"antiscam.{key}\" must be at least 2, but was 1"
 

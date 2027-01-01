@@ -118,6 +118,10 @@ def check_message(message: discord.Message) -> dict | None:
 
     _recent.append(message)
 
+    # Discord lets people forward to several channels at once, so these have their own limit
+    if message.message_snapshots or _is_comment(message):
+        return _check_forward(message)
+
     if not _is_comparable(message):
         return None
 
@@ -783,20 +787,68 @@ def _get_recent(guild_id: int, user_id: int) -> list:
 
     return [message for message in _recent if message.guild.id == guild_id and message.author.id == user_id and _get_sent_at(message) >= cutoff]
 
-# Forwarding can send to several channels at once, and Discord sends a message on someone's behalf when they start a thread or pin something
+# Forwards are compared separately, and Discord sends a message on someone's behalf when they start a thread or pin something
 def _is_comparable(message: discord.Message) -> bool:
     return not message.message_snapshots and not message.is_system() and not _is_triggered(message) and not _is_comment(message)
 
 # Check if a message was added when forwarding something, as Discord sends it separately to every channel it was forwarded to
 def _is_comment(message: discord.Message) -> bool:
-    for other in _recent:
-        if not other.message_snapshots or other.author.id != message.author.id or other.channel.id != message.channel.id:
+    # Only text can be added to a forward
+    if message.attachments or message.message_snapshots:
+        return False
+
+    # Anything after the first message wasn't part of it
+    earlier = [other for other in _recent if other.author.id == message.author.id and other.channel.id == message.channel.id and other.id < message.id]
+    previous = max(earlier, key=lambda other: other.id, default=None)
+
+    if not previous or not previous.message_snapshots:
+        return False
+
+    return (message.created_at - previous.created_at).total_seconds() <= 5
+
+# Compares a forward to the others someone has just sent, or the comment on one to their other comments
+def _check_forward(message: discord.Message) -> dict | None:
+    antiscam = config.get("antiscam") or {}
+    limit = antiscam.get("forward_channels") or 6
+    seconds = antiscam.get("forward_seconds") or 5
+
+    if message.is_system() or _is_triggered(message):
+        return None
+
+    is_forward = bool(message.message_snapshots)
+    content = _get_forwarded(message)
+    matching = []
+
+    for other in _get_recent(message.guild.id, message.author.id):
+        # Forwards & comments are never the same as each other
+        if bool(other.message_snapshots) != is_forward or (not is_forward and not _is_comment(other)):
             continue
 
-        if 0 <= (message.created_at - other.created_at).total_seconds() <= 5:
-            return True
+        if _get_gap(message, other) <= seconds * 1000 and _get_forwarded(other) == content:
+            matching.append(other)
 
-    return False
+    channels = {other.channel.id for other in matching}
+
+    if len(channels) < limit:
+        return None
+
+    action = "Forwarded the same message to" if is_forward else "Added the same comment to forwards in"
+
+    return {
+        "reason": f"{action} {len(channels)} channels within {max(_get_gap(message, other) for other in matching) / 1000:.1f} seconds.",
+        "confidence": min(80 + 5 * (len(channels) - limit), 95),
+        "messages": {other.id: other.channel.id for other in matching if _has_attachments(other)}
+    }
+
+# Fetch what makes a forward or a comment the same as another
+def _get_forwarded(message: discord.Message) -> list:
+    parts = [_get_fingerprint(part) for part in message.message_snapshots or [message]]
+
+    # Some only have an embed or sticker in them, so go by which message it was
+    if not any(text or attachments for text, attachments in parts):
+        return [message.reference.message_id if message.reference else message.id]
+
+    return parts
 
 # Check if a bot only sent a message because of someone else, as several people could use the same command at once
 def _is_triggered(message: discord.Message) -> bool:
@@ -878,7 +930,7 @@ def _find_spread(message: discord.Message, messages: list, limit: int, needs_sam
     }
 
 # Fetch what makes a message the same as another. Images are compared by their dimensions, as scams save them again each time so the size & name change
-def _get_fingerprint(message: discord.Message) -> tuple:
+def _get_fingerprint(message: discord.Message | discord.MessageSnapshot) -> tuple:
     attachments = [(attachment.width, attachment.height) if attachment.width else attachment.filename for attachment in message.attachments]
 
     return " ".join(message.content.lower().split()), attachments
